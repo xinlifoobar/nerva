@@ -1,0 +1,19 @@
+# Build output
+/target/
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local env and secrets
+.env
+.env.*
+
+# Model weights and local data (never commit)
+/models/
+*.safetensors
+*.gguf
+*.bin

@@ -1,0 +1,18 @@
+[package]
+name = "cli"
+description = "Command-line and TUI client for Nerva."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "nerva"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

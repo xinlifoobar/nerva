@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/harness-core",
+    "crates/harness-plugin",
+    "crates/inference",
+    "crates/cli",
+    "crates/agent-sandbox",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/xinlifoobar/nerva"
+publish = false
+
+# Internal crates. Third-party dependencies are added here (and only here)
+# when a crate actually needs them; member crates use `foo.workspace = true`.
+[workspace.dependencies]
+harness-core = { path = "crates/harness-core" }
+harness-plugin = { path = "crates/harness-plugin" }
+inference = { path = "crates/inference" }
+agent-sandbox = { path = "crates/agent-sandbox" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
