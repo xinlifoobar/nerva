@@ -16,9 +16,10 @@ changes get merged. Coding agents should also read [AGENTS.md](AGENTS.md).
 
 Any editor works. rust-analyzer is recommended.
 
-A dev container with NVIDIA GPU access, the CUDA toolkit and the Hugging Face CLI
-is also available. See [.devcontainer/README.md](.devcontainer/README.md) for host
-requirements, resource limits and mounts.
+A dev container with NVIDIA GPU access, the CUDA toolkit, the Hugging Face CLI,
+Claude Code and SSH access (`ssh nerva-dev`) is also available. See
+[.devcontainer/README.md](.devcontainer/README.md) for host requirements, resource
+limits, mounts and SSH setup.
 
 ## Workspace structure
 

@@ -8,7 +8,7 @@ RUN userdel -r ubuntu 2>/dev/null || true
 
 RUN apt-get update \
     && export DEBIAN_FRONTEND=noninteractive \
-    && apt-get install -y --no-install-recommends build-essential pkg-config python3-venv \
+    && apt-get install -y --no-install-recommends build-essential pkg-config python3-venv curl ca-certificates openssh-server \
     && rm -rf /var/lib/apt/lists/*
 
 # Hugging Face CLI (`hf`) for downloading model weights. Installed in its own venv

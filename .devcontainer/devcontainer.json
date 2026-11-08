@@ -28,36 +28,51 @@
     "--cpus=${localEnv:NERVA_DEV_CPUS:8}",
     "--memory=${localEnv:NERVA_DEV_MEMORY:16g}",
     "--memory-swap=${localEnv:NERVA_DEV_MEMORY:16g}",
-    "--shm-size=${localEnv:NERVA_DEV_SHM:2g}"
+    "--shm-size=${localEnv:NERVA_DEV_SHM:2g}",
+    // One container per machine: a fixed name, and sshd published on a fixed
+    // loopback-only port for `ssh nerva-dev` (see init-host.ps1).
+    "--name=nerva-dev",
+    "--publish=127.0.0.1:${localEnv:NERVA_DEV_SSH_PORT:22222}:2222"
   ],
   "containerEnv": {
     "NVIDIA_VISIBLE_DEVICES": "all",
     "NVIDIA_DRIVER_CAPABILITIES": "compute,utility",
-    "HF_HOME": "/home/vscode/.cache/huggingface"
+    "HF_HOME": "/home/vscode/.cache/huggingface",
+    // Makes Claude Code keep its state file (.claude.json) inside the mounted
+    // ~/.claude instead of ~/.claude.json, so the host's copy is never touched.
+    "CLAUDE_CONFIG_DIR": "/home/vscode/.claude"
   },
 
   // Host directories mounted into the container:
   //   %USERPROFILE%\nerva-data            -> /data (model weights, datasets)
   //   %USERPROFILE%\.cache\huggingface    -> HF_HOME (shares downloads and the
   //                                          `hf auth login` token with the host)
-  // initializeCommand runs on the Windows host and creates them, because a bind
-  // mount fails if the source is missing. Build output and the cargo registry live
-  // in named volumes because bind mounts from Windows are slow for many small files.
+  //   %USERPROFILE%\.claude               -> ~/.claude (Claude Code login, settings,
+  //                                          skills; see README for caveats)
+  //   %USERPROFILE%\.ssh\nerva-dev        -> ~/.nerva-ssh, read-only (SSH keys only)
+  // init-host.ps1 runs on the Windows host, creates them and sets up `ssh nerva-dev`.
+  // Build output and the cargo registry live in named volumes because bind mounts
+  // from Windows are slow for many small files.
   "initializeCommand": [
-    "powershell", "-NoProfile", "-Command",
-    "foreach ($d in 'nerva-data', '.cache\\huggingface') { New-Item -ItemType Directory -Force -Path (Join-Path $env:USERPROFILE $d) | Out-Null }"
+    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+    "-File", "${localWorkspaceFolder}/.devcontainer/init-host.ps1"
   ],
   "mounts": [
+    "source=${localEnv:USERPROFILE}/.ssh/nerva-dev,target=/home/vscode/.nerva-ssh,type=bind,readonly",
     "source=${localEnv:USERPROFILE}/nerva-data,target=/data,type=bind",
     "source=${localEnv:USERPROFILE}/.cache/huggingface,target=/home/vscode/.cache/huggingface,type=bind",
+    "source=${localEnv:USERPROFILE}/.claude,target=/home/vscode/.claude,type=bind",
     "source=nerva-cargo-registry,target=/usr/local/cargo/registry,type=volume",
     "source=nerva-target,target=${containerWorkspaceFolder}/target,type=volume"
   ],
 
   // Docker creates volume roots and the parent of the HF cache mount (~/.cache) as
-  // root; hand them to the dev user, then install the pinned toolchain and fetch
-  // dependencies.
-  "postCreateCommand": "sudo chown vscode:vscode /home/vscode/.cache && sudo chown -R vscode:vscode /usr/local/cargo/registry ${containerWorkspaceFolder}/target && rustup show active-toolchain && cargo fetch",
+  // root; hand them to the dev user, then install the pinned toolchain, fetch
+  // dependencies and install Claude Code as the dev user so it can self-update.
+  // The installer puts `claude` in ~/.local/bin, which is not on the PATH that
+  // /etc/environment gives SSH sessions, so link it into /usr/local/bin.
+  "postCreateCommand": "sudo chown vscode:vscode /home/vscode/.cache && sudo chown -R vscode:vscode /usr/local/cargo/registry ${containerWorkspaceFolder}/target && rustup show active-toolchain && cargo fetch && curl -fsSL https://claude.ai/install.sh | bash && sudo ln -sf /home/vscode/.local/bin/claude /usr/local/bin/claude",
+  "postStartCommand": "bash ${containerWorkspaceFolder}/.devcontainer/start-sshd.sh",
 
   "customizations": {
     "vscode": {
