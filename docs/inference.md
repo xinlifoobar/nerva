@@ -7,8 +7,8 @@ engine that serves a Mixture-of-Experts (MoE) model on one local machine, using
 the GPU, system RAM and SSD together. It covers the design goals, the reasoning
 behind weight placement, the module layout and the milestones.
 
-Hardware specs and performance numbers for specific machines belong in a
-separate benchmark document, not here.
+Hardware specs and performance numbers for specific machines are out of scope
+for this document.
 
 ## Goals and non-goals
 
@@ -99,12 +99,11 @@ cache:
 2. LM head.
 3. KV cache, sized for the configured context length.
 4. CUDA context and scratch space.
-5. Hot-expert cache (optional).
+5. Hot-expert cache.
 
 On a GPU with a few GB of VRAM, the expert cache can only hold a small fraction
-of all experts. Whether that helps depends on how skewed expert usage is. We do
-not guess. The engine records routing decisions (see M2), and we decide on the
-cache from that data.
+of all experts, so it must hold the right ones. See
+[Hot-expert cache](#hot-expert-cache).
 
 ### Per-token decode flow (target design)
 
@@ -118,6 +117,74 @@ cache from that data.
 
 A later optimisation is to run the next layer's router on the current hidden
 state to predict which experts are needed next, and prefetch them.
+
+### Hot-expert cache
+
+The GPU keeps copies of frequently used experts so that they run on the GPU
+instead of the CPU. The copy in RAM is always the source of truth. Weights are
+read-only, so evicting a cached expert just drops it: there is nothing to write
+back and no coherence problem.
+
+**Promotion never blocks a token.** A missed expert is computed on the CPU as
+usual. Copying it to the GPU happens in the background and only helps later
+tokens.
+
+**Admission is by frequency, not recency.** Each token visits 48 × 8 = 384
+experts, and the cache holds only a small fraction of all experts. Caching every
+miss (LRU) would copy most of those experts every token, saturate PCIe and evict
+the experts that are actually hot. Instead:
+
+- Each `(layer, expert)` pair has a decaying score: +1 on every use, multiplied
+  by a decay factor (for example 0.99) at the end of every token.
+- At the end of each token, the highest-scoring missed experts are candidates.
+  A candidate replaces the lowest-scoring cached expert only if its score is
+  higher by a margin, so that two experts with similar scores do not keep
+  swapping.
+- At most K experts are promoted per token (configurable). This bounds PCIe
+  traffic, and also the RAM bandwidth that the copies take away from CPU expert
+  compute.
+- At startup the cache is filled from recorded routing statistics (see M2), so
+  it does not start cold.
+
+**Copy path.**
+
+```text
+memory-mapped GGUF (pageable RAM)
+   │  CPU copy: the expert's slices of the gate, up and down tensors
+   ▼
+pinned staging ring (a few slots)
+   │  cudaMemcpyAsync on a dedicated copy stream, then record an event
+   ▼
+VRAM slot pool (one allocation, split into equal-size slots)
+```
+
+- All experts in a model have the same quantised size, so VRAM is allocated
+  once at startup and split into fixed-size slots.
+- Copies go through pinned staging memory, because asynchronous copies from
+  pageable memory are not truly asynchronous, and pinning a large file mapping
+  is not reliable on all platforms.
+- Staging is where the layout changes. GGUF stores an expert's gate, up and
+  down weights in three separate tensors; a slot holds them as one contiguous
+  block. Staging can also repack `Q4_0` blocks into a GPU-friendly layout
+  (scales and 4-bit values stored separately).
+- The GPU expert kernel takes an array of slot pointers, so cached experts do
+  not need to be next to each other in VRAM.
+
+**Slot states.**
+
+```text
+Free ──start copy──► Loading ──copy event done──► Ready
+ ▲                                                  │
+ └──── no kernel uses it any more ◄── Evicting ◄────┘ chosen as victim
+```
+
+- Only `Ready` slots count as hits. An expert that is still `Loading` is treated
+  as a miss and computed on the CPU. Nothing waits for a copy.
+- A kernel already queued on the compute stream may still read a slot that has
+  been chosen for eviction. So the slot is first marked `Evicting` (no new
+  kernel uses it), and the copy stream waits on an end-of-token event from the
+  compute stream before overwriting it. This avoids per-slot reference counts,
+  at the cost of reusing a slot one token later.
 
 ## Weight format
 
@@ -224,12 +291,5 @@ because a Qwen3 dense model and Qwen3 MoE share everything except the FFN block.
 | **M1: dense MVP** | `Q4_0`/`Q8_0` kernels, fast CPU path | Qwen3-4B generates text on the CPU; quantised output matches llama.cpp within tolerance |
 | **M2: MoE on CPU** | Replace the FFN with router + experts; record routing traces | Qwen3-30B-A3B generates text on the CPU; routing traces are saved for analysis |
 | **M3: CUDA** | Attention, router, LM head and KV cache on the GPU; experts stay on the CPU | Same outputs as M2, faster prefill and decode |
-| **M4: hot-expert cache** | Only if M2 traces show enough skew | Measured speedup over M3 |
+| **M4: hot-expert cache** | Frequency-based admission, background promotion, warm start from M2 routing statistics | Measured speedup over M3 |
 | **M5: SSD tier** | Explicit SSD reads, prefetching, models larger than RAM | A model that does not fit in RAM runs |
-
-## Open questions
-
-- Where test fixtures live: in the repository (only the tiny model), or
-  downloaded by a script.
-- Where the benchmark document lives, and what it records (hardware, model,
-  quantisation, prefill and decode speed).
