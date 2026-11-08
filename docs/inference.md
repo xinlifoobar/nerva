@@ -1,6 +1,7 @@
 # Inference engine design
 
-> **Status: draft for review.** Nothing described here is implemented yet.
+> **Status:** M0 is implemented: GGUF loading (`F32`, `F16`, `BF16`) and a
+> reference Qwen3 dense forward pass on the CPU. Everything from M1 on is design.
 
 This document describes the first version of the `inference` crate: a minimal
 engine that serves a Mixture-of-Experts (MoE) model on one local machine, using
@@ -228,6 +229,20 @@ reading one expert means three reads instead of one. This does not matter while
 experts live in RAM. If it turns out to matter for the SSD tier (M5), we can
 generate a re-laid-out cache file from the GGUF file. That file would be a
 derived cache, not a new model format.
+
+### Reference checks
+
+`scripts/inference/reference_logits.py` builds a GGUF file with llama.cpp's
+converter and writes `transformers` float32 logits next to it. Its docstring
+lists the Python packages it needs; install them in a throwaway venv.
+
+- `tiny` mode creates the 2-layer random model under
+  `crates/inference/tests/fixtures`, which `tests/qwen3_tiny.rs` checks in CI.
+  The tiny model has no tokenizer, so the script switches off the converter's
+  vocabulary step; tensors and hyperparameters use the real conversion path.
+- `model` mode does the same for a downloaded model, for example
+  `hf download Qwen/Qwen3-0.6B`. Point `NERVA_QWEN3_DIR` at the output directory
+  and run `cargo test -p inference --release -- --ignored`.
 
 ## Module layout
 
