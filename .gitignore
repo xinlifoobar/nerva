@@ -17,3 +17,6 @@ Thumbs.db
 *.safetensors
 *.gguf
 *.bin
+# Except the tiny model the inference tests check in CI.
+!/crates/inference/tests/fixtures/*.gguf
+!/crates/inference/tests/fixtures/*.bin
