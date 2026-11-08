@@ -8,7 +8,7 @@ so the tests also check that we read real converter output correctly.
 Requirements (use a throwaway venv, these are not project dependencies):
 
     pip install torch --index-url https://download.pytorch.org/whl/cpu
-    pip install transformers numpy safetensors
+    pip install transformers numpy safetensors sentencepiece
     git clone https://github.com/ggml-org/llama.cpp && pip install ./llama.cpp/gguf-py
 
 Usage:
