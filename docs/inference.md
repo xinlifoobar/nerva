@@ -121,22 +121,40 @@ state to predict which experts are needed next, and prefetch them.
 
 ## Weight format
 
-We use existing formats and do not define our own.
+The first version reads **GGUF only**. We do not define our own format, and we
+do not load Hugging Face safetensors.
 
-- **M0 reads Hugging Face safetensors (bf16).** This is the format the reference
-  implementation (`transformers`) uses, so correctness checks compare like with
-  like.
-- **From M1, quantised models are read from GGUF.** GGUF is designed to be
-  memory-mapped and has a tensor index in its header. We support a small subset
-  of tensor types: `F16`, `BF16`, `Q8_0` and `Q4_0`. Loading a file that uses any
+Why GGUF:
+
+- It is the standard format for local inference. llama.cpp, Ollama, LM Studio
+  and other local runtimes use it, and quantised builds of our target models
+  are already published in it.
+- The target MoE model needs quantisation to fit in RAM. safetensors releases
+  are usually full precision, and quantised safetensors come in many competing
+  schemes. GGUF carries its quantisation in one well-defined format.
+- It is designed to be memory-mapped and has a tensor index in its header.
+
+What we support:
+
+- Tensor types `F16`, `BF16`, `Q8_0` and `Q4_0`. Loading a file that uses any
   other type is an error. `Q4_0` and `Q8_0` are simple block formats (one scale
   per 32 weights), so their kernels are small. K-quants (`Q4_K` and others) give
   better quality and can be added later.
-- Model files are produced with llama.cpp's tools (`llama-quantize --pure` to
-  get a file that uses one quantisation type throughout). We do not write a
-  converter.
-- llama.cpp can run the same GGUF file, so it serves as a second reference for
-  checking quantised output.
+- Model files are produced with llama.cpp's tools: `convert_hf_to_gguf.py` for a
+  lossless `BF16` file, and `llama-quantize --pure` for a file that uses one
+  quantisation type throughout. We do not write a converter.
+
+How we check correctness:
+
+- `BF16` GGUF output is compared with `transformers` running the original
+  Hugging Face weights. The conversion is lossless, so logits should match
+  within floating-point tolerance.
+- Quantised output is compared with llama.cpp running the same GGUF file.
+
+The tokenizer is the exception. GGUF files embed tokenizer data, but rebuilding
+a tokenizer from it is error-prone for large vocabularies. The first version
+loads the model's original `tokenizer.json` instead. Reading the tokenizer from
+GGUF metadata is later work, tested against `tokenizer.json`.
 
 GGUF stores each layer's experts as three 3D tensors (gate, up, down), so
 reading one expert means three reads instead of one. This does not matter while
@@ -151,9 +169,9 @@ second backend (CUDA) exists and we can see what it actually needs.
 
 | Module | Responsibility |
 |---|---|
-| `config` | Model hyperparameters, from `config.json` or GGUF metadata |
-| `weights` | Memory-mapped safetensors and GGUF loading, zero-copy tensor views |
-| `tokenizer` | Wrap the `tokenizers` crate (may be replaced later) |
+| `config` | Model hyperparameters, from GGUF metadata |
+| `weights` | Memory-mapped GGUF loading, zero-copy tensor views |
+| `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
 | `ops::cpu` | matmul (including quantised), RMSNorm, RoPE, softmax, SiLU |
 | `ops::cuda` | GPU kernels, behind the `cuda` feature (from M3) |
 | `kv_cache` | Contiguous per-layer KV buffers. No paging |
@@ -169,7 +187,6 @@ Following the project's rule of few dependencies:
 |---|---|
 | `memmap2` | Memory-mapped weight files |
 | `half` | bf16 and f16 types |
-| `safetensors` | Reading Hugging Face weights (M0) |
 | `tokenizers` | BPE tokenizer. Writing our own is possible later but not needed now |
 | `cudarc` | CUDA driver, cuBLAS and NVRTC bindings. Optional, behind `cuda` |
 
@@ -203,8 +220,8 @@ because a Qwen3 dense model and Qwen3 MoE share everything except the FFN block.
 
 | Milestone | Scope | Done when |
 |---|---|---|
-| **M0: correctness** | Qwen3-0.6B, CPU only, f32/bf16, safetensors | Logits match `transformers` within tolerance. CI runs the same check on a randomly initialised 2-layer model |
-| **M1: dense MVP** | GGUF loading, `Q4_0`/`Q8_0` kernels, fast CPU path | Qwen3-4B generates text on the CPU; quantised output matches llama.cpp within tolerance |
+| **M0: correctness** | GGUF loading, Qwen3-0.6B as `BF16` GGUF, CPU only | Logits match `transformers` within tolerance. CI runs the same check on a randomly initialised 2-layer model |
+| **M1: dense MVP** | `Q4_0`/`Q8_0` kernels, fast CPU path | Qwen3-4B generates text on the CPU; quantised output matches llama.cpp within tolerance |
 | **M2: MoE on CPU** | Replace the FFN with router + experts; record routing traces | Qwen3-30B-A3B generates text on the CPU; routing traces are saved for analysis |
 | **M3: CUDA** | Attention, router, LM head and KV cache on the GPU; experts stay on the CPU | Same outputs as M2, faster prefill and decode |
 | **M4: hot-expert cache** | Only if M2 traces show enough skew | Measured speedup over M3 |
