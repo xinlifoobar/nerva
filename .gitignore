@@ -8,6 +8,10 @@
 .DS_Store
 Thumbs.db
 
+# Python (tooling under scripts/)
+/.venv/
+__pycache__/
+
 # Local env and secrets
 .env
 .env.*

@@ -233,8 +233,9 @@ derived cache, not a new model format.
 ### Reference checks
 
 `scripts/inference/reference_logits.py` builds a GGUF file with llama.cpp's
-converter and writes `transformers` float32 logits next to it. Its docstring
-lists the Python packages it needs; install them in a throwaway venv.
+converter and writes `transformers` float32 logits next to it. Setup and the
+pinned llama.cpp commit are in
+[CONTRIBUTING.md](../CONTRIBUTING.md#python-scripts).
 
 - `tiny` mode creates the 2-layer random model under
   `crates/inference/tests/fixtures`, which `tests/qwen3_tiny.rs` checks in CI.
