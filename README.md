@@ -52,6 +52,7 @@ nerva/
 │   ├── cli/
 │   └── agent-sandbox/
 ├── docs/architecture.md
+├── .devcontainer/          # GPU dev container (see .devcontainer/README.md)
 ├── .github/                # CI workflow and PR template
 ├── AGENTS.md               # guide for coding agents
 └── CONTRIBUTING.md
