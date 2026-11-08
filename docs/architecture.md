@@ -41,6 +41,7 @@ A Rust LLM inference engine for local models, both dense and Mixture-of-Experts.
 Expected to cover model loading, tokenization, attention, KV cache, MoE expert
 execution, sampling and request scheduling. It knows nothing about agents, tools
 or sessions: it takes token input and produces token output.
+See [inference.md](inference.md) for the design of the first version.
 
 ### `cli`
 
