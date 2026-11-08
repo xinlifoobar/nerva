@@ -16,6 +16,10 @@ changes get merged. Coding agents should also read [AGENTS.md](AGENTS.md).
 
 Any editor works. rust-analyzer is recommended.
 
+A dev container with NVIDIA GPU access, the CUDA toolkit and the Hugging Face CLI
+is also available. See [.devcontainer/README.md](.devcontainer/README.md) for host
+requirements, resource limits and mounts.
+
 ## Workspace structure
 
 All code lives in `crates/`. See [README.md](README.md#architecture-overview) for what
