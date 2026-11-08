@@ -1,0 +1,295 @@
+# Inference engine design
+
+> **Status: draft for review.** Nothing described here is implemented yet.
+
+This document describes the first version of the `inference` crate: a minimal
+engine that serves a Mixture-of-Experts (MoE) model on one local machine, using
+the GPU, system RAM and SSD together. It covers the design goals, the reasoning
+behind weight placement, the module layout and the milestones.
+
+Hardware specs and performance numbers for specific machines are out of scope
+for this document.
+
+## Goals and non-goals
+
+Goals for the first version:
+
+- Serve one request at a time (batch size 1), with streaming token output.
+- Run a ~30B-parameter MoE model on a consumer machine (a GPU with a few GB of
+  VRAM, 32 GB of RAM, an NVMe SSD) at interactive speed.
+- Match a reference implementation numerically.
+- Keep the CPU path first-class. It is not a fallback.
+
+Non-goals for the first version:
+
+- Continuous batching, paged attention, speculative decoding.
+- Multi-GPU or distributed inference.
+- Training or fine-tuning.
+- Supporting many model architectures. We support the Qwen3 family only and add
+  others when there is a reason to.
+
+## Background: why MoE changes the problem
+
+In an MoE model, each transformer layer replaces the single feed-forward network
+(FFN) with many smaller FFNs called experts, plus a router that picks the top-k
+experts for each token. Most parameters live in the experts, but each token only
+uses a few of them.
+
+Target model: **Qwen3-30B-A3B** (figures from the model config, rounded).
+
+| Property | Value |
+|---|---|
+| Total parameters | ~30.5B |
+| Active parameters per token | ~3.3B |
+| Layers | 48 |
+| Experts per layer / active per token | 128 / 8 |
+| Parameters per expert | ~4.7M (≈2.4 MB at 4-bit) |
+| Non-expert parameters (attention, router, embeddings, LM head) | ~1.5B |
+| Expert weights at 4-bit | ~15 GB |
+| Expert weights read per decoded token | 48 × 8 = 384 experts ≈ 0.9 GB |
+| KV cache per token (bf16) | ~96 KB |
+
+At batch size 1, decoding is limited by how fast weights can be read, not by
+compute. So the main design question is **where each weight lives and where it
+is computed**, not how to do more FLOPs.
+
+## Placement: move compute to the data
+
+On consumer machines the memory paths are ordered roughly like this:
+
+| Path | Typical bandwidth |
+|---|---|
+| GPU reading its own VRAM | hundreds of GB/s |
+| CPU reading system RAM | tens of GB/s |
+| Copying from RAM to the GPU over PCIe | ~10–25 GB/s |
+| Reading from an NVMe SSD | a few GB/s |
+
+Three rules follow from this:
+
+1. **Experts that are not on the GPU are computed on the CPU.** The CPU reads
+   RAM faster than PCIe can copy it to the GPU, so copying an expert to the GPU
+   for a single token costs more than computing it where it is. The input to an
+   expert is one hidden-state vector (a few KB), so sending the activation to
+   the CPU is cheap.
+2. **The SSD is a cold tier.** It is used for loading the model, and only for
+   models that do not fit in RAM. It must not be on the per-token path for the
+   target model.
+3. **Prefill and decode are different.** Prefill processes many tokens at once
+   and touches almost every expert in each layer. There, streaming a whole
+   layer's experts to the GPU and running them as a batch can pay off, because
+   the transfer is shared across many tokens. This is an optimisation for later,
+   not part of the MVP.
+
+### Tiers
+
+```text
+GPU    attention, router, LM head, KV cache, hot-expert cache (later)
+ ▲
+RAM    all expert weights (memory-mapped); missed experts run on the CPU
+ ▲
+SSD    model file; read on load, or when the model exceeds RAM
+```
+
+### VRAM use
+
+VRAM is filled in this order, and whatever is left over becomes the hot-expert
+cache:
+
+1. Attention and router weights.
+2. LM head.
+3. KV cache, sized for the configured context length.
+4. CUDA context and scratch space.
+5. Hot-expert cache.
+
+On a GPU with a few GB of VRAM, the expert cache can only hold a small fraction
+of all experts, so it must hold the right ones. See
+[Hot-expert cache](#hot-expert-cache).
+
+### Per-token decode flow (target design)
+
+1. Embedding lookup (CPU, it is just a row copy).
+2. For each layer:
+   1. Attention on the GPU, KV cache in VRAM.
+   2. Router on the GPU, producing the top-8 expert IDs and gate weights.
+   3. Split the expert IDs into GPU-cached and CPU sets. Run both sets in parallel.
+   4. Combine the expert outputs with the gate weights.
+3. LM head on the GPU, then sampling.
+
+A later optimisation is to run the next layer's router on the current hidden
+state to predict which experts are needed next, and prefetch them.
+
+### Hot-expert cache
+
+The GPU keeps copies of frequently used experts so that they run on the GPU
+instead of the CPU. The copy in RAM is always the source of truth. Weights are
+read-only, so evicting a cached expert just drops it: there is nothing to write
+back and no coherence problem.
+
+**Promotion never blocks a token.** A missed expert is computed on the CPU as
+usual. Copying it to the GPU happens in the background and only helps later
+tokens.
+
+**Admission is by frequency, not recency.** Each token visits 48 × 8 = 384
+experts, and the cache holds only a small fraction of all experts. Caching every
+miss (LRU) would copy most of those experts every token, saturate PCIe and evict
+the experts that are actually hot. Instead:
+
+- Each `(layer, expert)` pair has a decaying score: +1 on every use, multiplied
+  by a decay factor (for example 0.99) at the end of every token.
+- At the end of each token, the highest-scoring missed experts are candidates.
+  A candidate replaces the lowest-scoring cached expert only if its score is
+  higher by a margin, so that two experts with similar scores do not keep
+  swapping.
+- At most K experts are promoted per token (configurable). This bounds PCIe
+  traffic, and also the RAM bandwidth that the copies take away from CPU expert
+  compute.
+- At startup the cache is filled from recorded routing statistics (see M2), so
+  it does not start cold.
+
+**Copy path.**
+
+```text
+memory-mapped GGUF (pageable RAM)
+   │  CPU copy: the expert's slices of the gate, up and down tensors
+   ▼
+pinned staging ring (a few slots)
+   │  cudaMemcpyAsync on a dedicated copy stream, then record an event
+   ▼
+VRAM slot pool (one allocation, split into equal-size slots)
+```
+
+- All experts in a model have the same quantised size, so VRAM is allocated
+  once at startup and split into fixed-size slots.
+- Copies go through pinned staging memory, because asynchronous copies from
+  pageable memory are not truly asynchronous, and pinning a large file mapping
+  is not reliable on all platforms.
+- Staging is where the layout changes. GGUF stores an expert's gate, up and
+  down weights in three separate tensors; a slot holds them as one contiguous
+  block. Staging can also repack `Q4_0` blocks into a GPU-friendly layout
+  (scales and 4-bit values stored separately).
+- The GPU expert kernel takes an array of slot pointers, so cached experts do
+  not need to be next to each other in VRAM.
+
+**Slot states.**
+
+```text
+Free ──start copy──► Loading ──copy event done──► Ready
+ ▲                                                  │
+ └──── no kernel uses it any more ◄── Evicting ◄────┘ chosen as victim
+```
+
+- Only `Ready` slots count as hits. An expert that is still `Loading` is treated
+  as a miss and computed on the CPU. Nothing waits for a copy.
+- A kernel already queued on the compute stream may still read a slot that has
+  been chosen for eviction. So the slot is first marked `Evicting` (no new
+  kernel uses it), and the copy stream waits on an end-of-token event from the
+  compute stream before overwriting it. This avoids per-slot reference counts,
+  at the cost of reusing a slot one token later.
+
+## Weight format
+
+The first version reads **GGUF only**. We do not define our own format, and we
+do not load Hugging Face safetensors.
+
+Why GGUF:
+
+- It is the standard format for local inference. llama.cpp, Ollama, LM Studio
+  and other local runtimes use it, and quantised builds of our target models
+  are already published in it.
+- The target MoE model needs quantisation to fit in RAM. safetensors releases
+  are usually full precision, and quantised safetensors come in many competing
+  schemes. GGUF carries its quantisation in one well-defined format.
+- It is designed to be memory-mapped and has a tensor index in its header.
+
+What we support:
+
+- Tensor types `F16`, `BF16`, `Q8_0` and `Q4_0`. Loading a file that uses any
+  other type is an error. `Q4_0` and `Q8_0` are simple block formats (one scale
+  per 32 weights), so their kernels are small. K-quants (`Q4_K` and others) give
+  better quality and can be added later.
+- Model files are produced with llama.cpp's tools: `convert_hf_to_gguf.py` for a
+  lossless `BF16` file, and `llama-quantize --pure` for a file that uses one
+  quantisation type throughout. We do not write a converter.
+
+How we check correctness:
+
+- `BF16` GGUF output is compared with `transformers` running the original
+  Hugging Face weights. The conversion is lossless, so logits should match
+  within floating-point tolerance.
+- Quantised output is compared with llama.cpp running the same GGUF file.
+
+The tokenizer is the exception. GGUF files embed tokenizer data, but rebuilding
+a tokenizer from it is error-prone for large vocabularies. The first version
+loads the model's original `tokenizer.json` instead. Reading the tokenizer from
+GGUF metadata is later work, tested against `tokenizer.json`.
+
+GGUF stores each layer's experts as three 3D tensors (gate, up, down), so
+reading one expert means three reads instead of one. This does not matter while
+experts live in RAM. If it turns out to matter for the SSD tier (M5), we can
+generate a re-laid-out cache file from the GGUF file. That file would be a
+derived cache, not a new model format.
+
+## Module layout
+
+All modules live in the `inference` crate. We do not add a backend trait until a
+second backend (CUDA) exists and we can see what it actually needs.
+
+| Module | Responsibility |
+|---|---|
+| `config` | Model hyperparameters, from GGUF metadata |
+| `weights` | Memory-mapped GGUF loading, zero-copy tensor views |
+| `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
+| `ops::cpu` | matmul (including quantised), RMSNorm, RoPE, softmax, SiLU |
+| `ops::cuda` | GPU kernels, behind the `cuda` feature (from M3) |
+| `kv_cache` | Contiguous per-layer KV buffers. No paging |
+| `moe` | Router, top-k selection, expert placement and caching (from M2) |
+| `sampler` | Greedy first, then temperature and top-p |
+| `engine` | Single-sequence generate loop with streaming output |
+
+## Dependencies
+
+Following the project's rule of few dependencies:
+
+| Crate | Why |
+|---|---|
+| `memmap2` | Memory-mapped weight files |
+| `half` | bf16 and f16 types |
+| `tokenizers` | BPE tokenizer. Writing our own is possible later but not needed now |
+| `cudarc` | CUDA driver, cuBLAS and NVRTC bindings. Optional, behind `cuda` |
+
+The GGUF header is a simple binary layout, so we parse it ourselves instead of
+adding a crate.
+
+## Platform notes
+
+Windows is a first-class target, alongside Linux.
+
+- **Native Windows, not WSL2.** WSL2 gets only part of the host RAM by default,
+  which can be too little to hold the expert weights. Reading files on the
+  Windows drive from WSL2 is also slow.
+- **CUDA is an optional feature.** `cudarc` uses dynamic loading, so the crate
+  builds and tests on CI machines without a GPU or the CUDA toolkit.
+- **Kernels compile at runtime with NVRTC.** This avoids running `nvcc` from
+  `build.rs`, which is a common source of Windows build problems. Dense bf16
+  GEMM uses cuBLAS.
+- **CPU kernels use `std::arch`.** The main hot path is a 4-bit dot product with
+  AVX2, and AVX-512 where available. On CPUs with performance and efficiency
+  cores, compute threads should run on performance cores.
+- **SSD tier (M5).** Windows has no `io_uring`. Use unbuffered positioned reads
+  (`FILE_FLAG_NO_BUFFERING`) on a thread pool, or the Windows 11 I/O ring API.
+  Until then the OS page cache is the RAM tier, and `PrefetchVirtualMemory`
+  (Windows) or `madvise` (Linux) can warm it.
+
+## Milestones
+
+Each milestone lands as a series of small PRs. We start with a dense model,
+because a Qwen3 dense model and Qwen3 MoE share everything except the FFN block.
+
+| Milestone | Scope | Done when |
+|---|---|---|
+| **M0: correctness** | GGUF loading, Qwen3-0.6B as `BF16` GGUF, CPU only | Logits match `transformers` within tolerance. CI runs the same check on a randomly initialised 2-layer model |
+| **M1: dense MVP** | `Q4_0`/`Q8_0` kernels, fast CPU path | Qwen3-4B generates text on the CPU; quantised output matches llama.cpp within tolerance |
+| **M2: MoE on CPU** | Replace the FFN with router + experts; record routing traces | Qwen3-30B-A3B generates text on the CPU; routing traces are saved for analysis |
+| **M3: CUDA** | Attention, router, LM head and KV cache on the GPU; experts stay on the CPU | Same outputs as M2, faster prefill and decode |
+| **M4: hot-expert cache** | Frequency-based admission, background promotion, warm start from M2 routing statistics | Measured speedup over M3 |
+| **M5: SSD tier** | Explicit SSD reads, prefetching, models larger than RAM | A model that does not fit in RAM runs |
