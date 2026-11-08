@@ -6,10 +6,15 @@
 #    a client key and the container's host key. Both live on the host so the
 #    host key stays the same across container rebuilds.
 # 3. Writes a managed `Host nerva-dev` block into %USERPROFILE%\.ssh\config.
+# 4. Copies the host's git and gh settings, plus the gh token, into
+#    %USERPROFILE%\.nerva-dev\host, which the container reads on every start
+#    (sync-host-config.sh). Copies instead of file mounts because a single-file
+#    bind mount goes stale when git rewrites .gitconfig, and because gh on Windows
+#    keeps its token in the Credential Manager, which the container cannot reach.
 $ErrorActionPreference = 'Stop'
 
 $userHome = $env:USERPROFILE
-foreach ($d in 'nerva-data', '.cache\huggingface', '.claude', '.ssh\nerva-dev') {
+foreach ($d in 'nerva-data', '.cache\huggingface', '.claude', '.ssh\nerva-dev', '.nerva-dev\host') {
     New-Item -ItemType Directory -Force -Path (Join-Path $userHome $d) | Out-Null
 }
 
@@ -54,3 +59,31 @@ $pattern = '(?s)' + [regex]::Escape($begin) + '.*?' + [regex]::Escape($end) + '\
 $config = [regex]::Replace($config, $pattern, '')
 if ($config.Length -gt 0 -and -not $config.EndsWith("`n")) { $config += "`n" }
 [IO.File]::WriteAllText($configPath, $config + $block + "`n", $utf8)
+
+# Host git and gh settings. Each file is removed when the host has none, so the
+# container never keeps a stale copy.
+$hostDir = Join-Path $userHome '.nerva-dev\host'
+$copies = @{
+    'gitconfig'     = Join-Path $userHome '.gitconfig'
+    'gh-config.yml' = Join-Path $env:APPDATA 'GitHub CLI\config.yml'
+}
+foreach ($name in $copies.Keys) {
+    $dest = Join-Path $hostDir $name
+    if (Test-Path $copies[$name]) {
+        Copy-Item -Force $copies[$name] $dest
+    } else {
+        Remove-Item -Force -ErrorAction SilentlyContinue $dest
+    }
+}
+
+$tokenPath = Join-Path $hostDir 'gh-token'
+$token = $null
+if (Get-Command gh -ErrorAction SilentlyContinue) {
+    $token = (gh auth token --hostname github.com 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { $token = $null }
+}
+if ($token) {
+    [IO.File]::WriteAllText($tokenPath, $token, $utf8)
+} else {
+    Remove-Item -Force -ErrorAction SilentlyContinue $tokenPath
+}
