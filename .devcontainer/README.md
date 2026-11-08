@@ -2,7 +2,8 @@
 
 A Linux development environment for Nerva with NVIDIA GPU access, built for
 Docker Desktop on Windows. It includes the pinned Rust toolchain, the CUDA 12.8
-toolkit, the Hugging Face CLI (`hf`) and Claude Code (`claude`). You can open it
+toolkit, the Hugging Face CLI (`hf`), the GitHub CLI (`gh`) and Claude Code
+(`claude`), and VS Code gets the Rust and Python extensions. You can open it
 in VS Code or connect over SSH as `nerva-dev`, for example from Claude Desktop.
 
 ## Host requirements (Windows)
@@ -50,6 +51,7 @@ container cannot use more than the VM has.
 | `%USERPROFILE%\.cache\huggingface` | `/home/vscode/.cache/huggingface` (`HF_HOME`) | shared Hugging Face cache and login token |
 | `%USERPROFILE%\.claude` | `/home/vscode/.claude` (`CLAUDE_CONFIG_DIR`) | Claude Code login, settings, skills and history |
 | `%USERPROFILE%\.ssh\nerva-dev` | `/home/vscode/.nerva-ssh` (read-only) | SSH keys for `nerva-dev` |
+| `%USERPROFILE%\.nerva-dev\host` | `/home/vscode/.nerva-host` (read-only) | copies of the host's git and gh settings (see below) |
 | volume `nerva-target` | `/workspaces/nerva/target` | build output |
 | volume `nerva-cargo-registry` | `/usr/local/cargo/registry` | crate downloads |
 
@@ -79,6 +81,34 @@ Things to know about sharing the folder:
 - Both sides use the same OAuth token file. If you are asked to sign in again
   on one side, sign in there; the other side picks up the new token.
 - The container can read your Claude credentials. Only run code you trust in it.
+
+## Git and GitHub CLI
+
+The container uses your Windows git and `gh` settings, refreshed on every
+container start:
+
+1. `init-host.ps1` copies `%USERPROFILE%\.gitconfig`,
+   `%APPDATA%\GitHub CLI\config.yml` and the token from `gh auth token` into
+   `%USERPROFILE%\.nerva-dev\host`. A file is removed there when the host has
+   none, for example after `gh auth logout`.
+2. `sync-host-config.sh` regenerates `~/.gitconfig` in the container. It includes
+   the host copy, then replaces the Windows-only settings: the editor (VS Code in
+   VS Code terminals, `vi` over SSH), `safe.directory` for the workspace, and the
+   GitHub credential helper (`gh auth git-credential`). It copies the gh config and
+   runs `gh auth login --with-token`, so `git push` to GitHub and `gh` work without
+   a separate sign-in.
+
+Things to know:
+
+- `git config --global` writes to the regenerated `~/.gitconfig` and is lost on
+  the next start. Put container-only settings in `~/.gitconfig.local`, which is
+  included last.
+- Changes on the host apply after the container restarts.
+- The gh token is stored in plain text in `%USERPROFILE%\.nerva-dev\host\gh-token`
+  and in the container's `~/.config/gh/hosts.yml`. As with the Claude
+  credentials, only run code you trust in the container.
+- If the GitHub login fails at start (for example without network), the start
+  continues; run `gh auth login` in the container or restart it.
 
 ## SSH (`ssh nerva-dev`)
 

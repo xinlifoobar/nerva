@@ -15,7 +15,8 @@
     "ghcr.io/devcontainers/features/rust:1": {
       "version": "1.99.1",
       "profile": "minimal"
-    }
+    },
+    "ghcr.io/devcontainers/features/github-cli:1": {}
   },
   "remoteUser": "vscode",
 
@@ -50,7 +51,10 @@
   //   %USERPROFILE%\.claude               -> ~/.claude (Claude Code login, settings,
   //                                          skills; see README for caveats)
   //   %USERPROFILE%\.ssh\nerva-dev        -> ~/.nerva-ssh, read-only (SSH keys only)
-  // init-host.ps1 runs on the Windows host, creates them and sets up `ssh nerva-dev`.
+  //   %USERPROFILE%\.nerva-dev\host       -> ~/.nerva-host, read-only (copies of the
+  //                                          host's .gitconfig, gh config and gh token)
+  // init-host.ps1 runs on the Windows host, creates them, refreshes the git/gh
+  // copies and sets up `ssh nerva-dev`.
   // Build output and the cargo registry live in named volumes because bind mounts
   // from Windows are slow for many small files.
   "initializeCommand": [
@@ -59,6 +63,7 @@
   ],
   "mounts": [
     "source=${localEnv:USERPROFILE}/.ssh/nerva-dev,target=/home/vscode/.nerva-ssh,type=bind,readonly",
+    "source=${localEnv:USERPROFILE}/.nerva-dev/host,target=/home/vscode/.nerva-host,type=bind,readonly",
     "source=${localEnv:USERPROFILE}/nerva-data,target=/data,type=bind",
     "source=${localEnv:USERPROFILE}/.cache/huggingface,target=/home/vscode/.cache/huggingface,type=bind",
     "source=${localEnv:USERPROFILE}/.claude,target=/home/vscode/.claude,type=bind",
@@ -72,14 +77,21 @@
   // The installer puts `claude` in ~/.local/bin, which is not on the PATH that
   // /etc/environment gives SSH sessions, so link it into /usr/local/bin.
   "postCreateCommand": "sudo chown vscode:vscode /home/vscode/.cache && sudo chown -R vscode:vscode /usr/local/cargo/registry ${containerWorkspaceFolder}/target && rustup show active-toolchain && cargo fetch && curl -fsSL https://claude.ai/install.sh | bash && sudo ln -sf /home/vscode/.local/bin/claude /usr/local/bin/claude",
-  "postStartCommand": "bash ${containerWorkspaceFolder}/.devcontainer/start-sshd.sh",
+  "postStartCommand": {
+    "sshd": "bash ${containerWorkspaceFolder}/.devcontainer/start-sshd.sh",
+    "host-config": "bash ${containerWorkspaceFolder}/.devcontainer/sync-host-config.sh"
+  },
 
   "customizations": {
     "vscode": {
       "extensions": [
         "rust-lang.rust-analyzer",
         "tamasfe.even-better-toml",
-        "vadimcn.vscode-lldb"
+        "vadimcn.vscode-lldb",
+        // Python, for the reference tooling under scripts/.
+        "ms-python.python",
+        "ms-python.vscode-pylance",
+        "ms-python.debugpy"
       ]
     }
   }
