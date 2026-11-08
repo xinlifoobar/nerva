@@ -5,11 +5,8 @@ The reference is Hugging Face `transformers` running in float32. The GGUF file
 is produced by llama.cpp's own converter (`convert_hf_to_gguf.py --outtype bf16`),
 so the tests also check that we read real converter output correctly.
 
-Requirements (use a throwaway venv, these are not project dependencies):
-
-    pip install torch --index-url https://download.pytorch.org/whl/cpu
-    pip install transformers numpy safetensors sentencepiece
-    git clone https://github.com/ggml-org/llama.cpp && pip install ./llama.cpp/gguf-py
+Setup is in CONTRIBUTING.md ("Python scripts"): a venv from
+scripts/requirements.txt and a llama.cpp checkout at the pinned commit.
 
 Usage:
 
@@ -19,9 +16,9 @@ Usage:
     # A real model, e.g. from `hf download Qwen/Qwen3-0.6B`. Not committed.
     reference_logits.py --llama-cpp PATH model HF_DIR OUT_DIR
 
-Each run writes a `.gguf` file and a `.ref.bin` file (`qwen3-tiny.*` or `model.*`). The `.ref.bin` layout,
-all little-endian: u32 token count N, u32 vocab size V, N u32 token ids,
-then N*V f32 logits (row per token).
+Each run writes a `.gguf` file and a `.ref.bin` file (`qwen3-tiny.*` or
+`model.*`). The `.ref.bin` layout, all little-endian: u32 token count N,
+u32 vocab size V, N u32 token ids, then N*V f32 logits (row per token).
 """
 
 import argparse
@@ -54,7 +51,9 @@ def reference(model: torch.nn.Module, tokens: list[int]) -> torch.Tensor:
 
 
 def convert(llama_cpp: Path, hf_dir: Path, out: Path, *, no_vocab: bool) -> None:
-    args = [str(hf_dir), "--outtype", "bf16", "--outfile", str(out)]
+    # A fixed name keeps the output reproducible; by default the converter
+    # names the model after its input directory, which for `tiny` is random.
+    args = [str(hf_dir), "--outtype", "bf16", "--outfile", str(out), "--model-name", out.stem]
     if not no_vocab:
         subprocess.run([sys.executable, str(llama_cpp / "convert_hf_to_gguf.py"), *args], check=True)
         return
