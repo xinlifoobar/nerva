@@ -91,5 +91,6 @@ only when code actually needs them.
 
 ## Current state
 
-Bootstrap only. Each crate has a minimal entry point (`lib.rs` with crate docs, or
-`main.rs` for `cli`). See the [README roadmap](../README.md#roadmap) for the planned order of work.
+`inference` loads Qwen3 dense models from GGUF and runs them on the CPU (milestone
+M0 in [inference.md](inference.md#milestones)). The other crates are still bootstrap
+only: a minimal entry point (`lib.rs` with crate docs, or `main.rs` for `cli`). See the [README roadmap](../README.md#roadmap) for the planned order of work.

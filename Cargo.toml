@@ -24,6 +24,10 @@ harness-plugin = { path = "crates/harness-plugin" }
 inference = { path = "crates/inference" }
 agent-sandbox = { path = "crates/agent-sandbox" }
 
+# Third-party.
+half = "2.7"
+memmap2 = "0.9"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

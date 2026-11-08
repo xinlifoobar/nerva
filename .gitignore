@@ -8,6 +8,10 @@
 .DS_Store
 Thumbs.db
 
+# Python (tooling under scripts/)
+/.venv/
+__pycache__/
+
 # Local env and secrets
 .env
 .env.*
@@ -17,3 +21,6 @@ Thumbs.db
 *.safetensors
 *.gguf
 *.bin
+# Except the tiny model the inference tests check in CI.
+!/crates/inference/tests/fixtures/*.gguf
+!/crates/inference/tests/fixtures/*.bin

@@ -1,0 +1,19 @@
+# Packages for the Python tools under scripts/. Not needed to build or test
+# the Rust workspace. Setup: see "Python scripts" in CONTRIBUTING.md.
+#
+# Pinned exactly: the committed test fixtures were generated with these
+# versions. If you change one, regenerate the fixtures in the same PR.
+
+# CPU-only torch; the CUDA wheels are several GB and the scripts don't use a GPU.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+
+transformers==5.22.2
+tokenizers==0.23.3
+safetensors==0.8.0
+numpy==2.5.4
+
+# llama.cpp's convert_hf_to_gguf.py and its bundled gguf-py.
+sentencepiece==0.2.3
+PyYAML==6.0.3
+tqdm==4.70.1
