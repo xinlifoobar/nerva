@@ -141,6 +141,36 @@ pub struct Header {
 impl Header {
     /// Parses the header of a GGUF file held in `bytes` and checks that every
     /// tensor lies inside `bytes`.
+    ///
+    /// Layout, all little-endian. A string is a `u64` byte length followed by
+    /// that many UTF-8 bytes, with no terminator.
+    ///
+    /// ```text
+    /// magic          4 bytes, "GGUF"
+    /// version        u32, 2 or 3
+    /// tensor_count   u64
+    /// kv_count       u64
+    ///
+    /// kv_count times:
+    ///   key          string
+    ///   value_type   u32 (0 u8, 1 i8, 2 u16, 3 i16, 4 u32, 5 i32, 6 f32,
+    ///                     7 bool, 8 string, 9 array, 10 u64, 11 i64, 12 f64)
+    ///   value        sized by value_type; an array is
+    ///                u32 item type, u64 count, then the items
+    ///
+    /// tensor_count times:
+    ///   name         string
+    ///   n_dims       u32
+    ///   dims         u64 × n_dims, innermost (contiguous) dimension first
+    ///   type         u32, a ggml type id (0 F32, 1 F16, 30 BF16, ...)
+    ///   offset       u64, from the start of the data section
+    ///
+    /// padding        zeros up to a multiple of general.alignment (default 32)
+    /// data section   tensor data; every offset is also a multiple of the alignment
+    /// ```
+    ///
+    /// Only the metadata and the tensor index are read here. Tensor data is
+    /// left in place, so parsing never touches the bulk of the file.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader { bytes, pos: 0 };
         if r.take(4)? != MAGIC {
