@@ -4,19 +4,17 @@ use std::path::Path;
 
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::gguf::{GgufFile, TensorType};
+use crate::gguf::{GgufFile, TensorInfo};
 use crate::kv_cache::KvCache;
 use crate::ops::cpu;
 
-/// A weight matrix inside the mapped file. Kept as an offset rather than a
-/// slice so [`Model`] can own the file without borrowing from itself.
-#[derive(Debug, Clone, Copy)]
+/// A weight matrix inside the mapped file. Kept as its index entry rather than
+/// a slice so [`Model`] can own the file without borrowing from itself.
+#[derive(Debug, Clone)]
 struct Matrix {
-    dtype: TensorType,
+    info: TensorInfo,
     rows: usize,
     cols: usize,
-    offset: usize,
-    size: usize,
 }
 
 #[derive(Debug)]
@@ -77,11 +75,11 @@ impl Model {
             .collect::<Result<Vec<_>>>()?;
 
         let embd = matrix("token_embd.weight", c.vocab_size, c.hidden_size)?;
-        // Models with tied embeddings (e.g. Qwen3-0.6B) have no separate LM head.
+        // Files for models with tied embeddings may have no separate LM head.
         let output = if file.tensor_info("output.weight").is_some() {
             matrix("output.weight", c.vocab_size, c.hidden_size)?
         } else {
-            embd
+            embd.clone()
         };
         let output_norm = vector("output_norm.weight", c.hidden_size)?;
 
@@ -130,10 +128,10 @@ impl Model {
         let group = c.n_heads / c.n_kv_heads;
         let scale = 1.0 / (hd as f32).sqrt();
 
-        let row_bytes = self.embd.cols * self.embd.dtype.element_size();
+        let row_bytes = self.embd.cols * self.embd.info.dtype.element_size();
         let embd = self.bytes(&self.embd);
         cpu::decode(
-            self.embd.dtype,
+            self.embd.info.dtype,
             &embd[token as usize * row_bytes..],
             &mut s.x,
         );
@@ -196,12 +194,12 @@ impl Model {
     }
 
     fn bytes(&self, m: &Matrix) -> &[u8] {
-        &self.file.bytes()[m.offset..m.offset + m.size]
+        self.file.data(&m.info)
     }
 
     fn matvec(&self, m: &Matrix, x: &[f32], out: &mut [f32]) {
         debug_assert_eq!((m.rows, m.cols), (out.len(), x.len()));
-        cpu::matvec(m.dtype, self.bytes(m), x, out);
+        cpu::matvec(m.info.dtype, self.bytes(m), x, out);
     }
 }
 
@@ -241,39 +239,18 @@ fn add(x: &mut [f32], y: &[f32]) {
     }
 }
 
-fn shape_error(name: &str, expected: Vec<u64>, actual: &[u64]) -> Error {
-    Error::ShapeMismatch {
-        tensor: name.into(),
-        expected,
-        actual: actual.to_vec(),
-    }
-}
-
 fn matrix(file: &GgufFile, name: &str, rows: usize, cols: usize) -> Result<Matrix> {
-    let info = file
-        .tensor_info(name)
-        .ok_or_else(|| Error::MissingTensor(name.into()))?;
-    let expected = vec![cols as u64, rows as u64];
-    if info.dims != expected {
-        return Err(shape_error(name, expected, &info.dims));
-    }
+    let info = file.require_tensor(name, &[rows as u64, cols as u64])?;
     Ok(Matrix {
-        dtype: info.dtype,
+        info: info.clone(),
         rows,
         cols,
-        offset: info.offset,
-        size: info.size,
     })
 }
 
 fn vector(file: &GgufFile, name: &str, len: usize) -> Result<Vec<f32>> {
-    let t = file
-        .tensor(name)
-        .ok_or_else(|| Error::MissingTensor(name.into()))?;
-    if t.dims != [len as u64] {
-        return Err(shape_error(name, vec![len as u64], t.dims));
-    }
+    let info = file.require_tensor(name, &[len as u64])?;
     let mut out = vec![0.0; len];
-    cpu::decode(t.dtype, t.data, &mut out);
+    cpu::decode(info.dtype, file.data(info), &mut out);
     Ok(out)
 }

@@ -123,10 +123,11 @@ pub struct TensorInfo {
     /// Dimensions, innermost (contiguous) first, as GGUF stores them. A PyTorch
     /// weight of shape `[out, in]` has `dims == [in, out]`.
     pub dims: Vec<u64>,
-    /// Absolute byte offset of the data in the file.
-    pub offset: usize,
+    /// Absolute byte offset of the data in the file. Private so that only the
+    /// parser, which checked it against the file length, can set it.
+    offset: usize,
     /// Size of the data in bytes.
-    pub size: usize,
+    size: usize,
 }
 
 /// Parsed header of a GGUF file: metadata and tensor index.
@@ -174,13 +175,15 @@ impl Header {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader { bytes, pos: 0 };
         if r.take(4)? != MAGIC {
-            return Err(invalid("bad magic"));
+            return Err(Error::invalid_gguf("bad magic"));
         }
         let version = r.u32()?;
         // v1 used 32-bit counts; v2 and v3 have the same little-endian layout
         // (v3 only added big-endian files, which we do not accept).
         if !(2..=3).contains(&version) {
-            return Err(invalid(format!("unsupported version {version}")));
+            return Err(Error::invalid_gguf(format!(
+                "unsupported version {version}"
+            )));
         }
         let tensor_count = r.u64()?;
         let kv_count = r.u64()?;
@@ -196,8 +199,8 @@ impl Header {
         let alignment = match metadata.get("general.alignment") {
             Some(v) => v
                 .as_u64()
-                .filter(|a| *a > 0 && a.is_power_of_two())
-                .ok_or_else(|| invalid("general.alignment must be a power of two"))?,
+                .filter(|a| a.is_power_of_two())
+                .ok_or_else(|| Error::invalid_gguf("general.alignment must be a power of two"))?,
             None => DEFAULT_ALIGNMENT,
         };
 
@@ -206,7 +209,9 @@ impl Header {
             let name = r.string()?;
             let n_dims = r.u32()?;
             if n_dims > 4 {
-                return Err(invalid(format!("tensor `{name}` has {n_dims} dimensions")));
+                return Err(Error::invalid_gguf(format!(
+                    "tensor `{name}` has {n_dims} dimensions"
+                )));
             }
             let dims = (0..n_dims).map(|_| r.u64()).collect::<Result<Vec<_>>>()?;
             let type_id = r.u32()?;
@@ -222,23 +227,27 @@ impl Header {
         let mut tensors = HashMap::new();
         for (name, dims, dtype, offset) in infos {
             if offset % alignment != 0 {
-                return Err(invalid(format!("tensor `{name}` is not aligned")));
+                return Err(Error::invalid_gguf(format!(
+                    "tensor `{name}` is not aligned"
+                )));
             }
             let elements = dims
                 .iter()
                 .try_fold(1u64, |acc, d| acc.checked_mul(*d))
-                .ok_or_else(|| invalid(format!("tensor `{name}` is too large")))?;
+                .ok_or_else(|| Error::invalid_gguf(format!("tensor `{name}` is too large")))?;
             let size = elements
                 .checked_mul(dtype.element_size() as u64)
-                .ok_or_else(|| invalid(format!("tensor `{name}` is too large")))?;
+                .ok_or_else(|| Error::invalid_gguf(format!("tensor `{name}` is too large")))?;
             let start = data_start
                 .checked_add(offset)
-                .ok_or_else(|| invalid(format!("tensor `{name}` offset overflows")))?;
+                .ok_or_else(|| Error::invalid_gguf(format!("tensor `{name}` offset overflows")))?;
             let end = start
                 .checked_add(size)
-                .ok_or_else(|| invalid(format!("tensor `{name}` offset overflows")))?;
+                .ok_or_else(|| Error::invalid_gguf(format!("tensor `{name}` offset overflows")))?;
             if end > bytes.len() as u64 {
-                return Err(invalid(format!("tensor `{name}` extends past end of file")));
+                return Err(Error::invalid_gguf(format!(
+                    "tensor `{name}` extends past end of file"
+                )));
             }
             let info = TensorInfo {
                 dtype,
@@ -248,11 +257,57 @@ impl Header {
                 size: size as usize,
             };
             if tensors.insert(name.clone(), info).is_some() {
-                return Err(invalid(format!("duplicate tensor `{name}`")));
+                return Err(Error::invalid_gguf(format!("duplicate tensor `{name}`")));
             }
         }
 
         Ok(Header { metadata, tensors })
+    }
+
+    /// A metadata value that must be present and be a non-negative integer.
+    pub fn require_u64(&self, key: &str) -> Result<u64> {
+        self.metadata
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| Error::MissingMetadata(key.into()))
+    }
+
+    /// A metadata value that must be present and be a float.
+    pub fn require_f32(&self, key: &str) -> Result<f32> {
+        self.metadata
+            .get(key)
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .ok_or_else(|| Error::MissingMetadata(key.into()))
+    }
+
+    /// A metadata value that must be present and be a string.
+    pub fn require_str(&self, key: &str) -> Result<&str> {
+        self.metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::MissingMetadata(key.into()))
+    }
+
+    /// A tensor that must exist and have `shape`, given outermost dimension
+    /// first (`[rows, cols]` for a matrix, as PyTorch writes it).
+    ///
+    /// GGUF stores dimensions innermost first, so a `[rows, cols]` matrix has
+    /// `dims == [cols, rows]`. Callers never need to know that; a mismatch is
+    /// reported in GGUF order, matching what GGUF tools print.
+    pub fn require_tensor(&self, name: &str, shape: &[u64]) -> Result<&TensorInfo> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| Error::MissingTensor(name.into()))?;
+        if !info.dims.iter().eq(shape.iter().rev()) {
+            return Err(Error::ShapeMismatch {
+                tensor: name.into(),
+                expected: shape.iter().rev().copied().collect(),
+                actual: info.dims.clone(),
+            });
+        }
+        Ok(info)
     }
 }
 
@@ -281,14 +336,39 @@ impl GgufFile {
         &self.header.metadata
     }
 
+    /// See [`Header::require_u64`].
+    pub fn require_u64(&self, key: &str) -> Result<u64> {
+        self.header.require_u64(key)
+    }
+
+    /// See [`Header::require_f32`].
+    pub fn require_f32(&self, key: &str) -> Result<f32> {
+        self.header.require_f32(key)
+    }
+
+    /// See [`Header::require_str`].
+    pub fn require_str(&self, key: &str) -> Result<&str> {
+        self.header.require_str(key)
+    }
+
+    /// See [`Header::require_tensor`].
+    pub fn require_tensor(&self, name: &str, shape: &[u64]) -> Result<&TensorInfo> {
+        self.header.require_tensor(name, shape)
+    }
+
     /// Index entry of a tensor, by name.
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         self.header.tensors.get(name)
     }
 
-    /// The whole file. [`TensorInfo::offset`] and [`TensorInfo::size`] index into it.
-    pub fn bytes(&self) -> &[u8] {
-        &self.mmap
+    /// The raw data of the tensor that `info` describes.
+    ///
+    /// # Panics
+    ///
+    /// If `info` comes from another file. It must be one returned by this file's
+    /// [`GgufFile::tensor_info`], whose range the parser already checked.
+    pub fn data(&self, info: &TensorInfo) -> &[u8] {
+        &self.mmap[info.offset..info.offset + info.size]
     }
 
     /// Looks up a tensor by name.
@@ -297,7 +377,7 @@ impl GgufFile {
         Some(TensorView {
             dtype: info.dtype,
             dims: &info.dims,
-            data: &self.mmap[info.offset..info.offset + info.size],
+            data: self.data(info),
         })
     }
 }
@@ -313,10 +393,6 @@ pub struct TensorView<'a> {
     pub data: &'a [u8],
 }
 
-fn invalid(msg: impl Into<String>) -> Error {
-    Error::InvalidGguf(msg.into())
-}
-
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -328,7 +404,7 @@ impl<'a> Reader<'a> {
             .pos
             .checked_add(n)
             .filter(|end| *end <= self.bytes.len())
-            .ok_or_else(|| invalid("unexpected end of file"))?;
+            .ok_or_else(|| Error::invalid_gguf("unexpected end of file"))?;
         let out = &self.bytes[self.pos..end];
         self.pos = end;
         Ok(out)
@@ -355,12 +431,13 @@ impl<'a> Reader<'a> {
         usize::try_from(n)
             .ok()
             .filter(|n| *n <= self.bytes.len() - self.pos)
-            .ok_or_else(|| invalid("length exceeds file size"))
+            .ok_or_else(|| Error::invalid_gguf("length exceeds file size"))
     }
 
     fn string(&mut self) -> Result<String> {
         let n = self.len()?;
-        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| invalid("string is not UTF-8"))
+        String::from_utf8(self.take(n)?.to_vec())
+            .map_err(|_| Error::invalid_gguf("string is not UTF-8"))
     }
 
     fn value(&mut self, type_id: u32) -> Result<Value> {
@@ -375,7 +452,7 @@ impl<'a> Reader<'a> {
             7 => match self.array::<1>()?[0] {
                 0 => Value::Bool(false),
                 1 => Value::Bool(true),
-                b => return Err(invalid(format!("invalid bool {b}"))),
+                b => return Err(Error::invalid_gguf(format!("invalid bool {b}"))),
             },
             8 => Value::String(self.string()?),
             9 => {
@@ -383,7 +460,7 @@ impl<'a> Reader<'a> {
                 if item_type == 9 {
                     // Nested arrays are allowed by the spec but never used by
                     // llama.cpp; rejecting them bounds recursion depth.
-                    return Err(invalid("nested arrays are not supported"));
+                    return Err(Error::invalid_gguf("nested arrays are not supported"));
                 }
                 let n = self.len()?;
                 let items = (0..n)
@@ -394,7 +471,7 @@ impl<'a> Reader<'a> {
             10 => Value::U64(u64::from_le_bytes(self.array()?)),
             11 => Value::I64(i64::from_le_bytes(self.array()?)),
             12 => Value::F64(f64::from_le_bytes(self.array()?)),
-            t => return Err(invalid(format!("unknown metadata type {t}"))),
+            t => return Err(Error::invalid_gguf(format!("unknown metadata type {t}"))),
         })
     }
 }
@@ -575,5 +652,82 @@ mod tests {
             .kv("s", 8, u64::MAX.to_le_bytes().to_vec())
             .build();
         assert!(matches!(Header::parse(&bytes), Err(Error::InvalidGguf(_))));
+    }
+
+    #[test]
+    fn require_returns_typed_values() {
+        let h = Header::parse(&sample().build()).unwrap();
+        assert_eq!(h.require_str("general.architecture").unwrap(), "qwen3");
+        assert_eq!(h.require_u64("x.count").unwrap(), 28);
+        assert_eq!(h.require_f32("x.eps").unwrap(), 1e-6);
+    }
+
+    #[test]
+    fn require_rejects_missing_keys_and_wrong_types() {
+        fn missing<T>(r: Result<T>, key: &str) -> bool {
+            matches!(r, Err(Error::MissingMetadata(k)) if k == key)
+        }
+        let h = Header::parse(&sample().build()).unwrap();
+        assert!(missing(h.require_u64("x.nope"), "x.nope"));
+        assert!(missing(h.require_f32("x.nope"), "x.nope"));
+        assert!(missing(h.require_str("x.nope"), "x.nope"));
+        // Present, but not the requested type.
+        assert!(missing(h.require_u64("x.eps"), "x.eps"));
+        assert!(missing(h.require_f32("x.count"), "x.count"));
+        assert!(missing(h.require_str("x.flag"), "x.flag"));
+        assert!(missing(h.require_u64("x.list"), "x.list"));
+    }
+
+    #[test]
+    fn require_tensor_takes_outermost_first() {
+        let h = Header::parse(&sample().build()).unwrap();
+        // "a" is stored with dims [3]; "b" with dims [2, 2].
+        assert_eq!(h.require_tensor("a", &[3]).unwrap().dims, [3]);
+        assert_eq!(
+            h.require_tensor("b", &[2, 2]).unwrap().dtype,
+            TensorType::BF16
+        );
+
+        let wide = Builder::new().tensor("w", &[4, 2], 0, vec![0; 32]).build();
+        let h = Header::parse(&wide).unwrap();
+        // GGUF dims [4, 2] mean 2 rows of 4.
+        assert!(h.require_tensor("w", &[2, 4]).is_ok());
+        assert!(matches!(
+            h.require_tensor("w", &[4, 2]),
+            Err(Error::ShapeMismatch { expected, actual, .. })
+                if expected == [2, 4] && actual == [4, 2]
+        ));
+    }
+
+    #[test]
+    fn require_tensor_rejects_missing_and_wrong_rank() {
+        let h = Header::parse(&sample().build()).unwrap();
+        assert!(matches!(
+            h.require_tensor("nope", &[3]),
+            Err(Error::MissingTensor(n)) if n == "nope"
+        ));
+        assert!(matches!(
+            h.require_tensor("a", &[3, 1]),
+            Err(Error::ShapeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn checks_alignment() {
+        let with_alignment = |type_id, payload: Vec<u8>| {
+            Builder::new()
+                .kv("general.alignment", type_id, payload)
+                .build()
+        };
+
+        assert!(Header::parse(&with_alignment(4, 64u32.to_le_bytes().to_vec())).is_ok());
+        for bad in [
+            with_alignment(4, 0u32.to_le_bytes().to_vec()),
+            with_alignment(4, 48u32.to_le_bytes().to_vec()),
+            with_alignment(5, (-32i32).to_le_bytes().to_vec()),
+            with_alignment(8, str_payload("32")),
+        ] {
+            assert!(matches!(Header::parse(&bad), Err(Error::InvalidGguf(_))));
+        }
     }
 }

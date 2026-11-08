@@ -42,6 +42,13 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// Shorthand for [`Error::InvalidGguf`], used wherever file contents are checked.
+    pub(crate) fn invalid_gguf(msg: impl Into<String>) -> Self {
+        Error::InvalidGguf(msg.into())
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
