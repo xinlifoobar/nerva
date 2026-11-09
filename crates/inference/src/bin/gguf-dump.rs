@@ -1,16 +1,15 @@
 //! `gguf-dump`: print the contents of a GGUF file.
 //!
 //! Shows the header, metadata key/value pairs and tensor info entries, and
-//! hex-dumps the raw data of a single tensor. Only the requested byte range is
-//! read, so it works on multi-GB model files.
+//! hex-dumps the raw data of a single tensor. The file is memory-mapped, so only
+//! the pages shown are read, even for multi-GB model files.
 
 use std::error::Error;
-use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use inference::gguf::{RawHeader, RawTensorInfo, Value};
+use inference::gguf::{GgufFile, Header, TensorInfo, Value};
 
 const USAGE: &str = "\
 usage: gguf-dump <file> [command]
@@ -50,70 +49,8 @@ struct Args {
     command: Command,
 }
 
-/// ggml type name and `(elements per block, bytes per block)`, from
-/// `GGML_QUANT_SIZES` in llama.cpp's `gguf-py/gguf/constants.py`. The viewer
-/// lists every type, not only the ones the engine can compute with.
-fn ggml_type(id: u32) -> Option<(&'static str, u64, u64)> {
-    const QK_K: u64 = 256;
-    Some(match id {
-        0 => ("F32", 1, 4),
-        1 => ("F16", 1, 2),
-        2 => ("Q4_0", 32, 18),
-        3 => ("Q4_1", 32, 20),
-        6 => ("Q5_0", 32, 22),
-        7 => ("Q5_1", 32, 24),
-        8 => ("Q8_0", 32, 34),
-        9 => ("Q8_1", 32, 36),
-        10 => ("Q2_K", QK_K, 84),
-        11 => ("Q3_K", QK_K, 110),
-        12 => ("Q4_K", QK_K, 144),
-        13 => ("Q5_K", QK_K, 176),
-        14 => ("Q6_K", QK_K, 210),
-        15 => ("Q8_K", QK_K, 292),
-        16 => ("IQ2_XXS", QK_K, 66),
-        17 => ("IQ2_XS", QK_K, 74),
-        18 => ("IQ3_XXS", QK_K, 98),
-        19 => ("IQ1_S", QK_K, 50),
-        20 => ("IQ4_NL", 32, 18),
-        21 => ("IQ3_S", QK_K, 110),
-        22 => ("IQ2_S", QK_K, 82),
-        23 => ("IQ4_XS", QK_K, 136),
-        24 => ("I8", 1, 1),
-        25 => ("I16", 1, 2),
-        26 => ("I32", 1, 4),
-        27 => ("I64", 1, 8),
-        28 => ("F64", 1, 8),
-        29 => ("IQ1_M", QK_K, 56),
-        30 => ("BF16", 1, 2),
-        34 => ("TQ1_0", QK_K, 54),
-        35 => ("TQ2_0", QK_K, 66),
-        39 => ("MXFP4", 32, 17),
-        40 => ("NVFP4", 64, 36),
-        41 => ("Q1_0", 128, 18),
-        42 => ("Q2_0", 64, 18),
-        43 => ("F8_E4M3", 1, 1),
-        _ => return None,
-    })
-}
-
-fn type_name(id: u32) -> String {
-    ggml_type(id).map_or_else(|| format!("type#{id}"), |(name, _, _)| name.into())
-}
-
-fn n_elements(t: &RawTensorInfo) -> Option<u64> {
+fn n_elements(t: &TensorInfo) -> Option<u64> {
     t.dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))
-}
-
-/// Size of a tensor's data, or `None` if the type is unknown, the innermost
-/// dimension is not a whole number of blocks, or the size overflows.
-fn n_bytes(t: &RawTensorInfo) -> Option<u64> {
-    let (_, block_elems, block_bytes) = ggml_type(t.type_id)?;
-    // ggml quantises along the innermost dimension, so only it must be
-    // block-aligned.
-    if t.dims.first().copied().unwrap_or(1) % block_elems != 0 {
-        return None;
-    }
-    (n_elements(t)? / block_elems).checked_mul(block_bytes)
 }
 
 fn value_type_name(v: &Value) -> &'static str {
@@ -206,75 +143,72 @@ fn parse_number(s: &str) -> Option<u64> {
 }
 
 fn run(args: &Args, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let gguf = RawHeader::open(&args.path)?;
-    let mut file = File::open(&args.path)?;
-    let file_size = file.metadata()?.len();
+    let file = GgufFile::open(&args.path)?;
+    let header = file.header();
 
     match &args.command {
         Command::All => {
-            write_header(out, &gguf, file_size)?;
+            write_header(out, header, file.len())?;
             writeln!(out)?;
-            write_kv(out, &gguf)?;
+            write_kv(out, header)?;
             writeln!(out)?;
-            write_tensors(out, &gguf)?;
+            write_tensors(out, header)?;
         }
-        Command::Kv => write_kv(out, &gguf)?,
-        Command::Tensors => write_tensors(out, &gguf)?,
+        Command::Kv => write_kv(out, header)?,
+        Command::Tensors => write_tensors(out, header)?,
         Command::Hex {
             tensor,
             offset,
             len,
         } => {
-            let (index, info) = find_tensor(&gguf, tensor)?;
-            // A tensor of unknown type has no known size; let it run to the
-            // end of the file so its bytes can still be inspected.
-            let start = gguf.data_offset.saturating_add(info.offset);
-            let end = n_bytes(info)
-                .and_then(|n| start.checked_add(n))
-                .unwrap_or(file_size.max(start));
-            let range = start..end;
-            let from = range.start.saturating_add(*offset).min(range.end);
-            let to = from.saturating_add(*len).min(range.end).min(file_size);
+            let tensors = header.tensors();
+            let names: Vec<&str> = tensors.iter().map(|t| t.name.as_str()).collect();
+            let index = find_tensor(&names, tensor)?;
+            let info = &tensors[index];
+            let data = file.data(info);
+            // Clamp the requested window to the tensor's bytes.
+            let from = usize::try_from(*offset)
+                .unwrap_or(usize::MAX)
+                .min(data.len());
+            let to = from
+                .saturating_add(usize::try_from(*len).unwrap_or(usize::MAX))
+                .min(data.len());
+            let base = info.offset();
 
             writeln!(
                 out,
                 "tensor {index}: {} {} {} ({} bytes at {:#x})",
                 info.name,
-                type_name(info.type_id),
+                info.ggml_type,
                 format_shape(&info.dims),
-                format_opt(n_bytes(info)),
-                range.start,
+                info.size(),
+                base,
             )?;
             writeln!(
                 out,
                 "showing {:#x}..{:#x} ({} bytes)",
-                from,
-                to,
-                to.saturating_sub(from)
+                base + from,
+                base + to,
+                to - from
             )?;
-            let mut data = Vec::new();
-            if to > from {
-                file.seek(SeekFrom::Start(from))?;
-                (&mut file).take(to - from).read_to_end(&mut data)?;
-            }
-            write_hex(out, &data, from)?;
+            write_hex(out, &data[from..to], (base + from) as u64)?;
         }
     }
     Ok(())
 }
 
-fn write_header(out: &mut impl Write, f: &RawHeader, file_size: u64) -> io::Result<()> {
-    writeln!(out, "GGUF version  {}", f.version)?;
+fn write_header(out: &mut impl Write, h: &Header, file_size: usize) -> io::Result<()> {
+    writeln!(out, "GGUF version  {}", h.version())?;
     writeln!(out, "file size     {file_size} bytes")?;
-    writeln!(out, "metadata      {} entries", f.metadata.len())?;
-    writeln!(out, "tensors       {}", f.tensors.len())?;
-    writeln!(out, "alignment     {}", f.alignment)?;
-    writeln!(out, "data offset   {:#x}", f.data_offset)
+    writeln!(out, "metadata      {} entries", h.metadata().len())?;
+    writeln!(out, "tensors       {}", h.tensors().len())?;
+    writeln!(out, "alignment     {}", h.alignment())?;
+    writeln!(out, "data offset   {:#x}", h.data_offset())
 }
 
-fn write_kv(out: &mut impl Write, f: &RawHeader) -> io::Result<()> {
-    let key_width = f.metadata.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
-    for (key, value) in &f.metadata {
+fn write_kv(out: &mut impl Write, h: &Header) -> io::Result<()> {
+    let key_width = h.metadata().iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, value) in h.metadata() {
         writeln!(
             out,
             "{key:<key_width$}  {:<6}  {}",
@@ -334,27 +268,25 @@ fn format_value(v: &Value) -> String {
     }
 }
 
-fn write_tensors(out: &mut impl Write, f: &RawHeader) -> io::Result<()> {
-    let idx_width = f.tensors.len().saturating_sub(1).to_string().len().max(3);
+fn write_tensors(out: &mut impl Write, h: &Header) -> io::Result<()> {
+    let idx_width = h.tensors().len().saturating_sub(1).to_string().len().max(3);
     writeln!(
         out,
         "{:>idx_width$}  {:<8}  {:<24}  {:>12}  {:>12}  {:>12}  {:>12}  name",
         "idx", "type", "shape", "elements", "bytes", "offset", "abs offset"
     )?;
-    for (i, t) in f.tensors.iter().enumerate() {
-        let abs = f
-            .data_offset
-            .checked_add(t.offset)
-            .map(|a| format!("{a:#x}"));
+    for (i, t) in h.tensors().iter().enumerate() {
+        // `offset` is relative to the data section, as stored in the file.
+        let rel = t.offset() as u64 - h.data_offset();
         writeln!(
             out,
             "{i:>idx_width$}  {:<8}  {:<24}  {:>12}  {:>12}  {:>12}  {:>12}  {}",
-            type_name(t.type_id),
+            t.ggml_type.name(),
             format_shape(&t.dims),
             format_opt(n_elements(t)),
-            format_opt(n_bytes(t)),
-            format!("{:#x}", t.offset),
-            abs.as_deref().unwrap_or("?"),
+            t.size(),
+            format!("{rel:#x}"),
+            format!("{:#x}", t.offset()),
             t.name,
         )?;
     }
@@ -370,14 +302,15 @@ fn format_opt(v: Option<u64>) -> String {
     v.map_or_else(|| "?".into(), |v| v.to_string())
 }
 
-fn find_tensor<'a>(f: &'a RawHeader, sel: &str) -> Result<(usize, &'a RawTensorInfo), String> {
+/// Index of the tensor `sel` names, by name or by index.
+fn find_tensor(names: &[&str], sel: &str) -> Result<usize, String> {
     // Names win over indices, so a tensor literally named "3" is reachable.
-    if let Some(found) = f.tensors.iter().enumerate().find(|(_, t)| t.name == sel) {
-        return Ok(found);
+    if let Some(i) = names.iter().position(|&n| n == sel) {
+        return Ok(i);
     }
     sel.parse::<usize>()
         .ok()
-        .and_then(|i| f.tensors.get(i).map(|t| (i, t)))
+        .filter(|&i| i < names.len())
         .ok_or_else(|| format!("no tensor named {sel:?} (and not a valid index)"))
 }
 
@@ -485,41 +418,11 @@ mod tests {
     }
 
     #[test]
-    fn computes_sizes_for_block_types() {
-        let t = |dims: Vec<u64>, type_id| RawTensorInfo {
-            name: "t".into(),
-            dims,
-            type_id,
-            offset: 0,
-        };
-        assert_eq!(n_bytes(&t(vec![64, 10], 0)), Some(2560));
-        // Q4_0: 256 elements = 8 blocks of 18 bytes.
-        assert_eq!(n_bytes(&t(vec![64, 4], 2)), Some(8 * 18));
-        assert_eq!(n_bytes(&t(vec![64], 30)), Some(128));
-        // Innermost dimension not a whole number of Q8_0 blocks.
-        assert_eq!(n_bytes(&t(vec![33, 32], 8)), None);
-        assert_eq!(n_bytes(&t(vec![4], 999)), None);
-        assert_eq!(type_name(999), "type#999");
-    }
-
-    #[test]
     fn finds_tensor_by_name_then_index() {
-        let t = |name: &str| RawTensorInfo {
-            name: name.into(),
-            dims: vec![1],
-            type_id: 0,
-            offset: 0,
-        };
-        let f = RawHeader {
-            version: 3,
-            metadata: vec![],
-            tensors: vec![t("a"), t("0")],
-            alignment: 32,
-            data_offset: 32,
-        };
-        assert_eq!(find_tensor(&f, "0").unwrap().0, 1);
-        assert_eq!(find_tensor(&f, "a").unwrap().0, 0);
-        assert_eq!(find_tensor(&f, "1").unwrap().1.name, "0");
-        assert!(find_tensor(&f, "7").is_err());
+        let names = ["a", "0"];
+        assert_eq!(find_tensor(&names, "0"), Ok(1));
+        assert_eq!(find_tensor(&names, "a"), Ok(0));
+        assert_eq!(find_tensor(&names, "1"), Ok(1));
+        assert!(find_tensor(&names, "7").is_err());
     }
 }

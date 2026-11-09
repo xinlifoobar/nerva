@@ -18,8 +18,101 @@ use crate::error::{Error, Result};
 const MAGIC: &[u8; 4] = b"GGUF";
 const DEFAULT_ALIGNMENT: u64 = 32;
 
-/// Element type of a tensor. Only the types this engine can compute with are
-/// listed; any other type is rejected when the file is opened.
+/// A ggml tensor element type, as stored in a GGUF tensor index entry.
+///
+/// Every type ggml defines is accepted, so any GGUF file can be opened and
+/// inspected. Whether this engine can compute with a type is a separate
+/// question, answered by [`TensorInfo::dtype`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GgmlType {
+    id: u32,
+    name: &'static str,
+    block_size: u64,
+    type_size: u64,
+}
+
+impl GgmlType {
+    /// Looks up a ggml type id (`enum ggml_type` in ggml.h). `None` for ids
+    /// ggml does not define.
+    pub fn from_id(id: u32) -> Option<Self> {
+        // (name, elements per block, bytes per block), mirroring
+        // `GGML_QUANT_SIZES` in llama.cpp's gguf-py/gguf/constants.py.
+        const QK_K: u64 = 256;
+        let (name, block_size, type_size) = match id {
+            0 => ("F32", 1, 4),
+            1 => ("F16", 1, 2),
+            2 => ("Q4_0", 32, 18),
+            3 => ("Q4_1", 32, 20),
+            6 => ("Q5_0", 32, 22),
+            7 => ("Q5_1", 32, 24),
+            8 => ("Q8_0", 32, 34),
+            9 => ("Q8_1", 32, 36),
+            10 => ("Q2_K", QK_K, 84),
+            11 => ("Q3_K", QK_K, 110),
+            12 => ("Q4_K", QK_K, 144),
+            13 => ("Q5_K", QK_K, 176),
+            14 => ("Q6_K", QK_K, 210),
+            15 => ("Q8_K", QK_K, 292),
+            16 => ("IQ2_XXS", QK_K, 66),
+            17 => ("IQ2_XS", QK_K, 74),
+            18 => ("IQ3_XXS", QK_K, 98),
+            19 => ("IQ1_S", QK_K, 50),
+            20 => ("IQ4_NL", 32, 18),
+            21 => ("IQ3_S", QK_K, 110),
+            22 => ("IQ2_S", QK_K, 82),
+            23 => ("IQ4_XS", QK_K, 136),
+            24 => ("I8", 1, 1),
+            25 => ("I16", 1, 2),
+            26 => ("I32", 1, 4),
+            27 => ("I64", 1, 8),
+            28 => ("F64", 1, 8),
+            29 => ("IQ1_M", QK_K, 56),
+            30 => ("BF16", 1, 2),
+            34 => ("TQ1_0", QK_K, 54),
+            35 => ("TQ2_0", QK_K, 66),
+            39 => ("MXFP4", 32, 17),
+            40 => ("NVFP4", 64, 36),
+            41 => ("Q1_0", 128, 18),
+            42 => ("Q2_0", 64, 18),
+            43 => ("F8_E4M3", 1, 1),
+            _ => return None,
+        };
+        Some(GgmlType {
+            id,
+            name,
+            block_size,
+            type_size,
+        })
+    }
+
+    /// The ggml type id.
+    pub fn id(self) -> u32 {
+        self.id
+    }
+
+    /// The name llama.cpp uses, e.g. `BF16` or `Q4_K`.
+    pub fn name(self) -> &'static str {
+        self.name
+    }
+
+    /// Elements per block: 1 for plain types, 32 or 256 for most quantised ones.
+    pub fn block_size(self) -> u64 {
+        self.block_size
+    }
+
+    /// Bytes per block.
+    pub fn type_size(self) -> u64 {
+        self.type_size
+    }
+}
+
+impl std::fmt::Display for GgmlType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+/// Element type of a tensor this engine can compute with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TensorType {
     /// 32-bit float.
@@ -31,9 +124,8 @@ pub enum TensorType {
 }
 
 impl TensorType {
-    fn from_id(id: u32) -> Option<Self> {
-        // Ids come from `enum ggml_type` in ggml.h.
-        match id {
+    fn from_ggml(t: GgmlType) -> Option<Self> {
+        match t.id {
             0 => Some(TensorType::F32),
             1 => Some(TensorType::F16),
             30 => Some(TensorType::BF16),
@@ -118,8 +210,11 @@ impl Value {
 /// Where a tensor lives in the file and what it holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TensorInfo {
-    /// Element type.
-    pub dtype: TensorType,
+    /// Tensor name, e.g. `blk.0.attn_q.weight`.
+    pub name: String,
+    /// Element type, as stored. See [`TensorInfo::dtype`] for whether the
+    /// engine supports it.
+    pub ggml_type: GgmlType,
     /// Dimensions, innermost (contiguous) first, as GGUF stores them. A PyTorch
     /// weight of shape `[out, in]` has `dims == [in, out]`.
     pub dims: Vec<u64>,
@@ -130,41 +225,41 @@ pub struct TensorInfo {
     size: usize,
 }
 
-/// A GGUF header exactly as stored: entries in file order, tensor types as
-/// raw ggml ids, offsets unchecked.
-///
-/// This is what inspection tools such as `gguf-dump` need: they must open any
-/// GGUF file, including quantisation types this engine cannot compute with.
-/// Loading a model goes through [`Header`], which validates on top of this.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RawHeader {
-    /// Format version (2 or 3).
-    pub version: u32,
-    /// Metadata key/value pairs, in file order.
-    pub metadata: Vec<(String, Value)>,
-    /// Tensor index entries, in file order.
-    pub tensors: Vec<RawTensorInfo>,
-    /// Alignment of the data section (`general.alignment`, default 32).
-    pub alignment: u64,
-    /// Absolute byte offset where the data section starts.
-    pub data_offset: u64,
+impl TensorInfo {
+    /// Absolute byte offset of the data in the file.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Size of the data in bytes.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The element type, if this engine can compute with it.
+    pub fn dtype(&self) -> Result<TensorType> {
+        TensorType::from_ggml(self.ggml_type).ok_or_else(|| Error::UnsupportedTensorType {
+            tensor: self.name.clone(),
+            type_id: self.ggml_type.id(),
+        })
+    }
 }
 
-/// One tensor index entry as stored in the file.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RawTensorInfo {
-    /// Tensor name.
-    pub name: String,
-    /// Dimensions, innermost (contiguous) first.
-    pub dims: Vec<u64>,
-    /// ggml type id (`enum ggml_type` in ggml.h).
-    pub type_id: u32,
-    /// Offset of the data, relative to [`RawHeader::data_offset`].
-    pub offset: u64,
+/// Parsed header of a GGUF file: metadata and tensor index, both in file order.
+#[derive(Debug, Clone)]
+pub struct Header {
+    version: u32,
+    alignment: u64,
+    data_offset: u64,
+    metadata: Vec<(String, Value)>,
+    tensors: Vec<TensorInfo>,
+    /// Tensor name to position in `tensors`.
+    index: HashMap<String, usize>,
 }
 
-impl RawHeader {
-    /// Parses the header of a GGUF file held in `bytes`.
+impl Header {
+    /// Parses the header of a GGUF file held in `bytes` and checks that every
+    /// tensor has a known ggml type, is aligned, and lies inside `bytes`.
     ///
     /// Layout, all little-endian. A string is a `u64` byte length followed by
     /// that many UTF-8 bytes, with no terminator.
@@ -211,11 +306,18 @@ impl RawHeader {
         let tensor_count = r.u64()?;
         let kv_count = r.u64()?;
 
-        let mut metadata = Vec::new();
+        let mut metadata: Vec<(String, Value)> = Vec::new();
         for _ in 0..kv_count {
             let key = r.string()?;
             let type_id = r.u32()?;
             let value = r.value(type_id)?;
+            // Lookups return the first match, so a repeated key would be
+            // ambiguous; llama.cpp rejects these files too.
+            if metadata.iter().any(|(k, _)| *k == key) {
+                return Err(Error::invalid_gguf(format!(
+                    "duplicate metadata key `{key}`"
+                )));
+            }
             metadata.push((key, value));
         }
 
@@ -227,7 +329,7 @@ impl RawHeader {
             None => DEFAULT_ALIGNMENT,
         };
 
-        let mut tensors = Vec::new();
+        let mut entries = Vec::new();
         for _ in 0..tensor_count {
             let name = r.string()?;
             let n_dims = r.u32()?;
@@ -239,74 +341,36 @@ impl RawHeader {
             let dims = (0..n_dims).map(|_| r.u64()).collect::<Result<Vec<_>>>()?;
             let type_id = r.u32()?;
             let offset = r.u64()?;
-            tensors.push(RawTensorInfo {
-                name,
-                dims,
-                type_id,
-                offset,
-            });
+            entries.push((name, dims, type_id, offset));
         }
 
         let data_offset = (r.pos as u64).next_multiple_of(alignment);
-        Ok(RawHeader {
-            version,
-            metadata,
-            tensors,
-            alignment,
-            data_offset,
-        })
-    }
-
-    /// Memory-maps the file at `path` and parses its header. Only the pages
-    /// holding the header are read.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        RawHeader::parse(&map(path)?)
-    }
-}
-
-/// Parsed header of a GGUF file: metadata and tensor index.
-#[derive(Debug, Clone, Default)]
-pub struct Header {
-    /// Metadata key/value pairs.
-    pub metadata: HashMap<String, Value>,
-    /// Tensor index, by name.
-    pub tensors: HashMap<String, TensorInfo>,
-}
-
-impl Header {
-    /// Parses the header of a GGUF file held in `bytes` (see
-    /// [`RawHeader::parse`] for the layout) and checks that every tensor has a
-    /// supported type, is aligned, and lies inside `bytes`.
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let raw = RawHeader::parse(bytes)?;
-        let (alignment, data_start) = (raw.alignment, raw.data_offset);
-        let metadata = raw.metadata.into_iter().collect();
-
-        let mut tensors = HashMap::new();
-        for RawTensorInfo {
-            name,
-            dims,
-            type_id,
-            offset,
-        } in raw.tensors
-        {
-            let dtype = TensorType::from_id(type_id).ok_or(Error::UnsupportedTensorType {
-                tensor: name.clone(),
-                type_id,
+        let mut tensors = Vec::new();
+        let mut index = HashMap::new();
+        for (name, dims, type_id, offset) in entries {
+            let ggml_type = GgmlType::from_id(type_id).ok_or_else(|| {
+                Error::invalid_gguf(format!("tensor `{name}` has unknown ggml type {type_id}"))
             })?;
             if offset % alignment != 0 {
                 return Err(Error::invalid_gguf(format!(
                     "tensor `{name}` is not aligned"
                 )));
             }
+            // ggml quantises along the innermost dimension, so it must hold a
+            // whole number of blocks.
+            if dims.first().copied().unwrap_or(1) % ggml_type.block_size() != 0 {
+                return Err(Error::invalid_gguf(format!(
+                    "tensor `{name}`: innermost dimension is not a multiple of the {ggml_type} block size"
+                )));
+            }
             let elements = dims
                 .iter()
                 .try_fold(1u64, |acc, d| acc.checked_mul(*d))
                 .ok_or_else(|| Error::invalid_gguf(format!("tensor `{name}` is too large")))?;
-            let size = elements
-                .checked_mul(dtype.element_size() as u64)
+            let size = (elements / ggml_type.block_size())
+                .checked_mul(ggml_type.type_size())
                 .ok_or_else(|| Error::invalid_gguf(format!("tensor `{name}` is too large")))?;
-            let start = data_start
+            let start = data_offset
                 .checked_add(offset)
                 .ok_or_else(|| Error::invalid_gguf(format!("tensor `{name}` offset overflows")))?;
             let end = start
@@ -317,33 +381,76 @@ impl Header {
                     "tensor `{name}` extends past end of file"
                 )));
             }
-            let info = TensorInfo {
-                dtype,
+            if index.insert(name.clone(), tensors.len()).is_some() {
+                return Err(Error::invalid_gguf(format!("duplicate tensor `{name}`")));
+            }
+            tensors.push(TensorInfo {
+                name,
+                ggml_type,
                 dims,
                 // Both fit in usize: they are bounded by `bytes.len()`.
                 offset: start as usize,
                 size: size as usize,
-            };
-            if tensors.insert(name.clone(), info).is_some() {
-                return Err(Error::invalid_gguf(format!("duplicate tensor `{name}`")));
-            }
+            });
         }
 
-        Ok(Header { metadata, tensors })
+        Ok(Header {
+            version,
+            alignment,
+            data_offset,
+            metadata,
+            tensors,
+            index,
+        })
+    }
+
+    /// Format version (2 or 3).
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Alignment of the data section (`general.alignment`, default 32).
+    pub fn alignment(&self) -> u64 {
+        self.alignment
+    }
+
+    /// Absolute byte offset where the data section starts.
+    pub fn data_offset(&self) -> u64 {
+        self.data_offset
+    }
+
+    /// Metadata key/value pairs, in file order.
+    pub fn metadata(&self) -> &[(String, Value)] {
+        &self.metadata
+    }
+
+    /// A metadata value, by key.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.metadata
+            .iter()
+            .find_map(|(k, v)| (k == key).then_some(v))
+    }
+
+    /// Tensor index entries, in file order.
+    pub fn tensors(&self) -> &[TensorInfo] {
+        &self.tensors
+    }
+
+    /// Index entry of a tensor, by name.
+    pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        self.index.get(name).map(|&i| &self.tensors[i])
     }
 
     /// A metadata value that must be present and be a non-negative integer.
     pub fn require_u64(&self, key: &str) -> Result<u64> {
-        self.metadata
-            .get(key)
+        self.get(key)
             .and_then(Value::as_u64)
             .ok_or_else(|| Error::MissingMetadata(key.into()))
     }
 
     /// A metadata value that must be present and be a float.
     pub fn require_f32(&self, key: &str) -> Result<f32> {
-        self.metadata
-            .get(key)
+        self.get(key)
             .and_then(Value::as_f64)
             .map(|v| v as f32)
             .ok_or_else(|| Error::MissingMetadata(key.into()))
@@ -351,22 +458,21 @@ impl Header {
 
     /// A metadata value that must be present and be a string.
     pub fn require_str(&self, key: &str) -> Result<&str> {
-        self.metadata
-            .get(key)
+        self.get(key)
             .and_then(Value::as_str)
             .ok_or_else(|| Error::MissingMetadata(key.into()))
     }
 
-    /// A tensor that must exist and have `shape`, given outermost dimension
-    /// first (`[rows, cols]` for a matrix, as PyTorch writes it).
+    /// A tensor the model needs: it must exist, have `shape` (given outermost
+    /// dimension first, `[rows, cols]` for a matrix, as PyTorch writes it), and
+    /// have a type this engine can compute with.
     ///
     /// GGUF stores dimensions innermost first, so a `[rows, cols]` matrix has
     /// `dims == [cols, rows]`. Callers never need to know that; a mismatch is
     /// reported in GGUF order, matching what GGUF tools print.
     pub fn require_tensor(&self, name: &str, shape: &[u64]) -> Result<&TensorInfo> {
         let info = self
-            .tensors
-            .get(name)
+            .tensor_info(name)
             .ok_or_else(|| Error::MissingTensor(name.into()))?;
         if !info.dims.iter().eq(shape.iter().rev()) {
             return Err(Error::ShapeMismatch {
@@ -375,6 +481,7 @@ impl Header {
                 actual: info.dims.clone(),
             });
         }
+        info.dtype()?;
         Ok(info)
     }
 }
@@ -388,14 +495,31 @@ pub struct GgufFile {
 impl GgufFile {
     /// Memory-maps and parses the file at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mmap = map(path)?;
+        let file = File::open(path)?;
+        // SAFETY: the mapping is read-only and we only hand out `&[u8]` views of
+        // it. Like every mmap-based loader we assume nobody truncates or rewrites
+        // the model file while it is loaded; doing so is a user error that can
+        // crash the process, which we accept to avoid copying gigabytes of weights.
+        #[allow(unsafe_code)]
+        let mmap = unsafe { Mmap::map(&file)? };
         let header = Header::parse(&mmap)?;
         Ok(GgufFile { mmap, header })
     }
 
-    /// Metadata key/value pairs.
-    pub fn metadata(&self) -> &HashMap<String, Value> {
-        &self.header.metadata
+    /// The parsed header.
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// Size of the file in bytes.
+    pub fn len(&self) -> usize {
+        self.mmap.len()
+    }
+
+    /// Whether the file is empty. Always false for a parsed file; provided
+    /// alongside [`GgufFile::len`] by convention.
+    pub fn is_empty(&self) -> bool {
+        self.mmap.is_empty()
     }
 
     /// See [`Header::require_u64`].
@@ -418,9 +542,9 @@ impl GgufFile {
         self.header.require_tensor(name, shape)
     }
 
-    /// Index entry of a tensor, by name.
+    /// See [`Header::tensor_info`].
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
-        self.header.tensors.get(name)
+        self.header.tensor_info(name)
     }
 
     /// The raw data of the tensor that `info` describes.
@@ -435,32 +559,20 @@ impl GgufFile {
 
     /// Looks up a tensor by name.
     pub fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-        let info = self.header.tensors.get(name)?;
+        let info = self.header.tensor_info(name)?;
         Some(TensorView {
-            dtype: info.dtype,
+            ggml_type: info.ggml_type,
             dims: &info.dims,
             data: self.data(info),
         })
     }
 }
 
-/// Memory-maps the file at `path` read-only.
-fn map(path: impl AsRef<Path>) -> Result<Mmap> {
-    let file = File::open(path)?;
-    // SAFETY: the mapping is read-only and we only hand out `&[u8]` views of
-    // it. Like every mmap-based loader we assume nobody truncates or rewrites
-    // the model file while it is loaded; doing so is a user error that can
-    // crash the process, which we accept to avoid copying gigabytes of weights.
-    #[allow(unsafe_code)]
-    let mmap = unsafe { Mmap::map(&file)? };
-    Ok(mmap)
-}
-
 /// A borrowed view of one tensor's data inside a [`GgufFile`].
 #[derive(Debug, Clone, Copy)]
 pub struct TensorView<'a> {
     /// Element type.
-    pub dtype: TensorType,
+    pub ggml_type: GgmlType,
     /// Dimensions, innermost first.
     pub dims: &'a [u64],
     /// Raw little-endian bytes.
@@ -658,28 +770,54 @@ mod tests {
     fn parses_metadata_and_tensors() {
         let bytes = sample().build();
         let h = Header::parse(&bytes).unwrap();
-        assert_eq!(h.metadata["general.architecture"].as_str(), Some("qwen3"));
-        assert_eq!(h.metadata["x.count"].as_u64(), Some(28));
-        assert_eq!(h.metadata["x.eps"].as_f64(), Some(f64::from(1e-6f32)));
-        assert_eq!(h.metadata["x.flag"], Value::Bool(true));
+        assert_eq!(h.version(), 3);
+        assert_eq!(h.alignment(), DEFAULT_ALIGNMENT);
         assert_eq!(
-            h.metadata["x.list"],
-            Value::Array(vec![Value::U32(7), Value::U32(9)])
+            h.get("general.architecture").unwrap().as_str(),
+            Some("qwen3")
         );
-
-        let a = &h.tensors["a"];
+        assert_eq!(h.get("x.count").unwrap().as_u64(), Some(28));
+        assert_eq!(h.get("x.eps").unwrap().as_f64(), Some(f64::from(1e-6f32)));
+        assert_eq!(h.get("x.flag"), Some(&Value::Bool(true)));
         assert_eq!(
-            (a.dtype, a.dims.as_slice(), a.size),
+            h.get("x.list"),
+            Some(&Value::Array(vec![Value::U32(7), Value::U32(9)]))
+        );
+        assert_eq!(h.get("x.nope"), None);
+
+        let a = h.tensor_info("a").unwrap();
+        assert_eq!(
+            (a.dtype().unwrap(), a.dims.as_slice(), a.size()),
             (TensorType::F32, &[3][..], 12)
         );
-        assert_eq!(&bytes[a.offset..a.offset + 4], &1.0f32.to_le_bytes());
-        let b = &h.tensors["b"];
+        // The first tensor's data starts right at the data section.
+        assert_eq!(a.offset() as u64, h.data_offset());
+        assert_eq!(&bytes[a.offset()..a.offset() + 4], &1.0f32.to_le_bytes());
+        let b = h.tensor_info("b").unwrap();
         assert_eq!(
-            (b.dtype, b.dims.as_slice(), b.size),
+            (b.dtype().unwrap(), b.dims.as_slice(), b.size()),
             (TensorType::BF16, &[2, 2][..], 8)
         );
-        assert_eq!(b.offset % 32, 0);
-        assert_eq!(&bytes[b.offset..b.offset + 2], &[0x80, 0x3f]);
+        assert_eq!(b.offset() % 32, 0);
+        assert_eq!(&bytes[b.offset()..b.offset() + 2], &[0x80, 0x3f]);
+    }
+
+    #[test]
+    fn keeps_file_order() {
+        let h = Header::parse(&sample().build()).unwrap();
+        let keys: Vec<&str> = h.metadata().iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "general.architecture",
+                "x.count",
+                "x.eps",
+                "x.flag",
+                "x.list"
+            ]
+        );
+        let names: Vec<&str> = h.tensors().iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
     }
 
     #[test]
@@ -711,13 +849,46 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_tensor_type() {
-        // 2 is Q4_0, not supported yet.
-        let bytes = Builder::new().tensor("q", &[32], 2, vec![0; 18]).build();
+    fn quantised_tensors_parse_but_are_not_computable() {
+        // Q4_0 (type 2): 64 elements = 2 blocks of 18 bytes. Q4_K (type 12):
+        // one 256-element block of 144 bytes.
+        let bytes = Builder::new()
+            .tensor("q", &[64], 2, vec![0; 36])
+            .tensor("k", &[256], 12, vec![0; 144])
+            .build();
+        let h = Header::parse(&bytes).unwrap();
+        let q = h.tensor_info("q").unwrap();
+        assert_eq!((q.ggml_type.name(), q.size()), ("Q4_0", 36));
+        assert_eq!(h.tensor_info("k").unwrap().size(), 144);
+        // Loading a model still fails on them, with the same error as before.
         assert!(matches!(
-            Header::parse(&bytes),
+            h.require_tensor("q", &[64]),
             Err(Error::UnsupportedTensorType { type_id: 2, .. })
         ));
+    }
+
+    #[test]
+    fn rejects_unknown_type_and_partial_blocks() {
+        let unknown = Builder::new().tensor("u", &[4], 999, vec![0; 4]).build();
+        assert!(matches!(
+            Header::parse(&unknown),
+            Err(Error::InvalidGguf(_))
+        ));
+        // 33 is not a whole number of 32-element Q8_0 blocks.
+        let partial = Builder::new().tensor("p", &[33], 8, vec![0; 68]).build();
+        assert!(matches!(
+            Header::parse(&partial),
+            Err(Error::InvalidGguf(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_keys() {
+        let bytes = Builder::new()
+            .kv("k", 4, 1u32.to_le_bytes().to_vec())
+            .kv("k", 4, 2u32.to_le_bytes().to_vec())
+            .build();
+        assert!(matches!(Header::parse(&bytes), Err(Error::InvalidGguf(_))));
     }
 
     #[test]
@@ -758,7 +929,7 @@ mod tests {
         // "a" is stored with dims [3]; "b" with dims [2, 2].
         assert_eq!(h.require_tensor("a", &[3]).unwrap().dims, [3]);
         assert_eq!(
-            h.require_tensor("b", &[2, 2]).unwrap().dtype,
+            h.require_tensor("b", &[2, 2]).unwrap().dtype().unwrap(),
             TensorType::BF16
         );
 
@@ -784,34 +955,6 @@ mod tests {
             h.require_tensor("a", &[3, 1]),
             Err(Error::ShapeMismatch { .. })
         ));
-    }
-
-    #[test]
-    fn raw_header_keeps_file_order_and_any_type() {
-        // Q4_0 (type 2) is rejected by `Header` but must still be listed raw.
-        let bytes = sample().tensor("q", &[32], 2, vec![0; 18]).build();
-        let raw = RawHeader::parse(&bytes).unwrap();
-        assert_eq!(raw.version, 3);
-        let keys: Vec<&str> = raw.metadata.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(
-            keys,
-            [
-                "general.architecture",
-                "x.count",
-                "x.eps",
-                "x.flag",
-                "x.list"
-            ]
-        );
-        let names: Vec<&str> = raw.tensors.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["a", "b", "q"]);
-        assert_eq!(raw.tensors[2].type_id, 2);
-        assert_eq!(raw.tensors[1].offset, 32);
-        assert_eq!(raw.alignment, DEFAULT_ALIGNMENT);
-        assert_eq!(raw.data_offset % DEFAULT_ALIGNMENT, 0);
-        // The first tensor's data starts right at the data section.
-        let a = raw.data_offset as usize;
-        assert_eq!(&bytes[a..a + 4], &1.0f32.to_le_bytes());
     }
 
     #[test]

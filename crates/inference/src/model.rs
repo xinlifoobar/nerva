@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::gguf::{GgufFile, TensorInfo};
+use crate::gguf::{GgufFile, TensorInfo, TensorType};
 use crate::kv_cache::KvCache;
 use crate::ops::cpu;
 
@@ -13,6 +13,8 @@ use crate::ops::cpu;
 #[derive(Debug, Clone)]
 struct Matrix {
     info: TensorInfo,
+    /// `info`'s element type, checked as supported when the model was loaded.
+    dtype: TensorType,
     rows: usize,
     cols: usize,
 }
@@ -128,10 +130,10 @@ impl Model {
         let group = c.n_heads / c.n_kv_heads;
         let scale = 1.0 / (hd as f32).sqrt();
 
-        let row_bytes = self.embd.cols * self.embd.info.dtype.element_size();
+        let row_bytes = self.embd.cols * self.embd.dtype.element_size();
         let embd = self.bytes(&self.embd);
         cpu::decode(
-            self.embd.info.dtype,
+            self.embd.dtype,
             &embd[token as usize * row_bytes..],
             &mut s.x,
         );
@@ -199,7 +201,7 @@ impl Model {
 
     fn matvec(&self, m: &Matrix, x: &[f32], out: &mut [f32]) {
         debug_assert_eq!((m.rows, m.cols), (out.len(), x.len()));
-        cpu::matvec(m.info.dtype, self.bytes(m), x, out);
+        cpu::matvec(m.dtype, self.bytes(m), x, out);
     }
 }
 
@@ -242,6 +244,7 @@ fn add(x: &mut [f32], y: &[f32]) {
 fn matrix(file: &GgufFile, name: &str, rows: usize, cols: usize) -> Result<Matrix> {
     let info = file.require_tensor(name, &[rows as u64, cols as u64])?;
     Ok(Matrix {
+        dtype: info.dtype()?,
         info: info.clone(),
         rows,
         cols,
@@ -251,6 +254,6 @@ fn matrix(file: &GgufFile, name: &str, rows: usize, cols: usize) -> Result<Matri
 fn vector(file: &GgufFile, name: &str, len: usize) -> Result<Vec<f32>> {
     let info = file.require_tensor(name, &[len as u64])?;
     let mut out = vec![0.0; len];
-    cpu::decode(info.dtype, file.data(info), &mut out);
+    cpu::decode(info.dtype()?, file.data(info), &mut out);
     Ok(out)
 }

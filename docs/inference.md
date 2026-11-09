@@ -253,7 +253,7 @@ second backend (CUDA) exists and we can see what it actually needs.
 
 | Module | Responsibility |
 |---|---|
-| `gguf` | GGUF parsing: strict `Header` for loading, raw file-order `RawHeader` for `gguf-dump` |
+| `gguf` | GGUF parsing: metadata and tensor index in file order, every ggml type; `require_tensor` gates what the engine can compute |
 | `config` | Model hyperparameters, from GGUF metadata |
 | `weights` | Memory-mapped GGUF loading, zero-copy tensor views |
 | `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
