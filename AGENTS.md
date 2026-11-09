@@ -85,7 +85,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Run a single crate with `-p <crate>`, for example `cargo test -p harness-core`.
-The CLI runs with `cargo run -p cli`.
+The CLI runs with `cargo run -p cli`. The GGUF inspector runs with
+`cargo run -p inference --bin gguf-dump -- <file.gguf> [kv|tensors|hex <tensor>]`.
 
 ## Tests
 

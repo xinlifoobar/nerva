@@ -69,6 +69,13 @@ cd nerva
 cargo run -p cli        # prints "nerva 0.0.0"
 ```
 
+Inspect a GGUF model file (metadata, tensor table, hex dump of a tensor):
+
+```bash
+cargo run -p inference --bin gguf-dump -- model.gguf
+cargo run -p inference --bin gguf-dump -- model.gguf hex token_embd.weight --len 64
+```
+
 ## Build and check
 
 These are the same checks CI runs. All four must pass before a change is merged.
