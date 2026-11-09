@@ -24,11 +24,15 @@ pub enum Error {
     ShapeMismatch {
         /// Tensor name.
         tensor: String,
-        /// Expected dimensions, innermost first (GGUF order).
-        expected: Vec<u64>,
-        /// Actual dimensions, innermost first (GGUF order).
-        actual: Vec<u64>,
+        /// Expected dimensions, outermost first (`[rows, cols]`).
+        expected: Vec<usize>,
+        /// Actual dimensions, outermost first.
+        actual: Vec<usize>,
     },
+    /// A tensor's data does not match its type and shape.
+    InvalidTensor(String),
+    /// The model's hyperparameters are inconsistent.
+    InvalidConfig(String),
     /// The model architecture is not supported.
     UnsupportedArchitecture(String),
     /// A token id is not in the vocabulary.
@@ -69,6 +73,8 @@ impl fmt::Display for Error {
                 f,
                 "tensor `{tensor}` has shape {actual:?}, expected {expected:?}"
             ),
+            Error::InvalidTensor(msg) => write!(f, "invalid tensor: {msg}"),
+            Error::InvalidConfig(msg) => write!(f, "invalid model configuration: {msg}"),
             Error::UnsupportedArchitecture(arch) => {
                 write!(f, "unsupported model architecture `{arch}`")
             }

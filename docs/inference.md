@@ -249,13 +249,15 @@ pinned llama.cpp commit are in
 ## Module layout
 
 All modules live in the `inference` crate. We do not add a backend trait until a
-second backend (CUDA) exists and we can see what it actually needs.
+second backend (CUDA) exists and we can see what it actually needs. Model
+formats are different: `ModelSource` keeps the forward pass independent of GGUF,
+and a test builds a model from an in-memory source to keep it that way.
 
 | Module | Responsibility |
 |---|---|
-| `gguf` | GGUF parsing: metadata and tensor index in file order, every ggml type; `require_tensor` gates what the engine can compute |
-| `config` | Model hyperparameters, from GGUF metadata |
-| `weights` | Memory-mapped GGUF loading, zero-copy tensor views |
+| `weights` | Format-independent `TensorType`, `Tensor` and the `ModelSource` trait (metadata and tensors by name). Each file format implements it; `Model` and `Config` only see this |
+| `gguf` | GGUF parsing: metadata and tensor index in file order, every ggml type. `GgufFile` memory-maps the file and implements `ModelSource` with zero-copy tensors; its `tensor` gates what the engine can compute |
+| `config` | Model hyperparameters, read from any `ModelSource` |
 | `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
 | `ops::cpu` | matmul (including quantised), RMSNorm, RoPE, softmax, SiLU |
 | `ops::cuda` | GPU kernels, behind the `cuda` feature (from M3) |
