@@ -1,7 +1,8 @@
 # Inference engine design
 
-> **Status: draft for review.** Only the `gguf` header parser and the
-> `gguf-dump` tool (M0.5) are implemented.
+> **Status:** M0 is implemented: GGUF loading (`F32`, `F16`, `BF16`) and a
+> reference Qwen3 dense forward pass on the CPU. M0.5 adds the `gguf-dump`
+> inspection tool. Everything from M1 on is design.
 
 This document describes the first version of the `inference` crate: a minimal
 engine that serves a Mixture-of-Experts (MoE) model on one local machine, using
@@ -230,6 +231,21 @@ experts live in RAM. If it turns out to matter for the SSD tier (M5), we can
 generate a re-laid-out cache file from the GGUF file. That file would be a
 derived cache, not a new model format.
 
+### Reference checks
+
+`scripts/inference/reference_logits.py` builds a GGUF file with llama.cpp's
+converter and writes `transformers` float32 logits next to it. Setup and the
+pinned llama.cpp commit are in
+[CONTRIBUTING.md](../CONTRIBUTING.md#python-scripts).
+
+- `tiny` mode creates the 2-layer random model under
+  `crates/inference/tests/fixtures`, which `tests/qwen3_tiny.rs` checks in CI.
+  The tiny model has no tokenizer, so the script switches off the converter's
+  vocabulary step; tensors and hyperparameters use the real conversion path.
+- `model` mode does the same for a downloaded model, for example
+  `hf download Qwen/Qwen3-0.6B`. Point `NERVA_QWEN3_DIR` at the output directory
+  and run `cargo test -p inference --release -- --ignored`.
+
 ## Module layout
 
 All modules live in the `inference` crate. We do not add a backend trait until a
@@ -237,7 +253,7 @@ second backend (CUDA) exists and we can see what it actually needs.
 
 | Module | Responsibility |
 |---|---|
-| `gguf` | GGUF header parser: metadata, tensor index, data offsets (M0.5) |
+| `gguf` | GGUF parsing: strict `Header` for loading, raw file-order `RawHeader` for `gguf-dump` |
 | `config` | Model hyperparameters, from GGUF metadata |
 | `weights` | Memory-mapped GGUF loading, zero-copy tensor views |
 | `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |

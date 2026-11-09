@@ -1,462 +1,254 @@
-//! GGUF file header parsing.
+//! Reading GGUF model files.
 //!
-//! A GGUF file is a little-endian header (magic, version, metadata key/value
-//! pairs, tensor info entries) followed by an aligned tensor data section. This
-//! module reads the header only. Tensor data is located by
-//! [`GgufFile::tensor_data_range`] and read by the caller, so a multi-GB model
-//! never has to be loaded just to inspect it.
+//! GGUF is a little-endian binary format: a header, a list of typed metadata
+//! key/value pairs, a tensor index, and then the tensor data, aligned so it can
+//! be memory-mapped and used in place. The layout is simple enough that we parse
+//! it ourselves instead of adding a dependency.
 //!
-//! Format reference: `docs/gguf.md` in the llama.cpp repository.
+//! Spec: <https://github.com/ggml-org/ggml/blob/master/docs/gguf.md>
 
-use std::fmt;
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek};
-use std::ops::Range;
 use std::path::Path;
 
-/// `GGUF` as a little-endian `u32`.
-const MAGIC: u32 = u32::from_le_bytes(*b"GGUF");
+use memmap2::Mmap;
 
-/// Alignment of the tensor data section when `general.alignment` is absent.
-pub const DEFAULT_ALIGNMENT: u64 = 32;
+use crate::error::{Error, Result};
 
-/// Metadata key that overrides [`DEFAULT_ALIGNMENT`].
-pub const ALIGNMENT_KEY: &str = "general.alignment";
+const MAGIC: &[u8; 4] = b"GGUF";
+const DEFAULT_ALIGNMENT: u64 = 32;
 
-/// ggml supports at most 4 dimensions; more means a corrupt file.
-const MAX_DIMS: u32 = 4;
-
-/// llama.cpp never writes nested arrays deeper than this. The limit exists so
-/// a corrupt file cannot overflow the stack through recursion.
-const MAX_ARRAY_DEPTH: usize = 4;
-
-/// Upper bound on up-front `Vec` reservations. Counts come from the file and
-/// may be garbage; larger collections still work, they just grow as they are
-/// read, and a truncated file fails with EOF before memory runs out.
-const MAX_PREALLOC: usize = 1 << 16;
-
-/// Errors produced while parsing a GGUF header.
-#[derive(Debug)]
-pub enum GgufError {
-    /// Underlying I/O failure, including a file that ends too early.
-    Io(io::Error),
-    /// The file does not start with the `GGUF` magic.
-    BadMagic(u32),
-    /// The version is not 2 or 3.
-    UnsupportedVersion(u32),
-    /// The file looks like a big-endian GGUF, which is not supported.
-    BigEndian,
-    /// A string is not valid UTF-8.
-    InvalidUtf8,
-    /// A metadata value has a type id outside the GGUF spec.
-    UnknownValueType(u32),
-    /// Arrays are nested deeper than [`MAX_ARRAY_DEPTH`].
-    ArrayTooDeep,
-    /// A tensor declares more than 4 dimensions.
-    TooManyDims {
-        /// Tensor name.
-        tensor: String,
-        /// Declared dimension count.
-        n_dims: u32,
-    },
-    /// `general.alignment` is zero, not a power of two, or not an integer.
-    InvalidAlignment,
-    /// A size or offset computation overflowed `u64`.
-    Overflow,
+/// Element type of a tensor. Only the types this engine can compute with are
+/// listed; any other type is rejected when the file is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TensorType {
+    /// 32-bit float.
+    F32,
+    /// IEEE 754 half precision.
+    F16,
+    /// bfloat16.
+    BF16,
 }
 
-impl fmt::Display for GgufError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                write!(f, "unexpected end of file (truncated GGUF?)")
-            }
-            Self::Io(e) => write!(f, "I/O error: {e}"),
-            Self::BadMagic(m) => write!(f, "not a GGUF file (magic {m:#010x})"),
-            Self::UnsupportedVersion(v) => {
-                write!(f, "unsupported GGUF version {v} (supported: 2, 3)")
-            }
-            Self::BigEndian => write!(f, "big-endian GGUF files are not supported"),
-            Self::InvalidUtf8 => write!(f, "string is not valid UTF-8"),
-            Self::UnknownValueType(t) => write!(f, "unknown metadata value type {t}"),
-            Self::ArrayTooDeep => write!(f, "metadata arrays nested too deeply"),
-            Self::TooManyDims { tensor, n_dims } => {
-                write!(
-                    f,
-                    "tensor {tensor:?} has {n_dims} dimensions (max {MAX_DIMS})"
-                )
-            }
-            Self::InvalidAlignment => {
-                write!(f, "{ALIGNMENT_KEY} must be a non-zero power of two")
-            }
-            Self::Overflow => write!(f, "size or offset overflows u64"),
-        }
-    }
-}
-
-impl std::error::Error for GgufError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
+impl TensorType {
+    fn from_id(id: u32) -> Option<Self> {
+        // Ids come from `enum ggml_type` in ggml.h.
+        match id {
+            0 => Some(TensorType::F32),
+            1 => Some(TensorType::F16),
+            30 => Some(TensorType::BF16),
             _ => None,
         }
     }
-}
 
-impl From<io::Error> for GgufError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-/// Type id of a metadata value, as stored in the file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ValueType {
-    /// `u8`
-    U8,
-    /// `i8`
-    I8,
-    /// `u16`
-    U16,
-    /// `i16`
-    I16,
-    /// `u32`
-    U32,
-    /// `i32`
-    I32,
-    /// `f32`
-    F32,
-    /// `bool`
-    Bool,
-    /// UTF-8 string
-    String,
-    /// Array of values of one type
-    Array,
-    /// `u64`
-    U64,
-    /// `i64`
-    I64,
-    /// `f64`
-    F64,
-}
-
-impl ValueType {
-    fn from_id(id: u32) -> Result<Self, GgufError> {
-        Ok(match id {
-            0 => Self::U8,
-            1 => Self::I8,
-            2 => Self::U16,
-            3 => Self::I16,
-            4 => Self::U32,
-            5 => Self::I32,
-            6 => Self::F32,
-            7 => Self::Bool,
-            8 => Self::String,
-            9 => Self::Array,
-            10 => Self::U64,
-            11 => Self::I64,
-            12 => Self::F64,
-            _ => return Err(GgufError::UnknownValueType(id)),
-        })
-    }
-
-    /// Short lowercase name, e.g. `u32` or `string`.
-    pub fn name(self) -> &'static str {
+    /// Size of one element in bytes.
+    pub fn element_size(self) -> usize {
         match self {
-            Self::U8 => "u8",
-            Self::I8 => "i8",
-            Self::U16 => "u16",
-            Self::I16 => "i16",
-            Self::U32 => "u32",
-            Self::I32 => "i32",
-            Self::F32 => "f32",
-            Self::Bool => "bool",
-            Self::String => "string",
-            Self::Array => "array",
-            Self::U64 => "u64",
-            Self::I64 => "i64",
-            Self::F64 => "f64",
+            TensorType::F32 => 4,
+            TensorType::F16 | TensorType::BF16 => 2,
         }
     }
 }
 
 /// A metadata value.
 #[derive(Debug, Clone, PartialEq)]
-pub enum MetadataValue {
-    /// `u8`
+pub enum Value {
+    /// `uint8`.
     U8(u8),
-    /// `i8`
+    /// `int8`.
     I8(i8),
-    /// `u16`
+    /// `uint16`.
     U16(u16),
-    /// `i16`
+    /// `int16`.
     I16(i16),
-    /// `u32`
+    /// `uint32`.
     U32(u32),
-    /// `i32`
+    /// `int32`.
     I32(i32),
-    /// `f32`
-    F32(f32),
-    /// `bool`
-    Bool(bool),
-    /// UTF-8 string
-    String(String),
-    /// Array; `elem_type` is kept so empty arrays still report their type.
-    Array {
-        /// Declared element type.
-        elem_type: ValueType,
-        /// Elements, all of `elem_type`.
-        values: Vec<MetadataValue>,
-    },
-    /// `u64`
+    /// `uint64`.
     U64(u64),
-    /// `i64`
+    /// `int64`.
     I64(i64),
-    /// `f64`
+    /// `float32`.
+    F32(f32),
+    /// `float64`.
     F64(f64),
+    /// `bool`.
+    Bool(bool),
+    /// UTF-8 string.
+    String(String),
+    /// Array of values of one type.
+    Array(Vec<Value>),
 }
 
-impl MetadataValue {
-    /// The value's type id.
-    pub fn value_type(&self) -> ValueType {
-        match self {
-            Self::U8(_) => ValueType::U8,
-            Self::I8(_) => ValueType::I8,
-            Self::U16(_) => ValueType::U16,
-            Self::I16(_) => ValueType::I16,
-            Self::U32(_) => ValueType::U32,
-            Self::I32(_) => ValueType::I32,
-            Self::F32(_) => ValueType::F32,
-            Self::Bool(_) => ValueType::Bool,
-            Self::String(_) => ValueType::String,
-            Self::Array { .. } => ValueType::Array,
-            Self::U64(_) => ValueType::U64,
-            Self::I64(_) => ValueType::I64,
-            Self::F64(_) => ValueType::F64,
+impl Value {
+    /// The value as an unsigned integer, if it is a non-negative integer of any width.
+    pub fn as_u64(&self) -> Option<u64> {
+        match *self {
+            Value::U8(v) => Some(v.into()),
+            Value::U16(v) => Some(v.into()),
+            Value::U32(v) => Some(v.into()),
+            Value::U64(v) => Some(v),
+            Value::I8(v) => u64::try_from(v).ok(),
+            Value::I16(v) => u64::try_from(v).ok(),
+            Value::I32(v) => u64::try_from(v).ok(),
+            Value::I64(v) => u64::try_from(v).ok(),
+            _ => None,
         }
     }
 
-    /// The value as `u64` if it is a non-negative integer of any width.
-    pub fn as_u64(&self) -> Option<u64> {
+    /// The value as a float, if it is a float.
+    pub fn as_f64(&self) -> Option<f64> {
         match *self {
-            Self::U8(v) => Some(v.into()),
-            Self::U16(v) => Some(v.into()),
-            Self::U32(v) => Some(v.into()),
-            Self::U64(v) => Some(v),
-            Self::I8(v) => u64::try_from(v).ok(),
-            Self::I16(v) => u64::try_from(v).ok(),
-            Self::I32(v) => u64::try_from(v).ok(),
-            Self::I64(v) => u64::try_from(v).ok(),
+            Value::F32(v) => Some(v.into()),
+            Value::F64(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The value as a string slice, if it is a string.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::String(s) => Some(s),
             _ => None,
         }
     }
 }
 
-/// A ggml tensor element type id.
-///
-/// Kept as a raw id so that files using types this crate does not know still
-/// parse; only their byte size is unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GgmlType(pub u32);
-
-impl GgmlType {
-    /// `F32`
-    pub const F32: Self = Self(0);
-    /// `F16`
-    pub const F16: Self = Self(1);
-    /// `Q4_0`
-    pub const Q4_0: Self = Self(2);
-    /// `Q8_0`
-    pub const Q8_0: Self = Self(8);
-    /// `BF16`
-    pub const BF16: Self = Self(30);
-
-    /// Name as used by llama.cpp, or `None` for an unknown id.
-    pub fn name(self) -> Option<&'static str> {
-        self.info().map(|(name, _, _)| name)
-    }
-
-    /// `(elements per block, bytes per block)`, or `None` for an unknown id.
-    pub fn block_layout(self) -> Option<(u64, u64)> {
-        self.info().map(|(_, elems, bytes)| (elems, bytes))
-    }
-
-    /// Mirrors `GGML_QUANT_SIZES` in llama.cpp's `gguf-py/gguf/constants.py`.
-    fn info(self) -> Option<(&'static str, u64, u64)> {
-        const QK_K: u64 = 256;
-        Some(match self.0 {
-            0 => ("F32", 1, 4),
-            1 => ("F16", 1, 2),
-            2 => ("Q4_0", 32, 18),
-            3 => ("Q4_1", 32, 20),
-            6 => ("Q5_0", 32, 22),
-            7 => ("Q5_1", 32, 24),
-            8 => ("Q8_0", 32, 34),
-            9 => ("Q8_1", 32, 36),
-            10 => ("Q2_K", QK_K, 84),
-            11 => ("Q3_K", QK_K, 110),
-            12 => ("Q4_K", QK_K, 144),
-            13 => ("Q5_K", QK_K, 176),
-            14 => ("Q6_K", QK_K, 210),
-            15 => ("Q8_K", QK_K, 292),
-            16 => ("IQ2_XXS", QK_K, 66),
-            17 => ("IQ2_XS", QK_K, 74),
-            18 => ("IQ3_XXS", QK_K, 98),
-            19 => ("IQ1_S", QK_K, 50),
-            20 => ("IQ4_NL", 32, 18),
-            21 => ("IQ3_S", QK_K, 110),
-            22 => ("IQ2_S", QK_K, 82),
-            23 => ("IQ4_XS", QK_K, 136),
-            24 => ("I8", 1, 1),
-            25 => ("I16", 1, 2),
-            26 => ("I32", 1, 4),
-            27 => ("I64", 1, 8),
-            28 => ("F64", 1, 8),
-            29 => ("IQ1_M", QK_K, 56),
-            30 => ("BF16", 1, 2),
-            34 => ("TQ1_0", QK_K, 54),
-            35 => ("TQ2_0", QK_K, 66),
-            39 => ("MXFP4", 32, 17),
-            40 => ("NVFP4", 64, 36),
-            41 => ("Q1_0", 128, 18),
-            42 => ("Q2_0", 64, 18),
-            43 => ("F8_E4M3", 1, 1),
-            _ => return None,
-        })
-    }
-}
-
-impl fmt::Display for GgmlType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.name() {
-            Some(name) => f.write_str(name),
-            None => write!(f, "type#{}", self.0),
-        }
-    }
-}
-
-/// One tensor info entry from the header.
+/// Where a tensor lives in the file and what it holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TensorInfo {
-    /// Tensor name, e.g. `blk.0.attn_q.weight`.
-    pub name: String,
-    /// Dimensions in ggml order: `dims[0]` is the innermost (contiguous) one.
-    pub dims: Vec<u64>,
     /// Element type.
-    pub ggml_type: GgmlType,
-    /// Offset of the data, relative to [`GgufFile::data_offset`].
-    pub offset: u64,
+    pub dtype: TensorType,
+    /// Dimensions, innermost (contiguous) first, as GGUF stores them. A PyTorch
+    /// weight of shape `[out, in]` has `dims == [in, out]`.
+    pub dims: Vec<u64>,
+    /// Absolute byte offset of the data in the file. Private so that only the
+    /// parser, which checked it against the file length, can set it.
+    offset: usize,
+    /// Size of the data in bytes.
+    size: usize,
 }
 
-impl TensorInfo {
-    /// Total number of elements, or `None` on overflow.
-    pub fn n_elements(&self) -> Option<u64> {
-        self.dims
-            .iter()
-            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
-    }
-
-    /// Size of the tensor data in bytes.
-    ///
-    /// `None` if the type is unknown, the innermost dimension is not a whole
-    /// number of blocks, or the size overflows.
-    pub fn n_bytes(&self) -> Option<u64> {
-        let (block_elems, block_bytes) = self.ggml_type.block_layout()?;
-        // ggml quantises along the innermost dimension, so only it must be
-        // block-aligned; checking the total element count would accept
-        // shapes llama.cpp rejects.
-        let inner = self.dims.first().copied().unwrap_or(1);
-        if inner % block_elems != 0 {
-            return None;
-        }
-        (self.n_elements()? / block_elems).checked_mul(block_bytes)
-    }
-}
-
-/// A parsed GGUF header.
+/// A GGUF header exactly as stored: entries in file order, tensor types as
+/// raw ggml ids, offsets unchecked.
+///
+/// This is what inspection tools such as `gguf-dump` need: they must open any
+/// GGUF file, including quantisation types this engine cannot compute with.
+/// Loading a model goes through [`Header`], which validates on top of this.
 #[derive(Debug, Clone, PartialEq)]
-pub struct GgufFile {
+pub struct RawHeader {
     /// Format version (2 or 3).
     pub version: u32,
     /// Metadata key/value pairs, in file order.
-    pub metadata: Vec<(String, MetadataValue)>,
-    /// Tensor info entries, in file order.
-    pub tensors: Vec<TensorInfo>,
-    /// Alignment of the tensor data section.
+    pub metadata: Vec<(String, Value)>,
+    /// Tensor index entries, in file order.
+    pub tensors: Vec<RawTensorInfo>,
+    /// Alignment of the data section (`general.alignment`, default 32).
     pub alignment: u64,
-    /// Absolute file offset where tensor data starts.
+    /// Absolute byte offset where the data section starts.
     pub data_offset: u64,
 }
 
-impl GgufFile {
-    /// Opens and parses the header of the GGUF file at `path`.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
-        Self::read(BufReader::new(File::open(path)?))
-    }
+/// One tensor index entry as stored in the file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawTensorInfo {
+    /// Tensor name.
+    pub name: String,
+    /// Dimensions, innermost (contiguous) first.
+    pub dims: Vec<u64>,
+    /// ggml type id (`enum ggml_type` in ggml.h).
+    pub type_id: u32,
+    /// Offset of the data, relative to [`RawHeader::data_offset`].
+    pub offset: u64,
+}
 
-    /// Parses a GGUF header from `r`, which must be positioned at the start of
-    /// the file.
-    pub fn read<R: Read + Seek>(mut r: R) -> Result<Self, GgufError> {
-        let magic = read_u32(&mut r)?;
-        if magic != MAGIC {
-            return Err(GgufError::BadMagic(magic));
+impl RawHeader {
+    /// Parses the header of a GGUF file held in `bytes`.
+    ///
+    /// Layout, all little-endian. A string is a `u64` byte length followed by
+    /// that many UTF-8 bytes, with no terminator.
+    ///
+    /// ```text
+    /// magic          4 bytes, "GGUF"
+    /// version        u32, 2 or 3
+    /// tensor_count   u64
+    /// kv_count       u64
+    ///
+    /// kv_count times:
+    ///   key          string
+    ///   value_type   u32 (0 u8, 1 i8, 2 u16, 3 i16, 4 u32, 5 i32, 6 f32,
+    ///                     7 bool, 8 string, 9 array, 10 u64, 11 i64, 12 f64)
+    ///   value        sized by value_type; an array is
+    ///                u32 item type, u64 count, then the items
+    ///
+    /// tensor_count times:
+    ///   name         string
+    ///   n_dims       u32
+    ///   dims         u64 × n_dims, innermost (contiguous) dimension first
+    ///   type         u32, a ggml type id (0 F32, 1 F16, 30 BF16, ...)
+    ///   offset       u64, from the start of the data section
+    ///
+    /// padding        zeros up to a multiple of general.alignment (default 32)
+    /// data section   tensor data; every offset is also a multiple of the alignment
+    /// ```
+    ///
+    /// Only the metadata and the tensor index are read here. Tensor data is
+    /// left in place, so parsing never touches the bulk of the file.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader { bytes, pos: 0 };
+        if r.take(4)? != MAGIC {
+            return Err(Error::invalid_gguf("bad magic"));
         }
-        let version = read_u32(&mut r)?;
-        // A big-endian writer stores a small version like 3 as 0x03000000.
-        if version > 0xFFFF && version & 0xFFFF == 0 {
-            return Err(GgufError::BigEndian);
-        }
+        let version = r.u32()?;
+        // v1 used 32-bit counts; v2 and v3 have the same little-endian layout
+        // (v3 only added big-endian files, which we do not accept).
         if !(2..=3).contains(&version) {
-            return Err(GgufError::UnsupportedVersion(version));
+            return Err(Error::invalid_gguf(format!(
+                "unsupported version {version}"
+            )));
         }
+        let tensor_count = r.u64()?;
+        let kv_count = r.u64()?;
 
-        let n_tensors = read_u64(&mut r)?;
-        let n_kv = read_u64(&mut r)?;
-
-        let mut metadata = Vec::with_capacity(prealloc(n_kv));
-        for _ in 0..n_kv {
-            let key = read_string(&mut r)?;
-            let ty = ValueType::from_id(read_u32(&mut r)?)?;
-            let value = read_value(&mut r, ty, 0)?;
+        let mut metadata = Vec::new();
+        for _ in 0..kv_count {
+            let key = r.string()?;
+            let type_id = r.u32()?;
+            let value = r.value(type_id)?;
             metadata.push((key, value));
         }
 
-        let mut tensors = Vec::with_capacity(prealloc(n_tensors));
-        for _ in 0..n_tensors {
-            let name = read_string(&mut r)?;
-            let n_dims = read_u32(&mut r)?;
-            if n_dims > MAX_DIMS {
-                return Err(GgufError::TooManyDims {
-                    tensor: name,
-                    n_dims,
-                });
+        let alignment = match metadata.iter().find(|(k, _)| k == "general.alignment") {
+            Some((_, v)) => v
+                .as_u64()
+                .filter(|a| a.is_power_of_two())
+                .ok_or_else(|| Error::invalid_gguf("general.alignment must be a power of two"))?,
+            None => DEFAULT_ALIGNMENT,
+        };
+
+        let mut tensors = Vec::new();
+        for _ in 0..tensor_count {
+            let name = r.string()?;
+            let n_dims = r.u32()?;
+            if n_dims > 4 {
+                return Err(Error::invalid_gguf(format!(
+                    "tensor `{name}` has {n_dims} dimensions"
+                )));
             }
-            let dims = (0..n_dims)
-                .map(|_| read_u64(&mut r))
-                .collect::<io::Result<Vec<_>>>()?;
-            let ggml_type = GgmlType(read_u32(&mut r)?);
-            let offset = read_u64(&mut r)?;
-            tensors.push(TensorInfo {
+            let dims = (0..n_dims).map(|_| r.u64()).collect::<Result<Vec<_>>>()?;
+            let type_id = r.u32()?;
+            let offset = r.u64()?;
+            tensors.push(RawTensorInfo {
                 name,
                 dims,
-                ggml_type,
+                type_id,
                 offset,
             });
         }
 
-        let alignment = match metadata.iter().find(|(k, _)| k == ALIGNMENT_KEY) {
-            None => DEFAULT_ALIGNMENT,
-            Some((_, v)) => v
-                .as_u64()
-                .filter(|a| a.is_power_of_two())
-                .ok_or(GgufError::InvalidAlignment)?,
-        };
-        let header_end = r.stream_position()?;
-        let data_offset = header_end
-            .checked_next_multiple_of(alignment)
-            .ok_or(GgufError::Overflow)?;
-
-        Ok(Self {
+        let data_offset = (r.pos as u64).next_multiple_of(alignment);
+        Ok(RawHeader {
             version,
             metadata,
             tensors,
@@ -465,338 +257,579 @@ impl GgufFile {
         })
     }
 
-    /// Looks up a metadata value by key.
-    pub fn get(&self, key: &str) -> Option<&MetadataValue> {
-        self.metadata
-            .iter()
-            .find_map(|(k, v)| (k == key).then_some(v))
-    }
-
-    /// Absolute byte range of a tensor's data in the file.
-    ///
-    /// `None` if the tensor's size is unknown (see [`TensorInfo::n_bytes`]) or
-    /// the range overflows.
-    pub fn tensor_data_range(&self, tensor: &TensorInfo) -> Option<Range<u64>> {
-        let start = self.data_offset.checked_add(tensor.offset)?;
-        let end = start.checked_add(tensor.n_bytes()?)?;
-        Some(start..end)
+    /// Memory-maps the file at `path` and parses its header. Only the pages
+    /// holding the header are read.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        RawHeader::parse(&map(path)?)
     }
 }
 
-fn prealloc(n: u64) -> usize {
-    usize::try_from(n).unwrap_or(usize::MAX).min(MAX_PREALLOC)
+/// Parsed header of a GGUF file: metadata and tensor index.
+#[derive(Debug, Clone, Default)]
+pub struct Header {
+    /// Metadata key/value pairs.
+    pub metadata: HashMap<String, Value>,
+    /// Tensor index, by name.
+    pub tensors: HashMap<String, TensorInfo>,
 }
 
-fn read_array<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
-    let mut buf = [0u8; N];
-    r.read_exact(&mut buf)?;
-    Ok(buf)
-}
+impl Header {
+    /// Parses the header of a GGUF file held in `bytes` (see
+    /// [`RawHeader::parse`] for the layout) and checks that every tensor has a
+    /// supported type, is aligned, and lies inside `bytes`.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let raw = RawHeader::parse(bytes)?;
+        let (alignment, data_start) = (raw.alignment, raw.data_offset);
+        let metadata = raw.metadata.into_iter().collect();
 
-fn read_u32(r: &mut impl Read) -> io::Result<u32> {
-    read_array(r).map(u32::from_le_bytes)
-}
-
-fn read_u64(r: &mut impl Read) -> io::Result<u64> {
-    read_array(r).map(u64::from_le_bytes)
-}
-
-fn read_string(r: &mut impl Read) -> Result<String, GgufError> {
-    let len = read_u64(r)?;
-    // `take` + `read_to_end` grows the buffer as bytes arrive, so a garbage
-    // length on a short file fails with EOF instead of a huge allocation.
-    let mut buf = Vec::with_capacity(prealloc(len));
-    r.take(len).read_to_end(&mut buf)?;
-    if buf.len() as u64 != len {
-        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-    }
-    String::from_utf8(buf).map_err(|_| GgufError::InvalidUtf8)
-}
-
-fn read_value(r: &mut impl Read, ty: ValueType, depth: usize) -> Result<MetadataValue, GgufError> {
-    use MetadataValue as V;
-    Ok(match ty {
-        ValueType::U8 => V::U8(u8::from_le_bytes(read_array(r)?)),
-        ValueType::I8 => V::I8(i8::from_le_bytes(read_array(r)?)),
-        ValueType::U16 => V::U16(u16::from_le_bytes(read_array(r)?)),
-        ValueType::I16 => V::I16(i16::from_le_bytes(read_array(r)?)),
-        ValueType::U32 => V::U32(u32::from_le_bytes(read_array(r)?)),
-        ValueType::I32 => V::I32(i32::from_le_bytes(read_array(r)?)),
-        ValueType::F32 => V::F32(f32::from_le_bytes(read_array(r)?)),
-        ValueType::Bool => V::Bool(u8::from_le_bytes(read_array(r)?) != 0),
-        ValueType::String => V::String(read_string(r)?),
-        ValueType::U64 => V::U64(u64::from_le_bytes(read_array(r)?)),
-        ValueType::I64 => V::I64(i64::from_le_bytes(read_array(r)?)),
-        ValueType::F64 => V::F64(f64::from_le_bytes(read_array(r)?)),
-        ValueType::Array => {
-            if depth >= MAX_ARRAY_DEPTH {
-                return Err(GgufError::ArrayTooDeep);
+        let mut tensors = HashMap::new();
+        for RawTensorInfo {
+            name,
+            dims,
+            type_id,
+            offset,
+        } in raw.tensors
+        {
+            let dtype = TensorType::from_id(type_id).ok_or(Error::UnsupportedTensorType {
+                tensor: name.clone(),
+                type_id,
+            })?;
+            if offset % alignment != 0 {
+                return Err(Error::invalid_gguf(format!(
+                    "tensor `{name}` is not aligned"
+                )));
             }
-            let elem_type = ValueType::from_id(read_u32(r)?)?;
-            let n = read_u64(r)?;
-            let mut values = Vec::with_capacity(prealloc(n));
-            for _ in 0..n {
-                values.push(read_value(r, elem_type, depth + 1)?);
+            let elements = dims
+                .iter()
+                .try_fold(1u64, |acc, d| acc.checked_mul(*d))
+                .ok_or_else(|| Error::invalid_gguf(format!("tensor `{name}` is too large")))?;
+            let size = elements
+                .checked_mul(dtype.element_size() as u64)
+                .ok_or_else(|| Error::invalid_gguf(format!("tensor `{name}` is too large")))?;
+            let start = data_start
+                .checked_add(offset)
+                .ok_or_else(|| Error::invalid_gguf(format!("tensor `{name}` offset overflows")))?;
+            let end = start
+                .checked_add(size)
+                .ok_or_else(|| Error::invalid_gguf(format!("tensor `{name}` offset overflows")))?;
+            if end > bytes.len() as u64 {
+                return Err(Error::invalid_gguf(format!(
+                    "tensor `{name}` extends past end of file"
+                )));
             }
-            V::Array { elem_type, values }
+            let info = TensorInfo {
+                dtype,
+                dims,
+                // Both fit in usize: they are bounded by `bytes.len()`.
+                offset: start as usize,
+                size: size as usize,
+            };
+            if tensors.insert(name.clone(), info).is_some() {
+                return Err(Error::invalid_gguf(format!("duplicate tensor `{name}`")));
+            }
         }
-    })
+
+        Ok(Header { metadata, tensors })
+    }
+
+    /// A metadata value that must be present and be a non-negative integer.
+    pub fn require_u64(&self, key: &str) -> Result<u64> {
+        self.metadata
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| Error::MissingMetadata(key.into()))
+    }
+
+    /// A metadata value that must be present and be a float.
+    pub fn require_f32(&self, key: &str) -> Result<f32> {
+        self.metadata
+            .get(key)
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .ok_or_else(|| Error::MissingMetadata(key.into()))
+    }
+
+    /// A metadata value that must be present and be a string.
+    pub fn require_str(&self, key: &str) -> Result<&str> {
+        self.metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::MissingMetadata(key.into()))
+    }
+
+    /// A tensor that must exist and have `shape`, given outermost dimension
+    /// first (`[rows, cols]` for a matrix, as PyTorch writes it).
+    ///
+    /// GGUF stores dimensions innermost first, so a `[rows, cols]` matrix has
+    /// `dims == [cols, rows]`. Callers never need to know that; a mismatch is
+    /// reported in GGUF order, matching what GGUF tools print.
+    pub fn require_tensor(&self, name: &str, shape: &[u64]) -> Result<&TensorInfo> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| Error::MissingTensor(name.into()))?;
+        if !info.dims.iter().eq(shape.iter().rev()) {
+            return Err(Error::ShapeMismatch {
+                tensor: name.into(),
+                expected: shape.iter().rev().copied().collect(),
+                actual: info.dims.clone(),
+            });
+        }
+        Ok(info)
+    }
+}
+
+/// A memory-mapped GGUF file.
+pub struct GgufFile {
+    mmap: Mmap,
+    header: Header,
+}
+
+impl GgufFile {
+    /// Memory-maps and parses the file at `path`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let mmap = map(path)?;
+        let header = Header::parse(&mmap)?;
+        Ok(GgufFile { mmap, header })
+    }
+
+    /// Metadata key/value pairs.
+    pub fn metadata(&self) -> &HashMap<String, Value> {
+        &self.header.metadata
+    }
+
+    /// See [`Header::require_u64`].
+    pub fn require_u64(&self, key: &str) -> Result<u64> {
+        self.header.require_u64(key)
+    }
+
+    /// See [`Header::require_f32`].
+    pub fn require_f32(&self, key: &str) -> Result<f32> {
+        self.header.require_f32(key)
+    }
+
+    /// See [`Header::require_str`].
+    pub fn require_str(&self, key: &str) -> Result<&str> {
+        self.header.require_str(key)
+    }
+
+    /// See [`Header::require_tensor`].
+    pub fn require_tensor(&self, name: &str, shape: &[u64]) -> Result<&TensorInfo> {
+        self.header.require_tensor(name, shape)
+    }
+
+    /// Index entry of a tensor, by name.
+    pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        self.header.tensors.get(name)
+    }
+
+    /// The raw data of the tensor that `info` describes.
+    ///
+    /// # Panics
+    ///
+    /// If `info` comes from another file. It must be one returned by this file's
+    /// [`GgufFile::tensor_info`], whose range the parser already checked.
+    pub fn data(&self, info: &TensorInfo) -> &[u8] {
+        &self.mmap[info.offset..info.offset + info.size]
+    }
+
+    /// Looks up a tensor by name.
+    pub fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        let info = self.header.tensors.get(name)?;
+        Some(TensorView {
+            dtype: info.dtype,
+            dims: &info.dims,
+            data: self.data(info),
+        })
+    }
+}
+
+/// Memory-maps the file at `path` read-only.
+fn map(path: impl AsRef<Path>) -> Result<Mmap> {
+    let file = File::open(path)?;
+    // SAFETY: the mapping is read-only and we only hand out `&[u8]` views of
+    // it. Like every mmap-based loader we assume nobody truncates or rewrites
+    // the model file while it is loaded; doing so is a user error that can
+    // crash the process, which we accept to avoid copying gigabytes of weights.
+    #[allow(unsafe_code)]
+    let mmap = unsafe { Mmap::map(&file)? };
+    Ok(mmap)
+}
+
+/// A borrowed view of one tensor's data inside a [`GgufFile`].
+#[derive(Debug, Clone, Copy)]
+pub struct TensorView<'a> {
+    /// Element type.
+    pub dtype: TensorType,
+    /// Dimensions, innermost first.
+    pub dims: &'a [u64],
+    /// Raw little-endian bytes.
+    pub data: &'a [u8],
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or_else(|| Error::invalid_gguf("unexpected end of file"))?;
+        let out = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let mut out = [0; N];
+        out.copy_from_slice(self.take(N)?);
+        Ok(out)
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    fn len(&mut self) -> Result<usize> {
+        let n = self.u64()?;
+        // A length can never exceed the bytes left, which also stops a corrupt
+        // length from triggering a huge allocation.
+        usize::try_from(n)
+            .ok()
+            .filter(|n| *n <= self.bytes.len() - self.pos)
+            .ok_or_else(|| Error::invalid_gguf("length exceeds file size"))
+    }
+
+    fn string(&mut self) -> Result<String> {
+        let n = self.len()?;
+        String::from_utf8(self.take(n)?.to_vec())
+            .map_err(|_| Error::invalid_gguf("string is not UTF-8"))
+    }
+
+    fn value(&mut self, type_id: u32) -> Result<Value> {
+        Ok(match type_id {
+            0 => Value::U8(u8::from_le_bytes(self.array()?)),
+            1 => Value::I8(i8::from_le_bytes(self.array()?)),
+            2 => Value::U16(u16::from_le_bytes(self.array()?)),
+            3 => Value::I16(i16::from_le_bytes(self.array()?)),
+            4 => Value::U32(u32::from_le_bytes(self.array()?)),
+            5 => Value::I32(i32::from_le_bytes(self.array()?)),
+            6 => Value::F32(f32::from_le_bytes(self.array()?)),
+            7 => match self.array::<1>()?[0] {
+                0 => Value::Bool(false),
+                1 => Value::Bool(true),
+                b => return Err(Error::invalid_gguf(format!("invalid bool {b}"))),
+            },
+            8 => Value::String(self.string()?),
+            9 => {
+                let item_type = self.u32()?;
+                if item_type == 9 {
+                    // Nested arrays are allowed by the spec but never used by
+                    // llama.cpp; rejecting them bounds recursion depth.
+                    return Err(Error::invalid_gguf("nested arrays are not supported"));
+                }
+                let n = self.len()?;
+                let items = (0..n)
+                    .map(|_| self.value(item_type))
+                    .collect::<Result<Vec<_>>>()?;
+                Value::Array(items)
+            }
+            10 => Value::U64(u64::from_le_bytes(self.array()?)),
+            11 => Value::I64(i64::from_le_bytes(self.array()?)),
+            12 => Value::F64(f64::from_le_bytes(self.array()?)),
+            t => return Err(Error::invalid_gguf(format!("unknown metadata type {t}"))),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
-    /// Minimal GGUF writer, just enough to build test files in memory.
-    #[derive(Default)]
-    struct Writer {
-        buf: Vec<u8>,
+    /// Builds GGUF files in memory for tests.
+    struct Builder {
+        version: u32,
+        kvs: Vec<(String, u32, Vec<u8>)>,
+        tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)>,
     }
 
-    impl Writer {
-        fn u32(&mut self, v: u32) -> &mut Self {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-            self
-        }
-        fn u64(&mut self, v: u64) -> &mut Self {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-            self
-        }
-        fn str(&mut self, s: &str) -> &mut Self {
-            self.u64(s.len() as u64);
-            self.buf.extend_from_slice(s.as_bytes());
-            self
-        }
-        fn header(&mut self, version: u32, n_tensors: u64, n_kv: u64) -> &mut Self {
-            self.u32(MAGIC).u32(version).u64(n_tensors).u64(n_kv)
-        }
-        fn value(&mut self, v: &MetadataValue) -> &mut Self {
-            use MetadataValue as V;
-            match v {
-                V::U8(x) => self.buf.extend_from_slice(&x.to_le_bytes()),
-                V::I8(x) => self.buf.extend_from_slice(&x.to_le_bytes()),
-                V::U16(x) => self.buf.extend_from_slice(&x.to_le_bytes()),
-                V::I16(x) => self.buf.extend_from_slice(&x.to_le_bytes()),
-                V::U32(x) => self.buf.extend_from_slice(&x.to_le_bytes()),
-                V::I32(x) => self.buf.extend_from_slice(&x.to_le_bytes()),
-                V::F32(x) => self.buf.extend_from_slice(&x.to_le_bytes()),
-                V::Bool(x) => self.buf.push(u8::from(*x)),
-                V::String(s) => {
-                    self.str(s);
-                }
-                V::U64(x) => self.buf.extend_from_slice(&x.to_le_bytes()),
-                V::I64(x) => self.buf.extend_from_slice(&x.to_le_bytes()),
-                V::F64(x) => self.buf.extend_from_slice(&x.to_le_bytes()),
-                V::Array { elem_type, values } => {
-                    self.u32(type_id(*elem_type)).u64(values.len() as u64);
-                    for e in values {
-                        self.value(e);
-                    }
-                }
+    impl Builder {
+        fn new() -> Self {
+            Builder {
+                version: 3,
+                kvs: Vec::new(),
+                tensors: Vec::new(),
             }
+        }
+
+        fn kv(mut self, key: &str, type_id: u32, payload: Vec<u8>) -> Self {
+            self.kvs.push((key.into(), type_id, payload));
             self
         }
-        fn kv(&mut self, key: &str, v: &MetadataValue) -> &mut Self {
-            self.str(key).u32(type_id(v.value_type())).value(v)
+
+        fn tensor(mut self, name: &str, dims: &[u64], type_id: u32, data: Vec<u8>) -> Self {
+            self.tensors
+                .push((name.into(), dims.to_vec(), type_id, data));
+            self
         }
-        fn tensor(&mut self, name: &str, dims: &[u64], ty: GgmlType, offset: u64) -> &mut Self {
-            self.str(name).u32(dims.len() as u32);
-            for &d in dims {
-                self.u64(d);
+
+        fn build(self) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(MAGIC);
+            out.extend_from_slice(&self.version.to_le_bytes());
+            out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+            out.extend_from_slice(&(self.kvs.len() as u64).to_le_bytes());
+            for (key, type_id, payload) in &self.kvs {
+                put_str(&mut out, key);
+                out.extend_from_slice(&type_id.to_le_bytes());
+                out.extend_from_slice(payload);
             }
-            self.u32(ty.0).u64(offset)
-        }
-        fn parse(&self) -> Result<GgufFile, GgufError> {
-            GgufFile::read(Cursor::new(&self.buf))
+            let mut offset = 0u64;
+            let mut offsets = Vec::new();
+            for (name, dims, type_id, data) in &self.tensors {
+                put_str(&mut out, name);
+                out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+                for d in dims {
+                    out.extend_from_slice(&d.to_le_bytes());
+                }
+                out.extend_from_slice(&type_id.to_le_bytes());
+                out.extend_from_slice(&offset.to_le_bytes());
+                offsets.push(offset);
+                offset = (offset + data.len() as u64).next_multiple_of(DEFAULT_ALIGNMENT);
+            }
+            out.resize(out.len().next_multiple_of(DEFAULT_ALIGNMENT as usize), 0);
+            let data_start = out.len();
+            for ((_, _, _, data), off) in self.tensors.iter().zip(offsets) {
+                out.resize(data_start + off as usize, 0);
+                out.extend_from_slice(data);
+            }
+            out
         }
     }
 
-    fn type_id(t: ValueType) -> u32 {
-        (0..=12)
-            .find(|&id| ValueType::from_id(id).ok() == Some(t))
-            .expect("every ValueType has an id")
+    fn put_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
     }
 
-    fn all_value_kinds() -> Vec<(&'static str, MetadataValue)> {
-        use MetadataValue as V;
-        vec![
-            ("t.u8", V::U8(200)),
-            ("t.i8", V::I8(-5)),
-            ("t.u16", V::U16(60000)),
-            ("t.i16", V::I16(-300)),
-            ("t.u32", V::U32(4_000_000_000)),
-            ("t.i32", V::I32(-70000)),
-            ("t.f32", V::F32(1.5)),
-            ("t.bool", V::Bool(true)),
-            ("t.string", V::String("héllo".into())),
-            ("t.u64", V::U64(u64::MAX)),
-            ("t.i64", V::I64(i64::MIN)),
-            ("t.f64", V::F64(-2.25)),
-            (
-                "t.nested",
-                V::Array {
-                    elem_type: ValueType::Array,
-                    values: vec![
-                        V::Array {
-                            elem_type: ValueType::String,
-                            values: vec![V::String("a".into()), V::String("bc".into())],
-                        },
-                        V::Array {
-                            elem_type: ValueType::I32,
-                            values: vec![],
-                        },
-                    ],
-                },
-            ),
-        ]
+    fn str_payload(s: &str) -> Vec<u8> {
+        let mut v = Vec::new();
+        put_str(&mut v, s);
+        v
+    }
+
+    fn sample() -> Builder {
+        let mut arr = 4u32.to_le_bytes().to_vec();
+        arr.extend_from_slice(&2u64.to_le_bytes());
+        arr.extend_from_slice(&7u32.to_le_bytes());
+        arr.extend_from_slice(&9u32.to_le_bytes());
+        Builder::new()
+            .kv("general.architecture", 8, str_payload("qwen3"))
+            .kv("x.count", 4, 28u32.to_le_bytes().to_vec())
+            .kv("x.eps", 6, 1e-6f32.to_le_bytes().to_vec())
+            .kv("x.flag", 7, vec![1])
+            .kv("x.list", 9, arr)
+            .tensor(
+                "a",
+                &[3],
+                0,
+                [1.0f32, 2.0, 3.0]
+                    .iter()
+                    .flat_map(|f| f.to_le_bytes())
+                    .collect(),
+            )
+            .tensor(
+                "b",
+                &[2, 2],
+                30,
+                vec![0x80, 0x3f, 0, 0x40, 0x40, 0x40, 0x80, 0x40],
+            )
     }
 
     #[test]
-    fn round_trips_metadata_and_tensors() {
-        let kvs = all_value_kinds();
-        let mut w = Writer::default();
-        w.header(3, 3, kvs.len() as u64);
-        for (k, v) in &kvs {
-            w.kv(k, v);
-        }
-        w.tensor("tok_embd.weight", &[64, 10], GgmlType::F32, 0)
-            .tensor("blk.0.ffn.weight", &[64, 4], GgmlType::Q4_0, 2560)
-            .tensor("norm.weight", &[64], GgmlType::BF16, 2560 + 144);
-        let header_end = w.buf.len() as u64;
-
-        let f = w.parse().unwrap();
-        assert_eq!(f.version, 3);
-        assert_eq!(f.metadata.len(), kvs.len());
-        for ((k, v), (ek, ev)) in f.metadata.iter().zip(&kvs) {
-            assert_eq!(k, ek);
-            assert_eq!(v, ev);
-        }
+    fn parses_metadata_and_tensors() {
+        let bytes = sample().build();
+        let h = Header::parse(&bytes).unwrap();
+        assert_eq!(h.metadata["general.architecture"].as_str(), Some("qwen3"));
+        assert_eq!(h.metadata["x.count"].as_u64(), Some(28));
+        assert_eq!(h.metadata["x.eps"].as_f64(), Some(f64::from(1e-6f32)));
+        assert_eq!(h.metadata["x.flag"], Value::Bool(true));
         assert_eq!(
-            f.get("t.string"),
-            Some(&MetadataValue::String("héllo".into()))
+            h.metadata["x.list"],
+            Value::Array(vec![Value::U32(7), Value::U32(9)])
         );
-        assert_eq!(f.get("missing"), None);
 
-        assert_eq!(f.alignment, DEFAULT_ALIGNMENT);
-        assert_eq!(f.data_offset, header_end.next_multiple_of(32));
-        assert_eq!(f.data_offset % 32, 0);
-
-        let t = &f.tensors;
-        assert_eq!(t[0].name, "tok_embd.weight");
-        assert_eq!(t[0].dims, vec![64, 10]);
-        assert_eq!(t[0].n_elements(), Some(640));
-        assert_eq!(t[0].n_bytes(), Some(2560));
-        // Q4_0: 256 elements = 8 blocks of 18 bytes.
-        assert_eq!(t[1].n_bytes(), Some(8 * 18));
-        assert_eq!(t[2].n_bytes(), Some(128));
+        let a = &h.tensors["a"];
         assert_eq!(
-            f.tensor_data_range(&t[1]),
-            Some(f.data_offset + 2560..f.data_offset + 2560 + 144)
+            (a.dtype, a.dims.as_slice(), a.size),
+            (TensorType::F32, &[3][..], 12)
         );
-    }
-
-    #[test]
-    fn honours_custom_alignment() {
-        let mut w = Writer::default();
-        w.header(2, 0, 1).kv(ALIGNMENT_KEY, &MetadataValue::U32(64));
-        let f = w.parse().unwrap();
-        assert_eq!(f.version, 2);
-        assert_eq!(f.alignment, 64);
-        assert_eq!(f.data_offset, (w.buf.len() as u64).next_multiple_of(64));
-    }
-
-    #[test]
-    fn rejects_bad_alignment() {
-        let mut w = Writer::default();
-        w.header(3, 0, 1).kv(ALIGNMENT_KEY, &MetadataValue::U32(48));
-        assert!(matches!(w.parse(), Err(GgufError::InvalidAlignment)));
-    }
-
-    #[test]
-    fn unknown_type_and_misaligned_shape_have_no_size() {
-        let unknown = TensorInfo {
-            name: "x".into(),
-            dims: vec![4],
-            ggml_type: GgmlType(999),
-            offset: 0,
-        };
-        assert_eq!(unknown.n_bytes(), None);
-        assert_eq!(unknown.ggml_type.to_string(), "type#999");
-
-        let misaligned = TensorInfo {
-            ggml_type: GgmlType::Q8_0,
-            dims: vec![33, 32],
-            ..unknown
-        };
-        assert_eq!(misaligned.n_bytes(), None);
+        assert_eq!(&bytes[a.offset..a.offset + 4], &1.0f32.to_le_bytes());
+        let b = &h.tensors["b"];
+        assert_eq!(
+            (b.dtype, b.dims.as_slice(), b.size),
+            (TensorType::BF16, &[2, 2][..], 8)
+        );
+        assert_eq!(b.offset % 32, 0);
+        assert_eq!(&bytes[b.offset..b.offset + 2], &[0x80, 0x3f]);
     }
 
     #[test]
     fn rejects_bad_magic() {
-        let err = GgufFile::read(Cursor::new(b"GGML\x03\0\0\0")).unwrap_err();
-        assert!(matches!(err, GgufError::BadMagic(_)));
+        let mut bytes = sample().build();
+        bytes[0] = b'X';
+        assert!(matches!(Header::parse(&bytes), Err(Error::InvalidGguf(_))));
     }
 
     #[test]
-    fn rejects_old_and_big_endian_versions() {
-        let mut w = Writer::default();
-        w.header(1, 0, 0);
-        assert!(matches!(w.parse(), Err(GgufError::UnsupportedVersion(1))));
-
-        let mut w = Writer::default();
-        w.header(3u32.swap_bytes(), 0, 0);
-        assert!(matches!(w.parse(), Err(GgufError::BigEndian)));
-    }
-
-    #[test]
-    fn truncated_file_is_eof() {
-        let mut w = Writer::default();
-        w.header(3, 1, 0).tensor("t", &[8], GgmlType::F32, 0);
-        w.buf.truncate(w.buf.len() - 3);
-        match w.parse() {
-            Err(GgufError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
-            other => panic!("expected EOF, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn huge_string_length_fails_without_allocating() {
-        let mut w = Writer::default();
-        w.header(3, 0, 1).u64(u64::MAX).u32(0);
-        assert!(matches!(w.parse(), Err(GgufError::Io(_))));
-    }
-
-    #[test]
-    fn rejects_unknown_value_type() {
-        let mut w = Writer::default();
-        w.header(3, 0, 1).str("k").u32(13);
-        assert!(matches!(w.parse(), Err(GgufError::UnknownValueType(13))));
-    }
-
-    #[test]
-    fn rejects_too_many_dims_and_deep_arrays() {
-        let mut w = Writer::default();
-        w.header(3, 1, 0)
-            .tensor("t", &[1, 1, 1, 1, 1], GgmlType::F32, 0);
+    fn rejects_unsupported_version() {
+        let mut b = sample();
+        b.version = 1;
         assert!(matches!(
-            w.parse(),
-            Err(GgufError::TooManyDims { n_dims: 5, .. })
+            Header::parse(&b.build()),
+            Err(Error::InvalidGguf(_))
         ));
-
-        let mut w = Writer::default();
-        w.header(3, 0, 1).str("k").u32(9);
-        for _ in 0..=MAX_ARRAY_DEPTH {
-            w.u32(9).u64(1);
-        }
-        assert!(matches!(w.parse(), Err(GgufError::ArrayTooDeep)));
     }
 
     #[test]
-    fn rejects_invalid_utf8() {
-        let mut w = Writer::default();
-        w.header(3, 0, 1).u64(2);
-        w.buf.extend_from_slice(&[0xff, 0xfe]);
-        assert!(matches!(w.parse(), Err(GgufError::InvalidUtf8)));
+    fn rejects_truncated_file() {
+        let bytes = sample().build();
+        for len in [0, 10, 40, bytes.len() - 1] {
+            assert!(
+                matches!(Header::parse(&bytes[..len]), Err(Error::InvalidGguf(_))),
+                "len {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_tensor_type() {
+        // 2 is Q4_0, not supported yet.
+        let bytes = Builder::new().tensor("q", &[32], 2, vec![0; 18]).build();
+        assert!(matches!(
+            Header::parse(&bytes),
+            Err(Error::UnsupportedTensorType { type_id: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_huge_length() {
+        let bytes = Builder::new()
+            .kv("s", 8, u64::MAX.to_le_bytes().to_vec())
+            .build();
+        assert!(matches!(Header::parse(&bytes), Err(Error::InvalidGguf(_))));
+    }
+
+    #[test]
+    fn require_returns_typed_values() {
+        let h = Header::parse(&sample().build()).unwrap();
+        assert_eq!(h.require_str("general.architecture").unwrap(), "qwen3");
+        assert_eq!(h.require_u64("x.count").unwrap(), 28);
+        assert_eq!(h.require_f32("x.eps").unwrap(), 1e-6);
+    }
+
+    #[test]
+    fn require_rejects_missing_keys_and_wrong_types() {
+        fn missing<T>(r: Result<T>, key: &str) -> bool {
+            matches!(r, Err(Error::MissingMetadata(k)) if k == key)
+        }
+        let h = Header::parse(&sample().build()).unwrap();
+        assert!(missing(h.require_u64("x.nope"), "x.nope"));
+        assert!(missing(h.require_f32("x.nope"), "x.nope"));
+        assert!(missing(h.require_str("x.nope"), "x.nope"));
+        // Present, but not the requested type.
+        assert!(missing(h.require_u64("x.eps"), "x.eps"));
+        assert!(missing(h.require_f32("x.count"), "x.count"));
+        assert!(missing(h.require_str("x.flag"), "x.flag"));
+        assert!(missing(h.require_u64("x.list"), "x.list"));
+    }
+
+    #[test]
+    fn require_tensor_takes_outermost_first() {
+        let h = Header::parse(&sample().build()).unwrap();
+        // "a" is stored with dims [3]; "b" with dims [2, 2].
+        assert_eq!(h.require_tensor("a", &[3]).unwrap().dims, [3]);
+        assert_eq!(
+            h.require_tensor("b", &[2, 2]).unwrap().dtype,
+            TensorType::BF16
+        );
+
+        let wide = Builder::new().tensor("w", &[4, 2], 0, vec![0; 32]).build();
+        let h = Header::parse(&wide).unwrap();
+        // GGUF dims [4, 2] mean 2 rows of 4.
+        assert!(h.require_tensor("w", &[2, 4]).is_ok());
+        assert!(matches!(
+            h.require_tensor("w", &[4, 2]),
+            Err(Error::ShapeMismatch { expected, actual, .. })
+                if expected == [2, 4] && actual == [4, 2]
+        ));
+    }
+
+    #[test]
+    fn require_tensor_rejects_missing_and_wrong_rank() {
+        let h = Header::parse(&sample().build()).unwrap();
+        assert!(matches!(
+            h.require_tensor("nope", &[3]),
+            Err(Error::MissingTensor(n)) if n == "nope"
+        ));
+        assert!(matches!(
+            h.require_tensor("a", &[3, 1]),
+            Err(Error::ShapeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn raw_header_keeps_file_order_and_any_type() {
+        // Q4_0 (type 2) is rejected by `Header` but must still be listed raw.
+        let bytes = sample().tensor("q", &[32], 2, vec![0; 18]).build();
+        let raw = RawHeader::parse(&bytes).unwrap();
+        assert_eq!(raw.version, 3);
+        let keys: Vec<&str> = raw.metadata.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "general.architecture",
+                "x.count",
+                "x.eps",
+                "x.flag",
+                "x.list"
+            ]
+        );
+        let names: Vec<&str> = raw.tensors.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "q"]);
+        assert_eq!(raw.tensors[2].type_id, 2);
+        assert_eq!(raw.tensors[1].offset, 32);
+        assert_eq!(raw.alignment, DEFAULT_ALIGNMENT);
+        assert_eq!(raw.data_offset % DEFAULT_ALIGNMENT, 0);
+        // The first tensor's data starts right at the data section.
+        let a = raw.data_offset as usize;
+        assert_eq!(&bytes[a..a + 4], &1.0f32.to_le_bytes());
+    }
+
+    #[test]
+    fn checks_alignment() {
+        let with_alignment = |type_id, payload: Vec<u8>| {
+            Builder::new()
+                .kv("general.alignment", type_id, payload)
+                .build()
+        };
+
+        assert!(Header::parse(&with_alignment(4, 64u32.to_le_bytes().to_vec())).is_ok());
+        for bad in [
+            with_alignment(4, 0u32.to_le_bytes().to_vec()),
+            with_alignment(4, 48u32.to_le_bytes().to_vec()),
+            with_alignment(5, (-32i32).to_le_bytes().to_vec()),
+            with_alignment(8, str_payload("32")),
+        ] {
+            assert!(matches!(Header::parse(&bad), Err(Error::InvalidGguf(_))));
+        }
     }
 }

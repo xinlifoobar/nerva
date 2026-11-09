@@ -6,8 +6,10 @@ Nerva is a long-term project to build a personal AI agent that runs on your own
 machine. Local models are the main source of inference, agent tools run in a
 sandbox, and the whole stack lives in one Rust workspace.
 
-> **Status: bootstrap.** The repository has its workspace, tooling, docs and CI
-> in place. No agent, plugin, inference, CLI or sandbox features exist yet.
+> **Status: early.** The `inference` crate loads Qwen3 dense models from GGUF and
+> runs them on the CPU (milestone M0 in [docs/inference.md](docs/inference.md)).
+> It can't generate text yet: tokenizer and sampling come next. The other crates
+> are still empty.
 
 ## Principles
 
@@ -51,7 +53,8 @@ nerva/
 │   ├── inference/
 │   ├── cli/
 │   └── agent-sandbox/
-├── docs/architecture.md
+├── docs/                   # architecture.md, inference.md (engine design)
+├── scripts/                # Python dev tooling, e.g. reference logits for tests
 ├── .devcontainer/          # GPU dev container (see .devcontainer/README.md)
 ├── .github/                # CI workflow and PR template
 ├── AGENTS.md               # guide for coding agents
@@ -89,13 +92,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 Release build: `cargo build --workspace --release`.
 
+Some `inference` tests compare against reference outputs made with Python
+scripts. You only need Python to regenerate those or to run the `#[ignore]`d
+real-model tests; see [CONTRIBUTING.md](CONTRIBUTING.md#python-scripts).
+
 ## Roadmap
 
 1. **Bootstrap** (done): workspace, tooling, docs, CI.
 2. **Sandbox and harness foundations**: command execution with timeouts in `agent-sandbox`; events, sessions and a minimal ReAct loop in `harness-core`.
 3. **Plugins**: plugin API, tool registration and a first set of official tools in `harness-plugin`.
 4. **CLI/TUI**: interactive REPL with streaming output and tool-call/plan views in `cli`.
-5. **Inference, dense models**: model loading, tokenizer, attention, KV cache and sampling in `inference`.
+5. **Inference, dense models** (in progress): model loading, tokenizer, attention, KV cache and sampling in `inference`. GGUF loading and a CPU forward pass that matches `transformers` are done.
 6. **Inference, MoE and scheduling**: expert execution and request scheduling.
 
 The order may change as the project develops. Each step lands in small, reviewable PRs.

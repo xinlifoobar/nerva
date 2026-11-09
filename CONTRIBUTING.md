@@ -16,6 +16,9 @@ changes get merged. Coding agents should also read [AGENTS.md](AGENTS.md).
 
 Any editor works. rust-analyzer is recommended.
 
+Python is optional. It is only needed for the scripts under `scripts/`; see
+[Python scripts](#python-scripts).
+
 A dev container with NVIDIA GPU access, the CUDA toolkit, the Hugging Face CLI,
 Claude Code and SSH access (`ssh nerva-dev`) is also available. See
 [.devcontainer/README.md](.devcontainer/README.md) for host requirements, resource
@@ -51,6 +54,44 @@ dependency direction. Do not add a new crate without discussing it in an issue f
   `MIT OR Apache-2.0`.
 - Turn off default features you don't need.
 - Commit `Cargo.lock` changes along with the change that caused them.
+
+## Python scripts
+
+Nerva itself is pure Rust. Python is only used for developer tooling under
+`scripts/`, mainly to produce reference outputs that the Rust tests compare
+against. You don't need it to build or test the workspace.
+
+| Script | What it does |
+|---|---|
+| `scripts/inference/reference_logits.py` | Converts a Hugging Face model to GGUF with llama.cpp and saves the logits `transformers` computes for it |
+
+Setup (Python 3.10 or later; the dev container has it):
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r scripts/requirements.txt
+```
+
+`reference_logits.py` also needs a llama.cpp checkout for `convert_hf_to_gguf.py`.
+Use the commit the current fixtures were generated with, so the converter output
+doesn't drift:
+
+```bash
+git init /data/llama.cpp
+git -C /data/llama.cpp fetch --depth 1 https://github.com/ggml-org/llama.cpp f477f795cb071baf5b8af6488378366a72034ac4
+git -C /data/llama.cpp checkout FETCH_HEAD
+```
+
+Then pass `--llama-cpp /data/llama.cpp` to the script. Its docstring has the full usage.
+In the dev container, keep the venv in the repository and llama.cpp under `/data`:
+both are host mounts and survive a container rebuild, while the home directory
+does not. Outside the container any path works.
+
+When you change a script:
+
+- Pin every package in `scripts/requirements.txt` to an exact version. If you
+  bump one, or the llama.cpp commit above, regenerate the fixtures in the same PR.
+- Keep scripts out of the Rust build and test path. CI does not install Python.
 
 ## Commits
 
@@ -89,6 +130,28 @@ cargo clippy --workspace --all-targets -- -D warnings
 - Tests must be deterministic and must not need network access or model weights.
   Gate any test that needs a local model behind `#[ignore]` and document how to run it.
 - Add a test that would have caught the bug for every fix.
+
+### Model tests
+
+The `inference` tests compare our logits with `transformers`:
+
+- `crates/inference/tests/qwen3_tiny.rs` runs in CI against a 2-layer random
+  model in `crates/inference/tests/fixtures/` (about 225 KB). The fixtures are
+  generated, not hand-edited: rerun
+  `.venv/bin/python scripts/inference/reference_logits.py --llama-cpp /data/llama.cpp tiny crates/inference/tests/fixtures`
+  and commit both files. `.gitignore` excludes `*.gguf` and `*.bin` everywhere
+  else, so check `git status` shows them.
+- `crates/inference/tests/qwen3_reference.rs` checks a real model and is
+  `#[ignore]`d. To run it against Qwen3-0.6B:
+
+  ```bash
+  hf download Qwen/Qwen3-0.6B
+  .venv/bin/python scripts/inference/reference_logits.py --llama-cpp /data/llama.cpp \
+      model ~/.cache/huggingface/hub/models--Qwen--Qwen3-0.6B/snapshots/* /data/qwen3-0.6b
+  NERVA_QWEN3_DIR=/data/qwen3-0.6b cargo test -p inference --release -- --ignored
+  ```
+
+  The GGUF file is about 1.5 GB, so write it outside the repository.
 
 ## License
 
