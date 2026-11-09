@@ -10,10 +10,13 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use memmap2::Mmap;
 
 use crate::error::{Error, Result};
+pub use crate::weights::Value;
+use crate::weights::{ModelSource, SharedBytes, Tensor, TensorType};
 
 const MAGIC: &[u8; 4] = b"GGUF";
 const DEFAULT_ALIGNMENT: u64 = 32;
@@ -139,95 +142,6 @@ impl GgmlType {
 impl std::fmt::Display for GgmlType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.name)
-    }
-}
-
-/// Element type of a tensor this engine can compute with.
-///
-/// This is the engine's own type, not a file-format type: each format maps
-/// its types onto it (GGUF through [`GgmlType::tensor_type`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TensorType {
-    /// 32-bit float.
-    F32,
-    /// IEEE 754 half precision.
-    F16,
-    /// bfloat16.
-    BF16,
-}
-
-impl TensorType {
-    /// Size of one element in bytes.
-    pub fn element_size(self) -> usize {
-        match self {
-            TensorType::F32 => 4,
-            TensorType::F16 | TensorType::BF16 => 2,
-        }
-    }
-}
-
-/// A metadata value.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Value {
-    /// `uint8`.
-    U8(u8),
-    /// `int8`.
-    I8(i8),
-    /// `uint16`.
-    U16(u16),
-    /// `int16`.
-    I16(i16),
-    /// `uint32`.
-    U32(u32),
-    /// `int32`.
-    I32(i32),
-    /// `uint64`.
-    U64(u64),
-    /// `int64`.
-    I64(i64),
-    /// `float32`.
-    F32(f32),
-    /// `float64`.
-    F64(f64),
-    /// `bool`.
-    Bool(bool),
-    /// UTF-8 string.
-    String(String),
-    /// Array of values of one type.
-    Array(Vec<Value>),
-}
-
-impl Value {
-    /// The value as an unsigned integer, if it is a non-negative integer of any width.
-    pub fn as_u64(&self) -> Option<u64> {
-        match *self {
-            Value::U8(v) => Some(v.into()),
-            Value::U16(v) => Some(v.into()),
-            Value::U32(v) => Some(v.into()),
-            Value::U64(v) => Some(v),
-            Value::I8(v) => u64::try_from(v).ok(),
-            Value::I16(v) => u64::try_from(v).ok(),
-            Value::I32(v) => u64::try_from(v).ok(),
-            Value::I64(v) => u64::try_from(v).ok(),
-            _ => None,
-        }
-    }
-
-    /// The value as a float, if it is a float.
-    pub fn as_f64(&self) -> Option<f64> {
-        match *self {
-            Value::F32(v) => Some(v.into()),
-            Value::F64(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    /// The value as a string slice, if it is a string.
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Value::String(s) => Some(s),
-            _ => None,
-        }
     }
 }
 
@@ -488,33 +402,14 @@ impl Header {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::MissingMetadata(key.into()))
     }
-
-    /// A tensor the model needs: it must exist, have `shape` (given outermost
-    /// dimension first, `[rows, cols]` for a matrix, as PyTorch writes it), and
-    /// have a type this engine can compute with.
-    ///
-    /// GGUF stores dimensions innermost first, so a `[rows, cols]` matrix has
-    /// `dims == [cols, rows]`. Callers never need to know that; a mismatch is
-    /// reported in GGUF order, matching what GGUF tools print.
-    pub fn require_tensor(&self, name: &str, shape: &[u64]) -> Result<&TensorInfo> {
-        let info = self
-            .tensor_info(name)
-            .ok_or_else(|| Error::MissingTensor(name.into()))?;
-        if !info.dims.iter().eq(shape.iter().rev()) {
-            return Err(Error::ShapeMismatch {
-                tensor: name.into(),
-                expected: shape.iter().rev().copied().collect(),
-                actual: info.dims.clone(),
-            });
-        }
-        info.dtype()?;
-        Ok(info)
-    }
 }
 
-/// A memory-mapped GGUF file.
+/// A memory-mapped GGUF file. Implements [`ModelSource`], which is how the
+/// engine loads models from it.
 pub struct GgufFile {
-    mmap: Mmap,
+    /// The whole file. Shared with every [`Tensor`] handed out, so tensors
+    /// point into the mapping instead of copying it.
+    bytes: SharedBytes,
     header: Header,
 }
 
@@ -528,8 +423,13 @@ impl GgufFile {
         // crash the process, which we accept to avoid copying gigabytes of weights.
         #[allow(unsafe_code)]
         let mmap = unsafe { Mmap::map(&file)? };
-        let header = Header::parse(&mmap)?;
-        Ok(GgufFile { mmap, header })
+        Self::from_bytes(Arc::new(mmap))
+    }
+
+    /// Parses a GGUF file already held in memory.
+    pub fn from_bytes(bytes: SharedBytes) -> Result<Self> {
+        let header = Header::parse((*bytes).as_ref())?;
+        Ok(GgufFile { bytes, header })
     }
 
     /// The parsed header.
@@ -539,13 +439,13 @@ impl GgufFile {
 
     /// Size of the file in bytes.
     pub fn len(&self) -> usize {
-        self.mmap.len()
+        self.raw().len()
     }
 
     /// Whether the file is empty. Always false for a parsed file; provided
     /// alongside [`GgufFile::len`] by convention.
     pub fn is_empty(&self) -> bool {
-        self.mmap.is_empty()
+        self.raw().is_empty()
     }
 
     /// See [`Header::require_u64`].
@@ -563,11 +463,6 @@ impl GgufFile {
         self.header.require_str(key)
     }
 
-    /// See [`Header::require_tensor`].
-    pub fn require_tensor(&self, name: &str, shape: &[u64]) -> Result<&TensorInfo> {
-        self.header.require_tensor(name, shape)
-    }
-
     /// See [`Header::tensor_info`].
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         self.header.tensor_info(name)
@@ -580,17 +475,44 @@ impl GgufFile {
     /// If `info` comes from another file. It must be one returned by this file's
     /// [`GgufFile::tensor_info`], whose range the parser already checked.
     pub fn data(&self, info: &TensorInfo) -> &[u8] {
-        &self.mmap[info.offset..info.offset + info.size]
+        &self.raw()[info.offset..info.offset + info.size]
     }
 
-    /// Looks up a tensor by name.
-    pub fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+    fn raw(&self) -> &[u8] {
+        (*self.bytes).as_ref()
+    }
+
+    /// Looks up a tensor by name, whatever its type. For loading a model, use
+    /// [`ModelSource::tensor`], which only returns types the engine supports.
+    pub fn tensor_view(&self, name: &str) -> Option<TensorView<'_>> {
         let info = self.header.tensor_info(name)?;
         Some(TensorView {
             ggml_type: info.ggml_type,
             dims: &info.dims,
             data: self.data(info),
         })
+    }
+}
+
+impl ModelSource for GgufFile {
+    fn metadata(&self, key: &str) -> Option<&Value> {
+        self.header.get(key)
+    }
+
+    fn tensor(&self, name: &str) -> Result<Option<Tensor>> {
+        let Some(info) = self.header.tensor_info(name) else {
+            return Ok(None);
+        };
+        // GGUF lists dimensions innermost first; the engine wants outermost first.
+        let shape = info
+            .dims
+            .iter()
+            .rev()
+            .map(|&d| usize::try_from(d))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| Error::invalid_gguf(format!("tensor `{name}` is too large")))?;
+        let range = info.offset..info.offset + info.size;
+        Tensor::new(info.dtype()?, shape, self.bytes.clone(), range).map(Some)
     }
 }
 
@@ -882,13 +804,15 @@ mod tests {
             .tensor("q", &[64], 2, vec![0; 36])
             .tensor("k", &[256], 12, vec![0; 144])
             .build();
-        let h = Header::parse(&bytes).unwrap();
+        let file = GgufFile::from_bytes(Arc::new(bytes)).unwrap();
+        let h = file.header();
         let q = h.tensor_info("q").unwrap();
         assert_eq!((q.ggml_type.name(), q.size()), ("Q4_0", 36));
         assert_eq!(h.tensor_info("k").unwrap().size(), 144);
-        // Loading a model still fails on them, with the same error as before.
+        assert_eq!(file.tensor_view("q").unwrap().data.len(), 36);
+        // Loading a model still fails on them.
         assert!(matches!(
-            h.require_tensor("q", &[64]),
+            file.tensor("q"),
             Err(Error::UnsupportedTensorType { type_id: 2, .. })
         ));
     }
@@ -960,37 +884,33 @@ mod tests {
     }
 
     #[test]
-    fn require_tensor_takes_outermost_first() {
-        let h = Header::parse(&sample().build()).unwrap();
-        // "a" is stored with dims [3]; "b" with dims [2, 2].
-        assert_eq!(h.require_tensor("a", &[3]).unwrap().dims, [3]);
+    fn model_source_gives_outermost_first_views_into_the_file() {
+        let wide = Builder::new()
+            .kv("general.architecture", 8, str_payload("qwen3"))
+            .tensor(
+                "w",
+                &[4, 2],
+                0,
+                (0..8).flat_map(|i| (i as f32).to_le_bytes()).collect(),
+            )
+            .build();
+        let file = GgufFile::from_bytes(Arc::new(wide)).unwrap();
         assert_eq!(
-            h.require_tensor("b", &[2, 2]).unwrap().dtype().unwrap(),
-            TensorType::BF16
+            file.require::<&str>("general.architecture").unwrap(),
+            "qwen3"
         );
+        assert!(file.metadata("nope").is_none());
 
-        let wide = Builder::new().tensor("w", &[4, 2], 0, vec![0; 32]).build();
-        let h = Header::parse(&wide).unwrap();
         // GGUF dims [4, 2] mean 2 rows of 4.
-        assert!(h.require_tensor("w", &[2, 4]).is_ok());
+        let w = file.require_tensor("w", &[2, 4]).unwrap();
+        assert_eq!(w.dtype(), TensorType::F32);
+        assert_eq!(w.bytes(), file.data(file.tensor_info("w").unwrap()));
         assert!(matches!(
-            h.require_tensor("w", &[4, 2]),
+            file.require_tensor("w", &[4, 2]),
             Err(Error::ShapeMismatch { expected, actual, .. })
-                if expected == [2, 4] && actual == [4, 2]
+                if expected == [4, 2] && actual == [2, 4]
         ));
-    }
-
-    #[test]
-    fn require_tensor_rejects_missing_and_wrong_rank() {
-        let h = Header::parse(&sample().build()).unwrap();
-        assert!(matches!(
-            h.require_tensor("nope", &[3]),
-            Err(Error::MissingTensor(n)) if n == "nope"
-        ));
-        assert!(matches!(
-            h.require_tensor("a", &[3, 1]),
-            Err(Error::ShapeMismatch { .. })
-        ));
+        assert!(file.tensor("nope").unwrap().is_none());
     }
 
     #[test]
