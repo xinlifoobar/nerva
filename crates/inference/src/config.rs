@@ -1,9 +1,9 @@
 //! Model hyperparameters.
 
 use crate::error::{Error, Result};
-use crate::gguf::GgufFile;
+use crate::weights::ModelSource;
 
-/// Hyperparameters of a Qwen3 dense model, read from GGUF metadata.
+/// Hyperparameters of a Qwen3 dense model, read from a [`ModelSource`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// Number of transformer layers.
@@ -29,49 +29,47 @@ pub struct Config {
 }
 
 impl Config {
-    /// Reads the configuration from a GGUF file's metadata.
-    pub fn from_gguf(file: &GgufFile) -> Result<Self> {
-        let arch = file.require_str("general.architecture")?;
+    /// Reads the configuration from a model's metadata.
+    pub fn from_source(src: &impl ModelSource) -> Result<Self> {
+        let arch: &str = src.require("general.architecture")?;
         if arch != "qwen3" {
             return Err(Error::UnsupportedArchitecture(arch.into()));
         }
 
         // Model keys are prefixed with the architecture name. Sizes must also be
-        // non-zero and fit in usize, which GGUF itself does not require.
+        // non-zero and fit in usize, which the metadata format may not require.
         let int = |key: &str| -> Result<usize> {
             let full = format!("{arch}.{key}");
-            let v = file.require_u64(&full)?;
+            let v: u64 = src.require(&full)?;
             usize::try_from(v)
                 .ok()
                 .filter(|v| *v > 0)
                 .ok_or(Error::MissingMetadata(full))
         };
-        let float = |key: &str| file.require_f32(&format!("{arch}.{key}"));
+        let float = |key: &str| src.require::<f32>(&format!("{arch}.{key}"));
 
         let n_heads = int("attention.head_count")?;
         let n_kv_heads = int("attention.head_count_kv")?;
         if n_heads % n_kv_heads != 0 {
-            return Err(Error::invalid_gguf(format!(
+            return Err(Error::InvalidConfig(format!(
                 "{n_heads} query heads cannot be grouped over {n_kv_heads} KV heads"
             )));
         }
         let head_dim = int("attention.key_length")?;
         if head_dim % 2 != 0 || int("attention.value_length")? != head_dim {
-            return Err(Error::invalid_gguf(
-                "head size must be even and equal for keys and values",
+            return Err(Error::InvalidConfig(
+                "head size must be even and equal for keys and values".into(),
             ));
         }
 
-        let embd = file
-            .tensor("token_embd.weight")
+        let embd = src
+            .tensor("token_embd.weight")?
             .ok_or_else(|| Error::MissingTensor("token_embd.weight".into()))?;
-        let vocab_size = match embd.dims {
-            [_, vocab] => {
-                usize::try_from(*vocab).map_err(|_| Error::invalid_gguf("vocabulary too large"))?
-            }
+        let vocab_size = match *embd.shape() {
+            [vocab, _] => vocab,
             _ => {
-                return Err(Error::invalid_gguf(
-                    "token_embd.weight must be two-dimensional",
+                return Err(Error::InvalidConfig(
+                    "token_embd.weight must be two-dimensional".into(),
                 ));
             }
         };

@@ -4,20 +4,13 @@ use std::path::Path;
 
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::gguf::{GgufFile, TensorInfo, TensorType};
+use crate::gguf::GgufFile;
 use crate::kv_cache::KvCache;
 use crate::ops::cpu;
+use crate::weights::{ModelSource, Tensor};
 
-/// A weight matrix inside the mapped file. Kept as its index entry rather than
-/// a slice so [`Model`] can own the file without borrowing from itself.
-#[derive(Debug, Clone)]
-struct Matrix {
-    info: TensorInfo,
-    /// `info`'s element type, checked as supported when the model was loaded.
-    dtype: TensorType,
-    rows: usize,
-    cols: usize,
-}
+/// Weight matrices are [`Tensor`]s of shape `[rows, cols]`, checked on load.
+type Matrix = Tensor;
 
 #[derive(Debug)]
 struct Layer {
@@ -34,10 +27,10 @@ struct Layer {
     down: Matrix,
 }
 
-/// A loaded Qwen3 dense model. Weights stay in the memory-mapped file;
-/// only the small norm vectors are copied out.
+/// A loaded Qwen3 dense model. Weight matrices stay where the source keeps
+/// them (for GGUF, the memory-mapped file); only the small norm vectors are
+/// copied out.
 pub struct Model {
-    file: GgufFile,
     config: Config,
     embd: Matrix,
     layers: Vec<Layer>,
@@ -48,14 +41,18 @@ pub struct Model {
 impl Model {
     /// Loads a Qwen3 GGUF file.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let file = GgufFile::open(path)?;
-        let config = Config::from_gguf(&file)?;
+        Self::from_source(&GgufFile::open(path)?)
+    }
+
+    /// Loads a Qwen3 model from any source of metadata and weights.
+    pub fn from_source(src: &impl ModelSource) -> Result<Self> {
+        let config = Config::from_source(src)?;
         let c = &config;
         let q_dim = c.n_heads * c.head_dim;
         let kv_dim = c.n_kv_heads * c.head_dim;
 
-        let matrix = |name: &str, rows: usize, cols: usize| matrix(&file, name, rows, cols);
-        let vector = |name: &str, len: usize| vector(&file, name, len);
+        let matrix = |name: &str, rows: usize, cols: usize| src.require_tensor(name, &[rows, cols]);
+        let vector = |name: &str, len: usize| vector(src, name, len);
 
         let layers = (0..c.n_layers)
             .map(|i| {
@@ -78,7 +75,7 @@ impl Model {
 
         let embd = matrix("token_embd.weight", c.vocab_size, c.hidden_size)?;
         // Files for models with tied embeddings may have no separate LM head.
-        let output = if file.tensor_info("output.weight").is_some() {
+        let output = if src.tensor("output.weight")?.is_some() {
             matrix("output.weight", c.vocab_size, c.hidden_size)?
         } else {
             embd.clone()
@@ -86,7 +83,6 @@ impl Model {
         let output_norm = vector("output_norm.weight", c.hidden_size)?;
 
         Ok(Model {
-            file,
             config,
             embd,
             layers,
@@ -130,11 +126,10 @@ impl Model {
         let group = c.n_heads / c.n_kv_heads;
         let scale = 1.0 / (hd as f32).sqrt();
 
-        let row_bytes = self.embd.cols * self.embd.dtype.element_size();
-        let embd = self.bytes(&self.embd);
+        let row_bytes = c.hidden_size * self.embd.dtype().element_size();
         cpu::decode(
-            self.embd.dtype,
-            &embd[token as usize * row_bytes..],
+            self.embd.dtype(),
+            &self.embd.bytes()[token as usize * row_bytes..],
             &mut s.x,
         );
 
@@ -195,13 +190,9 @@ impl Model {
         cache.advance(1);
     }
 
-    fn bytes(&self, m: &Matrix) -> &[u8] {
-        self.file.data(&m.info)
-    }
-
     fn matvec(&self, m: &Matrix, x: &[f32], out: &mut [f32]) {
-        debug_assert_eq!((m.rows, m.cols), (out.len(), x.len()));
-        cpu::matvec(m.dtype, self.bytes(m), x, out);
+        debug_assert_eq!(m.shape(), [out.len(), x.len()]);
+        cpu::matvec(m.dtype(), m.bytes(), x, out);
     }
 }
 
@@ -241,19 +232,9 @@ fn add(x: &mut [f32], y: &[f32]) {
     }
 }
 
-fn matrix(file: &GgufFile, name: &str, rows: usize, cols: usize) -> Result<Matrix> {
-    let info = file.require_tensor(name, &[rows as u64, cols as u64])?;
-    Ok(Matrix {
-        dtype: info.dtype()?,
-        info: info.clone(),
-        rows,
-        cols,
-    })
-}
-
-fn vector(file: &GgufFile, name: &str, len: usize) -> Result<Vec<f32>> {
-    let info = file.require_tensor(name, &[len as u64])?;
+fn vector(src: &impl ModelSource, name: &str, len: usize) -> Result<Vec<f32>> {
+    let t = src.require_tensor(name, &[len])?;
     let mut out = vec![0.0; len];
-    cpu::decode(info.dtype()?, file.data(info), &mut out);
+    cpu::decode(t.dtype(), t.bytes(), &mut out);
     Ok(out)
 }

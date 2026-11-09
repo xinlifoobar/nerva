@@ -4,8 +4,13 @@
 
 mod common;
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use common::{Reference, assert_logits_match, max_abs_diff};
-use inference::{Error, KvCache, Model};
+use inference::gguf::{GgufFile, Value};
+use inference::weights::SharedBytes;
+use inference::{Error, KvCache, Model, ModelSource, Tensor};
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
@@ -68,4 +73,51 @@ fn rejects_overflow_and_bad_tokens_without_touching_cache() {
         Err(Error::InvalidToken(256))
     ));
     assert!(cache.is_empty());
+}
+
+/// A source that holds everything in plain memory, sharing nothing with the
+/// GGUF file it was copied from.
+struct MemorySource {
+    metadata: HashMap<String, Value>,
+    tensors: HashMap<String, Tensor>,
+}
+
+impl ModelSource for MemorySource {
+    fn metadata(&self, key: &str) -> Option<&Value> {
+        self.metadata.get(key)
+    }
+
+    fn tensor(&self, name: &str) -> inference::Result<Option<Tensor>> {
+        Ok(self.tensors.get(name).cloned())
+    }
+}
+
+#[test]
+fn memory_source_matches_gguf() {
+    let file = GgufFile::open(format!("{DIR}/qwen3-tiny.gguf")).unwrap();
+    let metadata = file.header().metadata().iter().cloned().collect();
+    let tensors = file
+        .header()
+        .tensors()
+        .iter()
+        .map(|info| {
+            let t = file.tensor(&info.name).unwrap().unwrap();
+            let bytes: SharedBytes = Arc::new(t.bytes().to_vec());
+            let len = t.bytes().len();
+            let copy = Tensor::new(t.dtype(), t.shape().to_vec(), bytes, 0..len).unwrap();
+            (info.name.clone(), copy)
+        })
+        .collect();
+    let memory = MemorySource { metadata, tensors };
+    drop(file);
+
+    let (model, r) = load();
+    let from_memory = Model::from_source(&memory).unwrap();
+    assert_eq!(from_memory.config(), model.config());
+
+    let mut cache = KvCache::new(model.config(), 64);
+    let expected = model.forward(&r.tokens, &mut cache).unwrap();
+    cache.clear();
+    let actual = from_memory.forward(&r.tokens, &mut cache).unwrap();
+    assert_eq!(max_abs_diff(&expected, &actual), 0.0);
 }

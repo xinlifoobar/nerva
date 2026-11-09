@@ -6,7 +6,7 @@
 
 use half::{bf16, f16};
 
-use crate::gguf::TensorType;
+use crate::weights::TensorType;
 
 /// Decodes `out.len()` little-endian elements of type `dtype` from `src` into `f32`.
 ///
