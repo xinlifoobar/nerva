@@ -41,6 +41,10 @@ impl GgmlType {
     pub const F16: GgmlType = GgmlType::known(1);
     /// bfloat16.
     pub const BF16: GgmlType = GgmlType::known(30);
+    /// 4-bit blocks of 32 with an f16 scale.
+    pub const Q4_0: GgmlType = GgmlType::known(2);
+    /// 8-bit blocks of 32 with an f16 scale.
+    pub const Q8_0: GgmlType = GgmlType::known(8);
 
     /// For the constants above; evaluated at compile time, so a wrong id fails
     /// the build rather than panicking at run time.
@@ -134,6 +138,8 @@ impl GgmlType {
             GgmlType::F32 => Some(TensorType::F32),
             GgmlType::F16 => Some(TensorType::F16),
             GgmlType::BF16 => Some(TensorType::BF16),
+            GgmlType::Q4_0 => Some(TensorType::Q4_0),
+            GgmlType::Q8_0 => Some(TensorType::Q8_0),
             _ => None,
         }
     }
@@ -797,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn quantised_tensors_parse_but_are_not_computable() {
+    fn quantised_tensors_parse_but_only_some_are_computable() {
         // Q4_0 (type 2): 64 elements = 2 blocks of 18 bytes. Q4_K (type 12):
         // one 256-element block of 144 bytes.
         let bytes = Builder::new()
@@ -809,22 +815,31 @@ mod tests {
         let q = h.tensor_info("q").unwrap();
         assert_eq!((q.ggml_type.name(), q.size()), ("Q4_0", 36));
         assert_eq!(h.tensor_info("k").unwrap().size(), 144);
-        assert_eq!(file.tensor_view("q").unwrap().data.len(), 36);
-        // Loading a model still fails on them.
+        assert_eq!(file.tensor_view("k").unwrap().data.len(), 144);
+        let t = file.tensor("q").unwrap().unwrap();
+        assert_eq!((t.dtype(), t.shape()), (TensorType::Q4_0, &[64][..]));
+        // Loading a model still fails on types the engine cannot compute with.
         assert!(matches!(
-            file.tensor("q"),
-            Err(Error::UnsupportedTensorType { type_id: 2, .. })
+            file.tensor("k"),
+            Err(Error::UnsupportedTensorType { type_id: 12, .. })
         ));
     }
 
     #[test]
     fn supported_types_agree_with_ggml_sizes() {
-        for t in [GgmlType::F32, GgmlType::F16, GgmlType::BF16] {
+        let supported = [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::BF16,
+            GgmlType::Q4_0,
+            GgmlType::Q8_0,
+        ];
+        for t in supported {
             let dtype = t.tensor_type().unwrap();
-            assert_eq!(t.block_size(), 1, "{t}");
-            assert_eq!(t.type_size(), dtype.element_size() as u64, "{t}");
+            assert_eq!(t.block_size(), dtype.block_size() as u64, "{t}");
+            assert_eq!(t.type_size(), dtype.block_bytes() as u64, "{t}");
         }
-        assert_eq!(GgmlType::from_id(2).unwrap().tensor_type(), None);
+        assert_eq!(GgmlType::from_id(12).unwrap().tensor_type(), None);
     }
 
     #[test]

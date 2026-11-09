@@ -136,10 +136,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 The `inference` tests compare our logits with `transformers`:
 
 - `crates/inference/tests/qwen3_tiny.rs` runs in CI against a 2-layer random
-  model in `crates/inference/tests/fixtures/` (about 225 KB). The fixtures are
-  generated, not hand-edited: rerun
+  model in `crates/inference/tests/fixtures/`: a BF16 file plus `Q8_0` and
+  `Q4_0` copies, each with its reference logits (about 430 KB in all). The
+  fixtures are generated, not hand-edited: rerun
   `.venv/bin/python scripts/inference/reference_logits.py --llama-cpp /data/llama.cpp tiny crates/inference/tests/fixtures`
-  and commit both files. `.gitignore` excludes `*.gguf` and `*.bin` everywhere
+  and commit all six files. `.gitignore` excludes `*.gguf` and `*.bin` everywhere
   else, so check `git status` shows them.
 - `crates/inference/tests/qwen3_reference.rs` checks a real model and is
   `#[ignore]`d. To run it against Qwen3-0.6B:

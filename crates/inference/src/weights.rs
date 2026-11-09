@@ -22,15 +22,41 @@ pub enum TensorType {
     F16,
     /// bfloat16.
     BF16,
+    /// 8-bit blocks of 32 elements: an f16 scale `d`, then 32 `i8` values
+    /// `q`. Element value `d * q`.
+    Q8_0,
+    /// 4-bit blocks of 32 elements: an f16 scale `d`, then 16 bytes whose low
+    /// nibbles hold elements 0–15 and high nibbles elements 16–31. Element
+    /// value `d * (q - 8)`.
+    Q4_0,
 }
 
 impl TensorType {
-    /// Size of one element in bytes.
-    pub fn element_size(self) -> usize {
+    /// Elements per block: 1 for plain floats, 32 for the quantised types.
+    pub fn block_size(self) -> usize {
+        match self {
+            TensorType::F32 | TensorType::F16 | TensorType::BF16 => 1,
+            TensorType::Q8_0 | TensorType::Q4_0 => 32,
+        }
+    }
+
+    /// Bytes per block.
+    pub fn block_bytes(self) -> usize {
         match self {
             TensorType::F32 => 4,
             TensorType::F16 | TensorType::BF16 => 2,
+            TensorType::Q8_0 => 34,
+            TensorType::Q4_0 => 18,
         }
+    }
+
+    /// Bytes that hold `n` elements. `None` if `n` is not a whole number of
+    /// blocks, or the size overflows.
+    pub fn bytes_for(self, n: usize) -> Option<usize> {
+        if !n.is_multiple_of(self.block_size()) {
+            return None;
+        }
+        (n / self.block_size()).checked_mul(self.block_bytes())
     }
 }
 
@@ -151,16 +177,23 @@ impl Tensor {
     /// for a matrix) whose data is `buf[range]`.
     ///
     /// Fails if `range` lies outside `buf` or does not hold exactly the
-    /// elements `shape` describes.
+    /// elements `shape` describes. For a block type, every row (innermost
+    /// dimension) must be a whole number of blocks, so rows can be addressed
+    /// independently.
     pub fn new(
         dtype: TensorType,
         shape: Vec<usize>,
         buf: SharedBytes,
         range: Range<usize>,
     ) -> Result<Self> {
+        let whole_rows = shape
+            .last()
+            .is_none_or(|d| d.is_multiple_of(dtype.block_size()));
         let expected = shape
             .iter()
-            .try_fold(dtype.element_size(), |acc, d| acc.checked_mul(*d));
+            .try_fold(1usize, |acc, d| acc.checked_mul(*d))
+            .and_then(|n| dtype.bytes_for(n))
+            .filter(|_| whole_rows);
         if expected != Some(range.len()) {
             return Err(Error::InvalidTensor(format!(
                 "{} bytes do not hold a {dtype:?} tensor of shape {shape:?}",
@@ -359,6 +392,23 @@ mod tests {
         // Right length, but past the end of the buffer.
         assert!(matches!(
             Tensor::new(TensorType::F32, vec![2, 2], buf, 8..24),
+            Err(Error::InvalidTensor(_))
+        ));
+    }
+
+    #[test]
+    fn block_types_need_whole_blocks_per_row() {
+        assert_eq!(TensorType::Q4_0.bytes_for(64), Some(36));
+        assert_eq!(TensorType::Q8_0.bytes_for(32), Some(34));
+        assert_eq!(TensorType::Q8_0.bytes_for(33), None);
+        assert_eq!(TensorType::BF16.bytes_for(3), Some(6));
+
+        let buf: SharedBytes = Arc::new(vec![0u8; 4 * 18]);
+        let t = Tensor::new(TensorType::Q4_0, vec![2, 64], buf.clone(), 0..72).unwrap();
+        assert_eq!(t.bytes().len(), 72);
+        // 2 × 48 = 96 elements is 3 whole blocks, but each row of 48 is not.
+        assert!(matches!(
+            Tensor::new(TensorType::Q4_0, vec![2, 48], buf, 0..54),
             Err(Error::InvalidTensor(_))
         ));
     }

@@ -1,9 +1,10 @@
 //! Local LLM inference engine for Nerva.
 //!
-//! Runs Qwen3 dense models on the CPU. A model is loaded from any
-//! [`ModelSource`]; GGUF files ([`gguf::GgufFile`]) are the one source today,
-//! and [`Model::load`] opens one directly. See `docs/inference.md` for the
-//! design and the milestones still to come (quantised kernels, MoE, CUDA).
+//! Runs Qwen3 dense models on the CPU, with weights in `F32`, `F16`, `BF16`,
+//! `Q8_0` or `Q4_0`. A model is loaded from any [`ModelSource`]; GGUF files
+//! ([`gguf::GgufFile`]) are the one source today, and [`Model::load`] opens
+//! one directly. See `docs/inference.md` for the design and the milestones
+//! still to come (fast CPU kernels, MoE, CUDA).
 //!
 //! ```no_run
 //! use inference::{KvCache, Model};
