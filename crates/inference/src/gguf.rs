@@ -32,9 +32,25 @@ pub struct GgmlType {
 }
 
 impl GgmlType {
+    /// 32-bit float.
+    pub const F32: GgmlType = GgmlType::known(0);
+    /// IEEE 754 half precision.
+    pub const F16: GgmlType = GgmlType::known(1);
+    /// bfloat16.
+    pub const BF16: GgmlType = GgmlType::known(30);
+
+    /// For the constants above; evaluated at compile time, so a wrong id fails
+    /// the build rather than panicking at run time.
+    const fn known(id: u32) -> Self {
+        match GgmlType::from_id(id) {
+            Some(t) => t,
+            None => panic!("not a ggml type id"),
+        }
+    }
+
     /// Looks up a ggml type id (`enum ggml_type` in ggml.h). `None` for ids
     /// ggml does not define.
-    pub fn from_id(id: u32) -> Option<Self> {
+    pub const fn from_id(id: u32) -> Option<Self> {
         // (name, elements per block, bytes per block), mirroring
         // `GGML_QUANT_SIZES` in llama.cpp's gguf-py/gguf/constants.py.
         const QK_K: u64 = 256;
@@ -106,6 +122,20 @@ impl GgmlType {
     }
 }
 
+impl GgmlType {
+    /// The engine type this GGUF type maps to, if the engine can compute with
+    /// it. The mapping lives on the GGUF side so that [`TensorType`] stays
+    /// independent of any one file format.
+    pub fn tensor_type(self) -> Option<TensorType> {
+        match self {
+            GgmlType::F32 => Some(TensorType::F32),
+            GgmlType::F16 => Some(TensorType::F16),
+            GgmlType::BF16 => Some(TensorType::BF16),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for GgmlType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.name)
@@ -113,6 +143,9 @@ impl std::fmt::Display for GgmlType {
 }
 
 /// Element type of a tensor this engine can compute with.
+///
+/// This is the engine's own type, not a file-format type: each format maps
+/// its types onto it (GGUF through [`GgmlType::tensor_type`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TensorType {
     /// 32-bit float.
@@ -124,15 +157,6 @@ pub enum TensorType {
 }
 
 impl TensorType {
-    fn from_ggml(t: GgmlType) -> Option<Self> {
-        match t.id {
-            0 => Some(TensorType::F32),
-            1 => Some(TensorType::F16),
-            30 => Some(TensorType::BF16),
-            _ => None,
-        }
-    }
-
     /// Size of one element in bytes.
     pub fn element_size(self) -> usize {
         match self {
@@ -238,10 +262,12 @@ impl TensorInfo {
 
     /// The element type, if this engine can compute with it.
     pub fn dtype(&self) -> Result<TensorType> {
-        TensorType::from_ggml(self.ggml_type).ok_or_else(|| Error::UnsupportedTensorType {
-            tensor: self.name.clone(),
-            type_id: self.ggml_type.id(),
-        })
+        self.ggml_type
+            .tensor_type()
+            .ok_or_else(|| Error::UnsupportedTensorType {
+                tensor: self.name.clone(),
+                type_id: self.ggml_type.id(),
+            })
     }
 }
 
@@ -865,6 +891,16 @@ mod tests {
             h.require_tensor("q", &[64]),
             Err(Error::UnsupportedTensorType { type_id: 2, .. })
         ));
+    }
+
+    #[test]
+    fn supported_types_agree_with_ggml_sizes() {
+        for t in [GgmlType::F32, GgmlType::F16, GgmlType::BF16] {
+            let dtype = t.tensor_type().unwrap();
+            assert_eq!(t.block_size(), 1, "{t}");
+            assert_eq!(t.type_size(), dtype.element_size() as u64, "{t}");
+        }
+        assert_eq!(GgmlType::from_id(2).unwrap().tensor_type(), None);
     }
 
     #[test]
