@@ -1,7 +1,8 @@
 # Inference engine design
 
 > **Status:** M0 is implemented: GGUF loading (`F32`, `F16`, `BF16`) and a
-> reference Qwen3 dense forward pass on the CPU. Everything from M1 on is design.
+> reference Qwen3 dense forward pass on the CPU. M0.5 adds the `gguf-dump`
+> inspection tool. Everything from M1 on is design.
 
 This document describes the first version of the `inference` crate: a minimal
 engine that serves a Mixture-of-Experts (MoE) model on one local machine, using
@@ -252,6 +253,7 @@ second backend (CUDA) exists and we can see what it actually needs.
 
 | Module | Responsibility |
 |---|---|
+| `gguf` | GGUF parsing: metadata and tensor index in file order, every ggml type; `require_tensor` gates what the engine can compute |
 | `config` | Model hyperparameters, from GGUF metadata |
 | `weights` | Memory-mapped GGUF loading, zero-copy tensor views |
 | `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
@@ -304,6 +306,7 @@ because a Qwen3 dense model and Qwen3 MoE share everything except the FFN block.
 | Milestone | Scope | Done when |
 |---|---|---|
 | **M0: correctness** | GGUF loading, Qwen3-0.6B as `BF16` GGUF, CPU only | Logits match `transformers` within tolerance. CI runs the same check on a randomly initialised 2-layer model |
+| **M0.5: GGUF inspection** | `gguf` header parser and the `gguf-dump` tool: metadata, tensor table, hex dump of any tensor | `gguf-dump` reads real GGUF files and matches llama.cpp's view of them |
 | **M1: dense MVP** | `Q4_0`/`Q8_0` kernels, fast CPU path | Qwen3-4B generates text on the CPU; quantised output matches llama.cpp within tolerance |
 | **M2: MoE on CPU** | Replace the FFN with router + experts; record routing traces | Qwen3-30B-A3B generates text on the CPU; routing traces are saved for analysis |
 | **M3: CUDA** | Attention, router, LM head and KV cache on the GPU; experts stay on the CPU | Same outputs as M2, faster prefill and decode |
