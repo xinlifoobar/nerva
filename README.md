@@ -72,11 +72,13 @@ cd nerva
 cargo run -p cli        # prints "nerva 0.0.0"
 ```
 
-Inspect a GGUF model file (metadata, tensor table, hex dump of a tensor):
+Inspect a GGUF model file (metadata, tensor table, hex dump of a tensor, and
+its decoded values):
 
 ```bash
 cargo run -p inference --bin gguf-dump -- model.gguf
 cargo run -p inference --bin gguf-dump -- model.gguf hex token_embd.weight --len 64
+cargo run -p inference --bin gguf-dump -- model.gguf blocks token_embd.weight --count 2
 ```
 
 ## Build and check
