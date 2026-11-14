@@ -52,6 +52,7 @@ container cannot use more than the VM has.
 | `%USERPROFILE%\.claude` | `/home/vscode/.claude` (`CLAUDE_CONFIG_DIR`) | Claude Code login, settings, skills and history |
 | `%USERPROFILE%\.ssh\nerva-dev` | `/home/vscode/.nerva-ssh` (read-only) | SSH keys for `nerva-dev` |
 | `%USERPROFILE%\.nerva-dev\host` | `/home/vscode/.nerva-host` (read-only) | copies of the host's git and gh settings (see below) |
+| `%USERPROFILE%\.nerva-dev\agent` | `/home/vscode/.nerva-agent` | GitHub App key and token script for the PR bot (see below) |
 | volume `nerva-target` | `/workspaces/nerva/target` | build output |
 | volume `nerva-cargo-registry` | `/usr/local/cargo/registry` | crate downloads |
 
@@ -109,6 +110,18 @@ Things to know:
   credentials, only run code you trust in the container.
 - If the GitHub login fails at start (for example without network), the start
   continues; run `gh auth login` in the container or restart it.
+
+## PR bot identity (`~/.nerva-agent`)
+
+Coding agents open pull requests as a GitHub App instead of as you, so that you
+review and merge them from your own account. The App's private key and the script
+that turns it into a short-lived token are not part of the repository. They live in
+`%USERPROFILE%\.nerva-dev\agent` on the host, mounted at `~/.nerva-agent`, so they
+survive container rebuilds. The folder is created empty; the container works
+without the App, and `git` and `gh` then act as you.
+
+The container can read the private key. As with the other credentials, only run
+code you trust in it.
 
 ## SSH (`ssh nerva-dev`)
 
