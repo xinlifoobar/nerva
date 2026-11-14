@@ -73,7 +73,7 @@ How work is split between the two crates:
 
 If `harness-core` providers later need the IR (for example to call a remote
 Messages API), the IR types move down into the lowest crate that needs them,
-following architecture rule 4. Not before.
+following architecture rule 5. Not before.
 
 ## Request flow
 
