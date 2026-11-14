@@ -126,7 +126,13 @@ impl Model {
         let group = c.n_heads / c.n_kv_heads;
         let scale = 1.0 / (hd as f32).sqrt();
 
-        let row_bytes = c.hidden_size * self.embd.dtype().element_size();
+        // `Tensor::new` checked that each row of `embd` (hidden_size elements)
+        // is a whole number of blocks, so this cannot fail.
+        let row_bytes = self
+            .embd
+            .dtype()
+            .bytes_for(c.hidden_size)
+            .expect("embedding rows are whole blocks");
         cpu::decode(
             self.embd.dtype(),
             &self.embd.bytes()[token as usize * row_bytes..],
