@@ -17,8 +17,9 @@ Usage:
     reference_logits.py --llama-cpp PATH model HF_DIR OUT_DIR
 
 Each run writes a `.gguf` file and a `.ref.bin` file (`qwen3-tiny.*` or
-`model.*`). The `.ref.bin` layout, all little-endian: u32 token count N,
-u32 vocab size V, N u32 token ids, then N*V f32 logits (row per token).
+`model.*`); `model` mode also copies the model's `tokenizer.json`. The
+`.ref.bin` layout, all little-endian: u32 token count N, u32 vocab size V,
+N u32 token ids, then N*V f32 logits (row per token).
 
 Both modes also write `<stem>-q8_0.*` and `<stem>-q4_0.*`: the BF16 file with
 every 2-D tensor quantised by llama.cpp's gguf-py (the equivalent of
@@ -28,6 +29,7 @@ quantised weights dequantised back to float32.
 
 import argparse
 import copy
+import shutil
 import struct
 import subprocess
 import sys
@@ -205,6 +207,8 @@ def tiny(llama_cpp: Path, out_dir: Path) -> None:
 def real(llama_cpp: Path, hf_dir: Path, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     convert(llama_cpp, hf_dir, out_dir / "model.gguf", no_vocab=False)
+    # The engine tokenises with the original tokenizer.json, not GGUF metadata.
+    shutil.copy(hf_dir / "tokenizer.json", out_dir / "tokenizer.json")
     tokens = AutoTokenizer.from_pretrained(hf_dir)(PROMPT)["input_ids"]
     model = AutoModelForCausalLM.from_pretrained(
         hf_dir, dtype=torch.float32, attn_implementation="eager"

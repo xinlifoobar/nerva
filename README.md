@@ -8,7 +8,8 @@ sandbox, and the whole stack lives in one Rust workspace.
 
 > **Status: early.** The `inference` crate loads Qwen3 dense models from GGUF and
 > runs them on the CPU (milestone M0 in [docs/inference.md](docs/inference.md)).
-> It can't generate text yet: tokenizer and sampling come next. The other crates
+> It can't generate text yet: the tokenizer is in, sampling and the generate
+> loop come next. The other crates
 > are still empty.
 
 ## Principles
@@ -104,7 +105,7 @@ real-model tests; see [CONTRIBUTING.md](CONTRIBUTING.md#python-scripts).
 2. **Sandbox and harness foundations**: command execution with timeouts in `agent-sandbox`; events, sessions and a minimal ReAct loop in `harness-core`.
 3. **Plugins**: plugin API, tool registration and a first set of official tools in `harness-plugin`.
 4. **CLI/TUI**: interactive REPL with streaming output and tool-call/plan views in `cli`.
-5. **Inference, dense models** (in progress): model loading, tokenizer, attention, KV cache and sampling in `inference`. GGUF loading and a CPU forward pass that matches `transformers` are done.
+5. **Inference, dense models** (in progress): model loading, tokenizer, attention, KV cache and sampling in `inference`. GGUF loading, a CPU forward pass that matches `transformers`, and the tokenizer are done.
 6. **Inference, MoE and scheduling**: expert execution and request scheduling.
 7. **Inference server**: Messages and Chat Completions HTTP APIs over a shared IR, in a new `inference-server` crate. See [docs/inference-server.md](docs/inference-server.md).
 

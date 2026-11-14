@@ -27,6 +27,9 @@ agent-sandbox = { path = "crates/agent-sandbox" }
 # Third-party.
 half = "2.7"
 memmap2 = "0.9"
+# Pure-Rust regex (`fancy-regex`) instead of the default `onig`, which needs a
+# C build; and no progress bar or C++ suffix array, which only training uses.
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
