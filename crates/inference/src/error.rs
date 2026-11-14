@@ -44,6 +44,10 @@ pub enum Error {
         /// Tokens that would be stored after this call.
         requested: usize,
     },
+    /// Loading a tokenizer, encoding or decoding failed. The `tokenizers`
+    /// crate's own error is kept only as its message, so that its types stay
+    /// out of this crate's public API.
+    Tokenizer(String),
 }
 
 impl Error {
@@ -86,6 +90,7 @@ impl fmt::Display for Error {
                 f,
                 "KV cache holds {capacity} tokens, but {requested} were requested"
             ),
+            Error::Tokenizer(msg) => write!(f, "tokenizer error: {msg}"),
         }
     }
 }
