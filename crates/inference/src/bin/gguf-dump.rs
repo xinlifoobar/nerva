@@ -1,30 +1,42 @@
 //! `gguf-dump`: print the contents of a GGUF file.
 //!
-//! Shows the header, metadata key/value pairs and tensor info entries, and
-//! hex-dumps the raw data of a single tensor. The file is memory-mapped, so only
-//! the pages shown are read, even for multi-GB model files.
+//! Shows the header, metadata key/value pairs and tensor info entries,
+//! hex-dumps the raw data of a single tensor, and decodes a tensor's values
+//! (exactly as the engine computes with them). The file is memory-mapped, so
+//! only the pages shown are read, even for multi-GB model files.
 
 use std::error::Error;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use inference::TensorType;
 use inference::gguf::{GgufFile, Header, TensorInfo, Value};
+use inference::ops::cpu;
 
 const USAGE: &str = "\
 usage: gguf-dump <file> [command]
 
 commands:
-  (none)                                   header, metadata and tensor table
-  kv                                       metadata key/value pairs only
-  tensors                                  tensor table only
-  hex <name|index> [--offset N] [--len N]  hex dump of one tensor's data
-                                           (N may be decimal or 0x-prefixed hex;
-                                           --offset is relative to the tensor,
-                                           --len defaults to 256)";
+  (none)                                    header, metadata and tensor table
+  kv                                        metadata key/value pairs only
+  tensors                                   tensor table only
+  hex <name|index> [--offset N] [--len N]   hex dump of one tensor's data
+                                            (--offset is relative to the tensor,
+                                            --len defaults to 256)
+  blocks <name|index> [--from N] [--count N]
+                                            decode blocks of one tensor to values x
+                                            (F32, F16 and BF16 have 1 element
+                                            per block). --count defaults to 8
+
+N may be decimal or 0x-prefixed hex.";
 
 /// Default number of bytes shown by `hex`.
 const DEFAULT_HEX_LEN: u64 = 256;
+/// Default number of blocks shown by `blocks`.
+const DEFAULT_BLOCK_COUNT: u64 = 8;
+/// Elements per output line in `blocks`.
+const ELEMS_PER_LINE: usize = 8;
 /// Strings longer than this many characters are truncated in the KV listing.
 const MAX_STRING_CHARS: usize = 120;
 /// Arrays show at most this many elements in the KV listing.
@@ -40,6 +52,11 @@ enum Command {
         tensor: String,
         offset: u64,
         len: u64,
+    },
+    Blocks {
+        tensor: String,
+        from: u64,
+        count: u64,
     },
 }
 
@@ -110,21 +127,22 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         Some("tensors") => Command::Tensors,
         Some("hex") => {
             let tensor = args.next().ok_or("hex needs a tensor name or index")?;
-            let mut offset = 0;
-            let mut len = DEFAULT_HEX_LEN;
-            while let Some(flag) = args.next() {
-                let target = match flag.as_str() {
-                    "--offset" => &mut offset,
-                    "--len" => &mut len,
-                    _ => return Err(format!("unknown option {flag:?}")),
-                };
-                let value = args.next().ok_or(format!("{flag} needs a value"))?;
-                *target = parse_number(&value).ok_or(format!("invalid number {value:?}"))?;
-            }
+            let [offset, len] =
+                parse_flags(&mut args, [("--offset", 0), ("--len", DEFAULT_HEX_LEN)])?;
             Command::Hex {
                 tensor,
                 offset,
                 len,
+            }
+        }
+        Some("blocks") => {
+            let tensor = args.next().ok_or("blocks needs a tensor name or index")?;
+            let [from, count] =
+                parse_flags(&mut args, [("--from", 0), ("--count", DEFAULT_BLOCK_COUNT)])?;
+            Command::Blocks {
+                tensor,
+                from,
+                count,
             }
         }
         Some(other) => return Err(format!("unknown command {other:?}")),
@@ -133,6 +151,24 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         return Err(format!("unexpected argument {extra:?}"));
     }
     Ok(Args { path, command })
+}
+
+/// Parses the remaining `--flag N` pairs; `flags` gives each allowed flag and
+/// its default. Returns the values in the order of `flags`.
+fn parse_flags<const N: usize>(
+    args: &mut impl Iterator<Item = String>,
+    flags: [(&str, u64); N],
+) -> Result<[u64; N], String> {
+    let mut values = flags.map(|(_, default)| default);
+    while let Some(flag) = args.next() {
+        let i = flags
+            .iter()
+            .position(|(name, _)| *name == flag)
+            .ok_or(format!("unknown option {flag:?}"))?;
+        let value = args.next().ok_or(format!("{flag} needs a value"))?;
+        values[i] = parse_number(&value).ok_or(format!("invalid number {value:?}"))?;
+    }
+    Ok(values)
 }
 
 fn parse_number(s: &str) -> Option<u64> {
@@ -193,8 +229,78 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
             )?;
             write_hex(out, &data[from..to], (base + from) as u64)?;
         }
+        Command::Blocks {
+            tensor,
+            from,
+            count,
+        } => {
+            let tensors = header.tensors();
+            let names: Vec<&str> = tensors.iter().map(|t| t.name.as_str()).collect();
+            let index = find_tensor(&names, tensor)?;
+            let info = &tensors[index];
+            let dtype = info
+                .dtype()
+                .map_err(|e| format!("{e}; use `hex` to see its raw bytes"))?;
+            writeln!(
+                out,
+                "tensor {index}: {} {} {} ({} bytes at {:#x})",
+                info.name,
+                info.ggml_type,
+                format_shape(&info.dims),
+                info.size(),
+                info.offset(),
+            )?;
+            let to_usize = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+            write_blocks(
+                out,
+                dtype,
+                file.data(info),
+                info.offset() as u64,
+                to_usize(*from),
+                to_usize(*count),
+            )?;
+        }
     }
     Ok(())
+}
+
+/// Writes blocks `from..from + count` of tensor data `data` (clamped to the
+/// tensor) decoded as `dtype`. `base` is the file offset of `data[0]`.
+///
+/// Values come from the engine's own [`cpu::decode`], so they are exactly
+/// what the engine computes with.
+fn write_blocks(
+    out: &mut impl Write,
+    dtype: TensorType,
+    data: &[u8],
+    base: u64,
+    from: usize,
+    count: usize,
+) -> io::Result<()> {
+    // Every type the engine supports today stores one element per block.
+    let block_bytes = dtype.element_size();
+    let total = data.len() / block_bytes;
+    let from = from.min(total);
+    let to = from.saturating_add(count).min(total);
+    writeln!(
+        out,
+        "showing blocks {from}..{to} of {total} (1 element(s), {block_bytes} bytes per block)"
+    )?;
+    let offset = |block: usize| base + (block * block_bytes) as u64;
+
+    // Lines of consecutive elements. Decode one line at a time, so memory
+    // stays fixed however large `--count` is.
+    let mut x = [0.0; ELEMS_PER_LINE];
+    for i in (from..to).step_by(ELEMS_PER_LINE) {
+        let xs = &mut x[..ELEMS_PER_LINE.min(to - i)];
+        cpu::decode(dtype, &data[i * block_bytes..], xs);
+        writeln!(out, "{:012x}  [{i}]  x {}", offset(i), format_floats(xs))?;
+    }
+    Ok(())
+}
+
+fn format_floats(xs: &[f32]) -> String {
+    xs.iter().map(|x| format!(" {x:>10.6}")).collect()
 }
 
 fn write_header(out: &mut impl Write, h: &Header, file_size: usize) -> io::Result<()> {
@@ -374,6 +480,84 @@ mod tests {
                 len: DEFAULT_HEX_LEN
             }
         );
+    }
+
+    #[test]
+    fn parses_blocks() {
+        assert_eq!(
+            args("m.gguf blocks w --from 0x10 --count 2")
+                .unwrap()
+                .command,
+            Command::Blocks {
+                tensor: "w".into(),
+                from: 16,
+                count: 2
+            }
+        );
+        assert_eq!(
+            args("m.gguf blocks 1").unwrap().command,
+            Command::Blocks {
+                tensor: "1".into(),
+                from: 0,
+                count: DEFAULT_BLOCK_COUNT
+            }
+        );
+        assert!(args("m.gguf blocks").is_err());
+        // Each command only takes its own flags.
+        assert!(args("m.gguf blocks w --len 4").is_err());
+        assert!(args("m.gguf hex w --count 4").is_err());
+    }
+
+    fn blocks(dtype: TensorType, data: &[u8], from: usize, count: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        write_blocks(&mut out, dtype, data, 0x100, from, count).unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn blocks_decodes_bf16() {
+        let data: Vec<u8> = [1.0f32, -0.009277, 0.5]
+            .iter()
+            .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+            .collect();
+        let lines = blocks(TensorType::BF16, &data, 0, 8);
+        assert_eq!(
+            lines[0],
+            "showing blocks 0..3 of 3 (1 element(s), 2 bytes per block)"
+        );
+        assert_eq!(
+            lines[1],
+            "000000000100  [0]  x    1.000000  -0.009277   0.500000"
+        );
+    }
+
+    #[test]
+    fn blocks_lists_plain_floats_by_element() {
+        let data: Vec<u8> = (0..10)
+            .flat_map(|i| (i as f32 * 0.25).to_le_bytes())
+            .collect();
+        let lines = blocks(TensorType::F32, &data, 1, 100);
+        assert_eq!(
+            lines[0],
+            "showing blocks 1..10 of 10 (1 element(s), 4 bytes per block)"
+        );
+        assert!(
+            lines[1].starts_with("000000000104  [1]  x    0.250000"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].starts_with("000000000124  [9]  x    2.250000"),
+            "{}",
+            lines[2]
+        );
+        assert_eq!(lines.len(), 3);
+        // Past the end shows nothing.
+        assert_eq!(blocks(TensorType::F32, &data, 50, 1).len(), 1);
     }
 
     #[test]
