@@ -1,15 +1,17 @@
 //! `gguf-dump`: print the contents of a GGUF file.
 //!
 //! Shows the header, metadata key/value pairs and tensor info entries,
-//! hex-dumps the raw data of a single tensor, and decodes a tensor's values
-//! (exactly as the engine computes with them). The file is memory-mapped, so
-//! only the pages shown are read, even for multi-GB model files.
+//! hex-dumps the raw data of a single tensor, and decodes a tensor's blocks
+//! (scales, stored integers and the values the engine computes with). The
+//! file is memory-mapped, so only the pages shown are read, even for multi-GB
+//! model files.
 
 use std::error::Error;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use half::f16;
 use inference::TensorType;
 use inference::gguf::{GgufFile, Header, TensorInfo, Value};
 use inference::ops::cpu;
@@ -25,9 +27,11 @@ commands:
                                             (--offset is relative to the tensor,
                                             --len defaults to 256)
   blocks <name|index> [--from N] [--count N]
-                                            decode blocks of one tensor to values x
-                                            (F32, F16 and BF16 have 1 element
-                                            per block). --count defaults to 8
+                                            decode blocks of one tensor: scale d,
+                                            stored integers q and values x
+                                            (Q4_0: x = d*(q-8); Q8_0: x = d*q).
+                                            Plain float types have 1 element per
+                                            block. --count defaults to 8
 
 N may be decimal or 0x-prefixed hex.";
 
@@ -241,13 +245,6 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
             let dtype = info
                 .dtype()
                 .map_err(|e| format!("{e}; use `hex` to see its raw bytes"))?;
-            if dtype.block_size() != 1 {
-                return Err(format!(
-                    "`blocks` cannot show {} tensors yet; use `hex` to see their raw bytes",
-                    info.ggml_type
-                )
-                .into());
-            }
             writeln!(
                 out,
                 "tensor {index}: {} {} {} ({} bytes at {:#x})",
@@ -284,26 +281,67 @@ fn write_blocks(
     from: usize,
     count: usize,
 ) -> io::Result<()> {
-    // The caller only passes types that store one element per block.
-    let block_bytes = dtype.block_bytes();
+    let (block_bytes, block_size) = (dtype.block_bytes(), dtype.block_size());
     let total = data.len() / block_bytes;
     let from = from.min(total);
     let to = from.saturating_add(count).min(total);
     writeln!(
         out,
-        "showing blocks {from}..{to} of {total} (1 element(s), {block_bytes} bytes per block)"
+        "showing blocks {from}..{to} of {total} ({block_size} element(s), {block_bytes} bytes per block)"
     )?;
     let offset = |block: usize| base + (block * block_bytes) as u64;
 
-    // Lines of consecutive elements. Decode one line at a time, so memory
-    // stays fixed however large `--count` is.
-    let mut x = [0.0; ELEMS_PER_LINE];
-    for i in (from..to).step_by(ELEMS_PER_LINE) {
-        let xs = &mut x[..ELEMS_PER_LINE.min(to - i)];
-        cpu::decode(dtype, &data[i * block_bytes..], xs);
-        writeln!(out, "{:012x}  [{i}]  x {}", offset(i), format_floats(xs))?;
+    if block_size == 1 {
+        // Plain floats: lines of consecutive elements. Decode one line at a
+        // time, so memory stays fixed however large `--count` is.
+        let mut x = [0.0; ELEMS_PER_LINE];
+        for i in (from..to).step_by(ELEMS_PER_LINE) {
+            let xs = &mut x[..ELEMS_PER_LINE.min(to - i)];
+            cpu::decode(dtype, &data[i * block_bytes..], xs);
+            writeln!(out, "{:012x}  [{i}]  x {}", offset(i), format_floats(xs))?;
+        }
+        return Ok(());
+    }
+
+    let mut x = vec![0.0; block_size];
+    for i in from..to {
+        let block = &data[i * block_bytes..(i + 1) * block_bytes];
+        cpu::decode(dtype, block, &mut x);
+        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        writeln!(out, "block {i}  @{:#x}  d={d}", offset(i))?;
+        let q = stored_ints(dtype, &block[2..]);
+        for (line, (qs, xs)) in q
+            .chunks(ELEMS_PER_LINE)
+            .zip(x.chunks(ELEMS_PER_LINE))
+            .enumerate()
+        {
+            let start = line * ELEMS_PER_LINE;
+            let qs: Vec<String> = qs.iter().map(|q| format!(" {q:>4}")).collect();
+            writeln!(
+                out,
+                "  [{start:>2}..{:>2}]  q{}  x {}",
+                start + qs.len(),
+                qs.concat(),
+                format_floats(xs)
+            )?;
+        }
     }
     Ok(())
+}
+
+/// The integers a quantised block stores after its scale, in element order.
+/// Q4_0 nibbles are shown as stored (0–15), before the `- 8`.
+fn stored_ints(dtype: TensorType, qs: &[u8]) -> Vec<i32> {
+    match dtype {
+        TensorType::Q8_0 => qs.iter().map(|&q| i32::from(q as i8)).collect(),
+        // Low nibbles are elements 0–15, high nibbles 16–31.
+        TensorType::Q4_0 => qs
+            .iter()
+            .map(|q| i32::from(q & 0x0f))
+            .chain(qs.iter().map(|q| i32::from(q >> 4)))
+            .collect(),
+        TensorType::F32 | TensorType::F16 | TensorType::BF16 => Vec::new(),
+    }
 }
 
 fn format_floats(xs: &[f32]) -> String {
@@ -523,6 +561,56 @@ mod tests {
             .lines()
             .map(String::from)
             .collect()
+    }
+
+    #[test]
+    fn blocks_shows_q4_0_scale_nibbles_and_values() {
+        // Block 1 of two: d = 0.5, byte i holds element i (low nibble) and
+        // element i + 16 (high nibble).
+        let mut data = vec![0u8; 18];
+        data.extend(f16::from_f32(0.5).to_le_bytes());
+        data.extend((0..16u8).map(|i| (15 - i) << 4 | i));
+        let lines = blocks(TensorType::Q4_0, &data, 1, 5);
+        assert_eq!(
+            lines[0],
+            "showing blocks 1..2 of 2 (32 element(s), 18 bytes per block)"
+        );
+        assert_eq!(lines[1], "block 1  @0x112  d=0.5");
+        assert!(
+            lines[2].starts_with("  [ 0.. 8]  q    0    1    2    3"),
+            "{}",
+            lines[2]
+        );
+        assert!(lines[2].ends_with("  x   -4.000000  -3.500000  -3.000000  -2.500000  -2.000000  -1.500000  -1.000000  -0.500000"), "{}", lines[2]);
+        assert!(
+            lines[4].starts_with("  [16..24]  q   15   14"),
+            "{}",
+            lines[4]
+        );
+        assert!(
+            lines[4].contains("x    3.500000   3.000000"),
+            "{}",
+            lines[4]
+        );
+        assert_eq!(lines.len(), 6);
+    }
+
+    #[test]
+    fn blocks_shows_q8_0_signed_values() {
+        let mut data = f16::from_f32(2.0).to_le_bytes().to_vec();
+        data.extend((0..32).map(|i: i32| (i * 8 - 127) as i8 as u8));
+        let lines = blocks(TensorType::Q8_0, &data, 0, 1);
+        assert_eq!(lines[1], "block 0  @0x100  d=2");
+        assert!(
+            lines[2].starts_with("  [ 0.. 8]  q -127 -119 -111"),
+            "{}",
+            lines[2]
+        );
+        assert!(
+            lines[2].contains("x  -254.000000 -238.000000"),
+            "{}",
+            lines[2]
+        );
     }
 
     #[test]

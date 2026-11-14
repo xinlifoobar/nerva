@@ -3,8 +3,9 @@
 > **Status:** M0 is implemented: GGUF loading (`F32`, `F16`, `BF16`) and a
 > reference Qwen3 dense forward pass on the CPU. M0.5 adds the `gguf-dump`
 > inspection tool. M1 is in progress: `Q8_0` and `Q4_0` load and run through
-> scalar reference kernels; the fast CPU path, text generation and the
-> llama.cpp comparison are still design, as is everything after M1.
+> scalar reference kernels, and `gguf-dump blocks` shows their scales and
+> stored integers; the fast CPU path, text generation and the llama.cpp
+> comparison are still design, as is everything after M1.
 
 This document describes the first version of the `inference` crate: a minimal
 engine that serves a Mixture-of-Experts (MoE) model on one local machine, using
