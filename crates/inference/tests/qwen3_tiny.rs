@@ -36,23 +36,24 @@ fn check_quantised(stem: &str, tol: f32) {
 }
 
 // The engine also quantises activations to Q8_0 before each quantised matmul
-// (as llama.cpp does) and the reference does not, so these tolerances are
+// (as llama.cpp does) and the reference does not, so this tolerance is
 // looser than BF16's: about 3× the largest difference measured (0.050 for
 // Q8_0, 0.053 for Q4_0, with logits up to ~3). For scale, quantising the
 // weights to Q4_0 moves the reference itself by up to 1.0, so a wrong Q4_0
-// kernel would not pass.
+// kernel would not pass. Q8_0 moves it by only 0.084, inside the tolerance:
+// that test checks loading and the end-to-end path, and the unit tests in
+// `ops::cpu` are what pin the Q8_0 kernel down.
+const QUANTISED_TOL: f32 = 0.15;
+
 #[test]
 fn q8_0_logits_match_dequantised_reference() {
-    check_quantised("qwen3-tiny-q8_0", Q8_0_TOL);
+    check_quantised("qwen3-tiny-q8_0", QUANTISED_TOL);
 }
 
 #[test]
 fn q4_0_logits_match_dequantised_reference() {
-    check_quantised("qwen3-tiny-q4_0", Q4_0_TOL);
+    check_quantised("qwen3-tiny-q4_0", QUANTISED_TOL);
 }
-
-const Q8_0_TOL: f32 = 0.15;
-const Q4_0_TOL: f32 = 0.15;
 
 #[test]
 fn reads_config() {

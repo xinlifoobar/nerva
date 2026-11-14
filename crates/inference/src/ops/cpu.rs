@@ -12,6 +12,8 @@ use crate::weights::TensorType;
 const QK: usize = 32;
 /// Bytes per `Q8_0` block: f16 scale and 32 `i8`s.
 const Q8_0_BYTES: usize = 34;
+/// Bytes per `Q4_0` block: f16 scale and 16 bytes of nibble pairs.
+const Q4_0_BYTES: usize = 18;
 
 /// Decodes `out.len()` little-endian elements of type `dtype` from `src` into
 /// `f32`, dequantising block types.
@@ -59,7 +61,7 @@ pub fn decode(dtype: TensorType, src: &[u8], out: &mut [f32]) {
                 .as_chunks_mut::<QK>()
                 .0
                 .iter_mut()
-                .zip(src.as_chunks::<18>().0)
+                .zip(src.as_chunks::<Q4_0_BYTES>().0)
             {
                 let d = block_scale(b);
                 let (lo, hi) = o.split_at_mut(QK / 2);
@@ -135,19 +137,21 @@ pub fn matvec(dtype: TensorType, w: &[u8], x: &[f32], out: &mut [f32]) {
             }
         }
         TensorType::Q8_0 | TensorType::Q4_0 => {
-            let block_dot = if dtype == TensorType::Q8_0 {
-                block_dot_q8_0
-            } else {
-                block_dot_q4_0
-            };
             let mut xq = vec![0u8; x.len() / QK * Q8_0_BYTES];
             quantize_q8_0(x, &mut xq);
             for (o, wr) in rows {
                 let blocks = wr.chunks_exact(dtype.block_bytes());
                 let mut sum = 0.0f32;
                 for (wb, xb) in blocks.zip(xq.as_chunks::<Q8_0_BYTES>().0) {
-                    // Same operation order as llama.cpp's `vec_dot_*_q8_0`.
-                    sum += block_dot(&wb[2..], &xb[2..]) as f32 * block_scale(wb) * block_scale(xb);
+                    let (dw, dx) = (block_scale(wb), block_scale(xb));
+                    // Each arm keeps the operation order of llama.cpp's scalar
+                    // `vec_dot_q8_0_q8_0` / `vec_dot_q4_0_q8_0`, which differ
+                    // in where the two scales are multiplied.
+                    sum += if dtype == TensorType::Q8_0 {
+                        block_dot_q8_0(&wb[2..], &xb[2..]) as f32 * (dw * dx)
+                    } else {
+                        block_dot_q4_0(&wb[2..], &xb[2..]) as f32 * dw * dx
+                    };
                 }
                 *o = sum;
             }
