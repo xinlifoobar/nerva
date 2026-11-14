@@ -41,12 +41,9 @@ jobs:
           plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
           plugins: 'code-review@claude-code-plugins'
           # --comment: without it the plugin reviews but posts nothing to the PR.
-          # The plugin skips "automated PRs" and reads CLAUDE.md, so tell it that
-          # bot PRs here come from our coding agent and that AGENTS.md holds the rules.
-          prompt: |
-            /code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}
-            PRs opened by [bot] are written by our coding agent and always need review.
-            This repository keeps its agent rules in AGENTS.md; treat it as the root CLAUDE.md.
+          # Pass the full PR URL: inside a checkout, gh reads "owner/repo/pull/N" as a
+          # branch name, and the fallback (gh api) is not in the plugin's allowed tools.
+          prompt: '/code-review:code-review --comment ${{ github.event.pull_request.html_url }}'
           # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
           # or https://code.claude.com/docs/en/cli-reference for available options
 
