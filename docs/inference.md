@@ -2,7 +2,9 @@
 
 > **Status:** M0 is implemented: GGUF loading (`F32`, `F16`, `BF16`) and a
 > reference Qwen3 dense forward pass on the CPU. M0.5 adds the `gguf-dump`
-> inspection tool. Everything from M1 on is design.
+> inspection tool. M1 is in progress: `Q8_0` and `Q4_0` load and run through
+> scalar reference kernels; the fast CPU path, text generation and the
+> llama.cpp comparison are still design, as is everything after M1.
 
 This document describes the first version of the `inference` crate: a minimal
 engine that serves a Mixture-of-Experts (MoE) model on one local machine, using
@@ -242,9 +244,24 @@ pinned llama.cpp commit are in
   `crates/inference/tests/fixtures`, which `tests/qwen3_tiny.rs` checks in CI.
   The tiny model has no tokenizer, so the script switches off the converter's
   vocabulary step; tensors and hyperparameters use the real conversion path.
+  It also writes `Q8_0` and `Q4_0` copies, quantised with llama.cpp's gguf-py
+  like `llama-quantize --pure`, with `transformers` logits for the dequantised
+  weights. Quantised matmuls quantise their input vector to `Q8_0` and take
+  integer dot products per block, as llama.cpp's CPU backend does, so these
+  checks use a looser tolerance than `BF16`.
 - `model` mode does the same for a downloaded model, for example
   `hf download Qwen/Qwen3-0.6B`. Point `NERVA_QWEN3_DIR` at the output directory
   and run `cargo test -p inference --release -- --ignored`.
+
+**TODO: check against llama.cpp too.** The quantised references above come
+from `transformers`, which keeps activations in float, so they differ from the
+engine by design: on Qwen3-0.6B by about 0.6, and by up to 5.0 at position 0.
+A one-off comparison showed that llama.cpp's CPU backend has the same error
+against `transformers`, and that the engine is within 0.65 of llama.cpp, which
+is also how far llama.cpp's scalar and AVX2 builds are from each other. The
+script should write llama.cpp logits next to each `.ref.bin`, and the tests
+should check both: `transformers` for the float path, llama.cpp for the
+quantised path, with a tolerance taken from that build-to-build spread.
 
 ## Module layout
 
@@ -256,7 +273,7 @@ and a test builds a model from an in-memory source to keep it that way.
 | Module | Responsibility |
 |---|---|
 | `weights` | Format-independent `TensorType`, `Tensor` and the `ModelSource` trait (metadata and tensors by name). Each file format implements it; `Model` and `Config` only see this |
-| `gguf` | GGUF parsing: metadata and tensor index in file order, every ggml type. `GgufFile` memory-maps the file and implements `ModelSource` with zero-copy tensors; its `tensor` gates what the engine can compute |
+| `gguf` | GGUF parsing: metadata and tensor index in file order, every ggml type. `GgufFile` memory-maps the file and implements `ModelSource` with zero-copy tensors. Each index entry holds its `Tensor`, built at parse time for the types the engine can compute; `tensor` lends it or reports the unsupported type |
 | `config` | Model hyperparameters, read from any `ModelSource` |
 | `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
 | `ops::cpu` | matmul (including quantised), RMSNorm, RoPE, softmax, SiLU |

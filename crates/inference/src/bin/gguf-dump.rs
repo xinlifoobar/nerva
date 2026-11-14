@@ -241,6 +241,13 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
             let dtype = info
                 .dtype()
                 .map_err(|e| format!("{e}; use `hex` to see its raw bytes"))?;
+            if dtype.block_size() != 1 {
+                return Err(format!(
+                    "`blocks` cannot show {} tensors yet; use `hex` to see their raw bytes",
+                    info.ggml_type
+                )
+                .into());
+            }
             writeln!(
                 out,
                 "tensor {index}: {} {} {} ({} bytes at {:#x})",
@@ -277,8 +284,8 @@ fn write_blocks(
     from: usize,
     count: usize,
 ) -> io::Result<()> {
-    // Every type the engine supports today stores one element per block.
-    let block_bytes = dtype.element_size();
+    // The caller only passes types that store one element per block.
+    let block_bytes = dtype.block_bytes();
     let total = data.len() / block_bytes;
     let from = from.min(total);
     let to = from.saturating_add(count).min(total);

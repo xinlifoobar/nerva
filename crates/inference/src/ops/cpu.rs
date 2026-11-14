@@ -8,13 +8,25 @@ use half::{bf16, f16};
 
 use crate::weights::TensorType;
 
-/// Decodes `out.len()` little-endian elements of type `dtype` from `src` into `f32`.
+/// Elements per quantised block, for both `Q8_0` and `Q4_0`.
+const QK: usize = 32;
+/// Bytes per `Q8_0` block: f16 scale and 32 `i8`s.
+const Q8_0_BYTES: usize = 34;
+/// Bytes per `Q4_0` block: f16 scale and 16 bytes of nibble pairs.
+const Q4_0_BYTES: usize = 18;
+
+/// Decodes `out.len()` little-endian elements of type `dtype` from `src` into
+/// `f32`, dequantising block types.
 ///
 /// # Panics
 ///
-/// If `src` is shorter than `out.len()` elements.
+/// If `src` is shorter than `out.len()` elements, or `out.len()` is not a
+/// whole number of blocks.
 pub fn decode(dtype: TensorType, src: &[u8], out: &mut [f32]) {
-    let src = &src[..out.len() * dtype.element_size()];
+    let n_bytes = dtype
+        .bytes_for(out.len())
+        .expect("output length must be a whole number of blocks");
+    let src = &src[..n_bytes];
     match dtype {
         TensorType::F32 => {
             for (o, b) in out.iter_mut().zip(src.as_chunks::<4>().0) {
@@ -31,23 +43,140 @@ pub fn decode(dtype: TensorType, src: &[u8], out: &mut [f32]) {
                 *o = bf16::from_le_bytes(*b).to_f32();
             }
         }
+        TensorType::Q8_0 => {
+            for (o, b) in out
+                .as_chunks_mut::<QK>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<Q8_0_BYTES>().0)
+            {
+                let d = block_scale(b);
+                for (o, &q) in o.iter_mut().zip(&b[2..]) {
+                    *o = d * f32::from(q as i8);
+                }
+            }
+        }
+        TensorType::Q4_0 => {
+            for (o, b) in out
+                .as_chunks_mut::<QK>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<Q4_0_BYTES>().0)
+            {
+                let d = block_scale(b);
+                let (lo, hi) = o.split_at_mut(QK / 2);
+                for ((lo, hi), &q) in lo.iter_mut().zip(hi).zip(&b[2..]) {
+                    *lo = d * f32::from(i16::from(q & 0x0f) - 8);
+                    *hi = d * f32::from(i16::from(q >> 4) - 8);
+                }
+            }
+        }
+    }
+}
+
+/// The f16 scale at the start of a quantised block.
+fn block_scale(block: &[u8]) -> f32 {
+    f16::from_le_bytes([block[0], block[1]]).to_f32()
+}
+
+/// Quantises `x` to `Q8_0` blocks in `out`, exactly as llama.cpp's
+/// `quantize_row_q8_0_ref` does, so that quantised matmuls match it.
+///
+/// # Panics
+///
+/// If `x.len()` is not a whole number of blocks, or `out` is not exactly
+/// the size of the result.
+pub fn quantize_q8_0(x: &[f32], out: &mut [u8]) {
+    assert_eq!(
+        TensorType::Q8_0.bytes_for(x.len()),
+        Some(out.len()),
+        "Q8_0 output size"
+    );
+    for (b, x) in out
+        .as_chunks_mut::<Q8_0_BYTES>()
+        .0
+        .iter_mut()
+        .zip(x.as_chunks::<QK>().0)
+    {
+        let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        // llama.cpp scales by the unrounded `1/d` but stores `d` as f16.
+        let id = if d == 0.0 { 0.0 } else { 1.0 / d };
+        b[..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+        for (q, v) in b[2..].iter_mut().zip(x) {
+            // `round` rounds half away from zero, like C's `roundf`; the
+            // value is within ±127, so the cast cannot saturate.
+            *q = (v * id).round() as i8 as u8;
+        }
     }
 }
 
 /// Matrix-vector product `out = W · x`, where `W` has `out.len()` rows of
 /// `x.len()` elements each, stored row-major as raw `dtype` bytes in `w`.
 ///
+/// For `Q8_0` and `Q4_0` weights, `x` is first quantised to `Q8_0` and each
+/// block's dot product is computed in integers, as llama.cpp's CPU backend
+/// does. That keeps our numerics comparable with llama.cpp's.
+///
 /// # Panics
 ///
-/// If `w` is too short for the given shape.
+/// If `w` is too short for the given shape, or `x.len()` is not a whole
+/// number of blocks of `dtype`.
 pub fn matvec(dtype: TensorType, w: &[u8], x: &[f32], out: &mut [f32]) {
-    let row_bytes = x.len() * dtype.element_size();
+    let row_bytes = dtype
+        .bytes_for(x.len())
+        .expect("row length must be a whole number of blocks");
     assert!(w.len() >= row_bytes * out.len(), "weight too small");
-    let mut row = vec![0.0f32; x.len()];
-    for (o, wr) in out.iter_mut().zip(w.chunks_exact(row_bytes)) {
-        decode(dtype, wr, &mut row);
-        *o = dot(&row, x);
+    let rows = out.iter_mut().zip(w.chunks_exact(row_bytes));
+    match dtype {
+        TensorType::F32 | TensorType::F16 | TensorType::BF16 => {
+            let mut row = vec![0.0f32; x.len()];
+            for (o, wr) in rows {
+                decode(dtype, wr, &mut row);
+                *o = dot(&row, x);
+            }
+        }
+        TensorType::Q8_0 | TensorType::Q4_0 => {
+            let mut xq = vec![0u8; x.len() / QK * Q8_0_BYTES];
+            quantize_q8_0(x, &mut xq);
+            for (o, wr) in rows {
+                let blocks = wr.chunks_exact(dtype.block_bytes());
+                let mut sum = 0.0f32;
+                for (wb, xb) in blocks.zip(xq.as_chunks::<Q8_0_BYTES>().0) {
+                    let (dw, dx) = (block_scale(wb), block_scale(xb));
+                    // Each arm keeps the operation order of llama.cpp's scalar
+                    // `vec_dot_q8_0_q8_0` / `vec_dot_q4_0_q8_0`, which differ
+                    // in where the two scales are multiplied.
+                    sum += if dtype == TensorType::Q8_0 {
+                        block_dot_q8_0(&wb[2..], &xb[2..]) as f32 * (dw * dx)
+                    } else {
+                        block_dot_q4_0(&wb[2..], &xb[2..]) as f32 * dw * dx
+                    };
+                }
+                *o = sum;
+            }
+        }
     }
+}
+
+/// Integer dot product of one `Q8_0` block's values with a `Q8_0` block's.
+fn block_dot_q8_0(w: &[u8], x: &[u8]) -> i32 {
+    w.iter()
+        .zip(x)
+        .map(|(&a, &b)| i32::from(a as i8) * i32::from(b as i8))
+        .sum()
+}
+
+/// Integer dot product of one `Q4_0` block's values with a `Q8_0` block's.
+fn block_dot_q4_0(w: &[u8], x: &[u8]) -> i32 {
+    let (x_lo, x_hi) = x.split_at(QK / 2);
+    w.iter()
+        .zip(x_lo.iter().zip(x_hi))
+        .map(|(&q, (&a, &b))| {
+            (i32::from(q & 0x0f) - 8) * i32::from(a as i8)
+                + (i32::from(q >> 4) - 8) * i32::from(b as i8)
+        })
+        .sum()
 }
 
 /// Dot product of two equal-length vectors.
@@ -153,6 +282,106 @@ mod tests {
         let mut out = [0.0; 3];
         matvec(TensorType::BF16, &w, &[2.0, -1.0], &mut out);
         assert_eq!(out, [0.0, 2.0, -2.5]);
+    }
+
+    /// A block: f16 scale `d`, then `qs`.
+    fn block(d: f32, qs: &[u8]) -> Vec<u8> {
+        let mut b = f16::from_f32(d).to_le_bytes().to_vec();
+        b.extend_from_slice(qs);
+        b
+    }
+
+    #[test]
+    fn decodes_q8_0() {
+        let qs: Vec<u8> = (0..32).map(|i| (i as i8 - 16) as u8).collect();
+        let mut out = [0.0; 32];
+        decode(TensorType::Q8_0, &block(0.5, &qs), &mut out);
+        let expected: Vec<f32> = (0..32).map(|i| 0.5 * (i - 16) as f32).collect();
+        assert_eq!(out[..], expected[..]);
+    }
+
+    #[test]
+    fn decodes_q4_0_low_nibbles_first() {
+        // Byte i holds element i in its low nibble and element i + 16 in its
+        // high nibble.
+        let qs: Vec<u8> = (0..16).map(|i| (15 - i) << 4 | i).collect();
+        let mut out = [0.0; 32];
+        decode(TensorType::Q4_0, &block(2.0, &qs), &mut out);
+        let lo: Vec<f32> = (0..16).map(|i| 2.0 * (i - 8) as f32).collect();
+        let hi: Vec<f32> = (0..16).map(|i| 2.0 * (7 - i) as f32).collect();
+        assert_eq!(out[..16], lo[..]);
+        assert_eq!(out[16..], hi[..]);
+    }
+
+    #[test]
+    fn quantizes_q8_0() {
+        let mut x = [0.0f32; 64];
+        // amax 127 gives scale 1, so these values are exact.
+        x[0] = 127.0;
+        x[1] = -63.5; // Halves round away from zero.
+        x[2] = 0.5;
+        x[3] = -0.4;
+        // Second block all zeros: scale 0, values 0.
+        let mut q = [0xffu8; 68];
+        quantize_q8_0(&x, &mut q);
+        assert_eq!(q[..2], f16::from_f32(1.0).to_le_bytes());
+        assert_eq!(q[2..6], [127, (-64i8) as u8, 1, 0]);
+        assert!(q[6..34].iter().all(|&b| b == 0));
+        assert!(q[34..].iter().all(|&b| b == 0));
+    }
+
+    /// Deterministic pseudo-random values in `[-1, 1)`.
+    fn values(n: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (s >> 8) as f32 / (1 << 23) as f32 - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn quantised_matvec_matches_dequantised_dot() {
+        const COLS: usize = 96;
+        const ROWS: usize = 3;
+        let x = values(COLS, 1);
+        let mut xq = vec![0u8; COLS / 32 * 34];
+        quantize_q8_0(&x, &mut xq);
+        let mut x_deq = vec![0.0; COLS];
+        decode(TensorType::Q8_0, &xq, &mut x_deq);
+
+        // Weights: random scales and values, built directly as blocks.
+        let raw: Vec<u8> = values(ROWS * COLS, 2)
+            .iter()
+            .map(|v| (v * 127.0) as i8 as u8)
+            .collect();
+        let scales = values(ROWS * COLS / 32, 3);
+        let q8: Vec<u8> = raw
+            .chunks(32)
+            .zip(&scales)
+            .flat_map(|(qs, d)| block(*d, qs))
+            .collect();
+        let q4: Vec<u8> = raw
+            .chunks(32)
+            .zip(&scales)
+            .flat_map(|(qs, d)| block(*d, &qs[..16]))
+            .collect();
+
+        for (dtype, w) in [(TensorType::Q8_0, q8), (TensorType::Q4_0, q4)] {
+            let mut out = [0.0; ROWS];
+            matvec(dtype, &w, &x, &mut out);
+            let mut row = vec![0.0; COLS];
+            for (r, o) in out.iter().enumerate() {
+                let row_bytes = dtype.bytes_for(COLS).unwrap();
+                decode(dtype, &w[r * row_bytes..], &mut row);
+                let expected = dot(&row, &x_deq);
+                assert!(
+                    (o - expected).abs() <= 1e-4,
+                    "{dtype:?} row {r}: {o} vs {expected}"
+                );
+            }
+        }
     }
 
     #[test]
