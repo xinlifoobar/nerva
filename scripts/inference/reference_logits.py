@@ -20,8 +20,8 @@ Each run writes a `.gguf` file and a `.ref.bin` file (`qwen3-tiny.*` or
 `model.*`). The `.ref.bin` layout, all little-endian: u32 token count N,
 u32 vocab size V, N u32 token ids, then N*V f32 logits (row per token).
 
-`tiny` also writes `qwen3-tiny-q8_0.*` and `qwen3-tiny-q4_0.*`: the BF16 file
-with every 2-D tensor quantised by llama.cpp's gguf-py (the equivalent of
+Both modes also write `<stem>-q8_0.*` and `<stem>-q4_0.*`: the BF16 file with
+every 2-D tensor quantised by llama.cpp's gguf-py (the equivalent of
 `llama-quantize --pure`), and `transformers` logits for the model with those
 quantised weights dequantised back to float32.
 """
@@ -152,6 +152,15 @@ def with_weights(model: torch.nn.Module, weights: dict[str, np.ndarray]) -> torc
     return model
 
 
+def write_quantised(llama_cpp: Path, gguf: Path, model: torch.nn.Module, tokens: list[int]) -> None:
+    """Writes the Q8_0 and Q4_0 copies of `gguf` next to it, with their references."""
+    for qtype in ["Q8_0", "Q4_0"]:
+        out = gguf.with_name(f"{gguf.stem}-{qtype.lower()}")
+        weights = quantize_gguf(llama_cpp, gguf, out.with_suffix(".gguf"), qtype)
+        logits = reference(with_weights(model, weights), tokens)
+        write_ref(out.with_suffix(".ref.bin"), tokens, logits)
+
+
 def tiny(llama_cpp: Path, out_dir: Path) -> None:
     torch.manual_seed(0)
     config = Qwen3Config(
@@ -187,11 +196,7 @@ def tiny(llama_cpp: Path, out_dir: Path) -> None:
         convert(llama_cpp, Path(tmp), out_dir / "qwen3-tiny.gguf", no_vocab=True)
     write_ref(out_dir / "qwen3-tiny.ref.bin", TINY_TOKENS, reference(model, TINY_TOKENS))
 
-    for qtype in ["Q8_0", "Q4_0"]:
-        stem = f"qwen3-tiny-{qtype.lower()}"
-        weights = quantize_gguf(llama_cpp, out_dir / "qwen3-tiny.gguf", out_dir / f"{stem}.gguf", qtype)
-        logits = reference(with_weights(model, weights), TINY_TOKENS)
-        write_ref(out_dir / f"{stem}.ref.bin", TINY_TOKENS, logits)
+    write_quantised(llama_cpp, out_dir / "qwen3-tiny.gguf", model, TINY_TOKENS)
 
 
 def real(llama_cpp: Path, hf_dir: Path, out_dir: Path) -> None:
@@ -202,6 +207,7 @@ def real(llama_cpp: Path, hf_dir: Path, out_dir: Path) -> None:
         hf_dir, dtype=torch.float32, attn_implementation="eager"
     )
     write_ref(out_dir / "model.ref.bin", tokens, reference(model, tokens))
+    write_quantised(llama_cpp, out_dir / "model.gguf", model, tokens)
 
 
 def main() -> None:

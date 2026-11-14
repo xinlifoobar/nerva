@@ -152,7 +152,9 @@ The `inference` tests compare our logits with `transformers`:
   NERVA_QWEN3_DIR=/data/qwen3-0.6b cargo test -p inference --release -- --ignored
   ```
 
-  The GGUF file is about 1.5 GB, so write it outside the repository.
+  The script also writes `model-q8_0.*` and `model-q4_0.*`, and the same
+  command runs their tests. The three GGUF files take about 2.5 GB, so write
+  them outside the repository.
 
 ## License
 
