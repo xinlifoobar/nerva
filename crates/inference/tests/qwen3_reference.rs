@@ -10,10 +10,14 @@
 mod common;
 
 use common::{Reference, argmax, assert_logits_match, max_abs_diff};
-use inference::{KvCache, Model};
+use inference::{KvCache, Model, Tokenizer};
+
+fn dir() -> String {
+    std::env::var("NERVA_QWEN3_DIR").expect("NERVA_QWEN3_DIR is not set")
+}
 
 fn load(stem: &str) -> (Vec<f32>, Reference) {
-    let dir = std::env::var("NERVA_QWEN3_DIR").expect("NERVA_QWEN3_DIR is not set");
+    let dir = dir();
     let model = Model::load(format!("{dir}/{stem}.gguf")).unwrap();
     let r = Reference::load(format!("{dir}/{stem}.ref.bin"));
     assert_eq!(r.vocab, model.config().vocab_size);
@@ -87,4 +91,19 @@ fn real_q8_0_logits_match_dequantised_reference() {
 #[ignore = "needs a real model; set NERVA_QWEN3_DIR"]
 fn real_q4_0_logits_match_dequantised_reference() {
     check_quantised("model-q4_0");
+}
+
+/// `PROMPT` in `scripts/inference/reference_logits.py`; keep the two in sync.
+const PROMPT: &str = "The capital of France is Paris. The capital of Germany is";
+
+#[test]
+#[ignore = "needs a real model; set NERVA_QWEN3_DIR"]
+fn real_tokenizer_matches_transformers() {
+    let dir = dir();
+    let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).unwrap();
+    // The script tokenised PROMPT with `transformers`' `AutoTokenizer`.
+    let r = Reference::load(format!("{dir}/model.ref.bin"));
+    let tokens = tokenizer.encode(PROMPT).unwrap();
+    assert_eq!(tokens, r.tokens);
+    assert_eq!(tokenizer.decode(&tokens).unwrap(), PROMPT);
 }
