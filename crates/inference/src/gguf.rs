@@ -127,9 +127,7 @@ impl GgmlType {
     pub fn type_size(self) -> u64 {
         self.type_size
     }
-}
 
-impl GgmlType {
     /// The engine type this GGUF type maps to, if the engine can compute with
     /// it. The mapping lives on the GGUF side so that [`TensorType`] stays
     /// independent of any one file format.
