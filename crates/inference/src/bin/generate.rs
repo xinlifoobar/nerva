@@ -1,0 +1,182 @@
+//! `generate`: run a Qwen3 GGUF model on a prompt and stream the output.
+//!
+//! The prompt is used as is; write a chat template into it by hand if the
+//! model expects one. Greedy decoding is the default, so runs are
+//! deterministic and can be compared with llama.cpp.
+
+use std::error::Error;
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use inference::{Engine, GenerateParams, Model, Sampler, Tokenizer};
+
+const USAGE: &str = "\
+usage: generate <model.gguf> <tokenizer.json> <prompt> [options]
+
+options:
+  --max-tokens N    tokens to generate (default 128)
+  --temperature T   0 is greedy (default 0)
+  --top-p P         nucleus sampling mass, in (0, 1] (default 1)
+  --seed S          random seed for sampling (default 0)
+  --ctx N           context length in tokens, prompt included (default 2048)
+
+Generation also stops at <|im_end|> or <|endoftext|>.";
+
+/// Tokens that end a Qwen3 reply or document.
+const STOP_TOKENS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
+
+#[derive(Debug, PartialEq)]
+struct Args {
+    model: String,
+    tokenizer: String,
+    prompt: String,
+    max_tokens: usize,
+    temperature: f32,
+    top_p: f32,
+    seed: u64,
+    ctx: usize,
+}
+
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let [model, tokenizer, prompt, rest @ ..] = args else {
+        return Err("expected <model.gguf> <tokenizer.json> <prompt>".into());
+    };
+    let mut a = Args {
+        model: model.clone(),
+        tokenizer: tokenizer.clone(),
+        prompt: prompt.clone(),
+        max_tokens: 128,
+        temperature: 0.0,
+        top_p: 1.0,
+        seed: 0,
+        ctx: 2048,
+    };
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        let bad = || format!("invalid value for {flag}: {value}");
+        match flag.as_str() {
+            "--max-tokens" => a.max_tokens = value.parse().map_err(|_| bad())?,
+            "--temperature" => a.temperature = value.parse().map_err(|_| bad())?,
+            "--top-p" => a.top_p = value.parse().map_err(|_| bad())?,
+            "--seed" => a.seed = value.parse().map_err(|_| bad())?,
+            "--ctx" => a.ctx = value.parse().map_err(|_| bad())?,
+            _ => return Err(format!("unknown option {flag}")),
+        }
+    }
+    Ok(a)
+}
+
+fn run(a: &Args) -> Result<(), Box<dyn Error>> {
+    let model = Model::load(&a.model)?;
+    let tokenizer = Tokenizer::from_file(&a.tokenizer)?;
+    let mut sampler = Sampler::new(a.temperature, a.top_p, a.seed)?;
+    let params = GenerateParams {
+        max_tokens: a.max_tokens,
+        stop_tokens: STOP_TOKENS
+            .iter()
+            .filter_map(|t| tokenizer.token_id(t))
+            .collect(),
+    };
+
+    let mut stdout = io::stdout().lock();
+    let mut write_err = None;
+    let start = Instant::now();
+    let out = Engine::new(&model, &tokenizer, a.ctx).generate(
+        &a.prompt,
+        &params,
+        &mut sampler,
+        |text| {
+            // Keep generating even if stdout fails; the error is reported after.
+            if write_err.is_none()
+                && let Err(e) = stdout
+                    .write_all(text.as_bytes())
+                    .and_then(|()| stdout.flush())
+            {
+                write_err = Some(e);
+            }
+        },
+    )?;
+    let secs = start.elapsed().as_secs_f64();
+    if let Some(e) = write_err {
+        return Err(e.into());
+    }
+    writeln!(stdout)?;
+    eprintln!(
+        "{} tokens in {secs:.2} s ({:.2} tokens/s, prompt included in the time), stop: {:?}",
+        out.tokens.len(),
+        out.tokens.len() as f64 / secs,
+        out.stop
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let args = match parse_args(&args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &[&str]) -> Vec<String> {
+        s.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_defaults_and_options() {
+        let a = parse_args(&args(&["m.gguf", "t.json", "Hi"])).unwrap();
+        assert_eq!((a.max_tokens, a.temperature, a.top_p), (128, 0.0, 1.0));
+        assert_eq!((a.seed, a.ctx, a.prompt.as_str()), (0, 2048, "Hi"));
+
+        let a = parse_args(&args(&[
+            "m.gguf",
+            "t.json",
+            "Hi",
+            "--max-tokens",
+            "5",
+            "--temperature",
+            "0.7",
+            "--top-p",
+            "0.9",
+            "--seed",
+            "42",
+            "--ctx",
+            "64",
+        ]))
+        .unwrap();
+        assert_eq!((a.max_tokens, a.temperature, a.top_p), (5, 0.7, 0.9));
+        assert_eq!((a.seed, a.ctx), (42, 64));
+    }
+
+    #[test]
+    fn rejects_bad_arguments() {
+        for bad in [
+            &["m.gguf", "t.json"][..],
+            &["m.gguf", "t.json", "Hi", "--seed"],
+            &["m.gguf", "t.json", "Hi", "--seed", "x"],
+            &["m.gguf", "t.json", "Hi", "--bogus", "1"],
+        ] {
+            assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+}

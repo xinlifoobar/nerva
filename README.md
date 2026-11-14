@@ -82,6 +82,13 @@ cargo run -p inference --bin gguf-dump -- model.gguf hex token_embd.weight --len
 cargo run -p inference --bin gguf-dump -- model.gguf blocks token_embd.weight --count 2
 ```
 
+Generate text from a Qwen3 GGUF model, given the model's `tokenizer.json`
+(greedy by default; `--help` lists the sampling options):
+
+```bash
+cargo run --release -p inference --bin generate -- model.gguf tokenizer.json "The capital of France is"
+```
+
 ## Build and check
 
 These are the same checks CI runs. All four must pass before a change is merged.

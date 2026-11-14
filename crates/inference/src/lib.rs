@@ -4,32 +4,40 @@
 //! `Q8_0` or `Q4_0`. A model is loaded from any [`ModelSource`]; GGUF files
 //! ([`gguf::GgufFile`]) are the one source today, and [`Model::load`] opens
 //! one directly. [`Tokenizer`] turns text into token ids and back, using the
-//! model's `tokenizer.json`. See `docs/inference.md` for the design and the
+//! model's `tokenizer.json`. [`Engine`] generates text with a [`Sampler`],
+//! streaming it as it goes. See `docs/inference.md` for the design and the
 //! milestones still to come (fast CPU kernels, MoE, CUDA).
 //!
 //! ```no_run
-//! use inference::{KvCache, Model, Tokenizer};
+//! use inference::{Engine, GenerateParams, Model, Sampler, Tokenizer};
 //!
 //! let model = Model::load("Qwen3-0.6B-BF16.gguf")?;
 //! let tokenizer = Tokenizer::from_file("tokenizer.json")?;
-//! let tokens = tokenizer.encode("Hello, world")?;
-//! let mut cache = KvCache::new(model.config(), 512);
-//! let logits = model.forward(&tokens, &mut cache)?;
+//! let params = GenerateParams {
+//!     max_tokens: 32,
+//!     stop_tokens: tokenizer.token_id("<|im_end|>").into_iter().collect(),
+//! };
+//! let mut engine = Engine::new(&model, &tokenizer, 512);
+//! engine.generate("Hello,", &params, &mut Sampler::greedy(), |text| print!("{text}"))?;
 //! # Ok::<(), inference::Error>(())
 //! ```
 
 pub mod config;
+pub mod engine;
 pub mod error;
 pub mod gguf;
 pub mod kv_cache;
 pub mod model;
 pub mod ops;
+pub mod sampler;
 pub mod tokenizer;
 pub mod weights;
 
 pub use config::Config;
+pub use engine::{Engine, GenerateParams, Generation, StopReason};
 pub use error::{Error, Result};
 pub use kv_cache::KvCache;
 pub use model::Model;
+pub use sampler::Sampler;
 pub use tokenizer::Tokenizer;
 pub use weights::{ModelSource, Tensor, TensorType};
