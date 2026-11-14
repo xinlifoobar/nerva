@@ -142,7 +142,10 @@ def quantize_gguf(llama_cpp: Path, src: Path, dst: Path, qtype_name: str) -> dic
 def with_weights(model: torch.nn.Module, weights: dict[str, np.ndarray]) -> torch.nn.Module:
     """A copy of `model` whose 2-D parameters are replaced by `weights`."""
     model = copy.deepcopy(model)
-    params = dict(model.named_parameters())
+    # With tied embeddings, `lm_head.weight` and `model.embed_tokens.weight`
+    # are one parameter under two names, and the GGUF file has a tensor for
+    # each. Keep both names, so that each tensor finds its parameter.
+    params = dict(model.named_parameters(remove_duplicate=False))
     for name, w in weights.items():
         p = params.pop(hf_name(name))
         assert tuple(p.shape) == w.shape, name
