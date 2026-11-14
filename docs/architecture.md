@@ -43,6 +43,13 @@ execution, sampling and request scheduling. It knows nothing about agents, tools
 or sessions: it takes token input and produces token output.
 See [inference.md](inference.md) for the design of the first version.
 
+### `inference-server` (planned)
+
+An HTTP server that exposes `inference` through the Messages and Chat
+Completions APIs, both translated to one internal representation. It depends
+only on `inference` and holds no agent logic. The crate does not exist yet.
+See [inference-server.md](inference-server.md) for the design.
+
 ### `cli`
 
 The `nerva` binary, the user-facing client. Expected to cover an interactive
@@ -83,7 +90,8 @@ Rules:
 2. `inference` and `agent-sandbox` are leaves: they depend on no other Nerva crate.
 3. `cli` depends only on the harness crates. It reaches inference and the sandbox
    through `harness-core`.
-4. Shared types live in the lowest crate that needs them. No catch-all "common" crate
+4. `inference-server` (planned) depends only on `inference`, and nothing depends on it.
+5. Shared types live in the lowest crate that needs them. No catch-all "common" crate
    is created ahead of time.
 
 These edges are the intended direction. They get added to the `Cargo.toml` files
