@@ -26,10 +26,8 @@ commands:
                                             --len defaults to 256)
   blocks <name|index> [--from N] [--count N]
                                             decode blocks of one tensor to values x
-                                            (1 element per block for F32, F16
-                                            and BF16; a scale d and 32 elements
-                                            for Q8_0 and Q4_0). --count
-                                            defaults to 8
+                                            (F32, F16 and BF16 have 1 element
+                                            per block). --count defaults to 8
 
 N may be decimal or 0x-prefixed hex.";
 
@@ -243,6 +241,13 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
             let dtype = info
                 .dtype()
                 .map_err(|e| format!("{e}; use `hex` to see its raw bytes"))?;
+            if dtype.block_size() != 1 {
+                return Err(format!(
+                    "`blocks` cannot show {} tensors yet; use `hex` to see their raw bytes",
+                    info.ggml_type
+                )
+                .into());
+            }
             writeln!(
                 out,
                 "tensor {index}: {} {} {} ({} bytes at {:#x})",
@@ -279,34 +284,19 @@ fn write_blocks(
     from: usize,
     count: usize,
 ) -> io::Result<()> {
+    // The caller only passes types that store one element per block.
     let block_bytes = dtype.block_bytes();
-    let block_elems = dtype.block_size();
     let total = data.len() / block_bytes;
     let from = from.min(total);
     let to = from.saturating_add(count).min(total);
     writeln!(
         out,
-        "showing blocks {from}..{to} of {total} ({block_elems} element(s), {block_bytes} bytes per block)"
+        "showing blocks {from}..{to} of {total} (1 element(s), {block_bytes} bytes per block)"
     )?;
     let offset = |block: usize| base + (block * block_bytes) as u64;
 
-    if block_elems > 1 {
-        // Quantised: one block at a time, its f16 scale and then its values.
-        let mut x = vec![0.0; block_elems];
-        for i in from..to {
-            let block = &data[i * block_bytes..][..block_bytes];
-            cpu::decode(dtype, block, &mut x);
-            let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
-            writeln!(out, "{:012x}  [{i}]  d  {d:>10.6}", offset(i))?;
-            for xs in x.chunks(ELEMS_PER_LINE) {
-                writeln!(out, "{:14}x {}", "", format_floats(xs))?;
-            }
-        }
-        return Ok(());
-    }
-
-    // Plain floats: lines of consecutive elements. Decode one line at a time,
-    // so memory stays fixed however large `--count` is.
+    // Lines of consecutive elements. Decode one line at a time, so memory
+    // stays fixed however large `--count` is.
     let mut x = [0.0; ELEMS_PER_LINE];
     for i in (from..to).step_by(ELEMS_PER_LINE) {
         let xs = &mut x[..ELEMS_PER_LINE.min(to - i)];
@@ -550,28 +540,6 @@ mod tests {
             lines[1],
             "000000000100  [0]  x    1.000000  -0.009277   0.500000"
         );
-    }
-
-    #[test]
-    fn blocks_shows_quantised_scale_and_values() {
-        // Two Q8_0 blocks with scale 0.5; block 1 holds 0, 1, 2, ...
-        let mut data = Vec::new();
-        for base in [100u8, 0] {
-            data.extend_from_slice(&half::f16::from_f32(0.5).to_le_bytes());
-            data.extend((0..32).map(|i| base + i));
-        }
-        let lines = blocks(TensorType::Q8_0, &data, 1, 8);
-        assert_eq!(
-            lines[0],
-            "showing blocks 1..2 of 2 (32 element(s), 34 bytes per block)"
-        );
-        assert_eq!(lines[1], "000000000122  [1]  d    0.500000");
-        assert_eq!(
-            lines[2],
-            "              x    0.000000   0.500000   1.000000   1.500000   2.000000   2.500000   3.000000   3.500000"
-        );
-        assert!(lines[5].ends_with("15.500000"), "{}", lines[5]);
-        assert_eq!(lines.len(), 6);
     }
 
     #[test]
