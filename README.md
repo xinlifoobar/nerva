@@ -106,6 +106,7 @@ real-model tests; see [CONTRIBUTING.md](CONTRIBUTING.md#python-scripts).
 4. **CLI/TUI**: interactive REPL with streaming output and tool-call/plan views in `cli`.
 5. **Inference, dense models** (in progress): model loading, tokenizer, attention, KV cache and sampling in `inference`. GGUF loading and a CPU forward pass that matches `transformers` are done.
 6. **Inference, MoE and scheduling**: expert execution and request scheduling.
+7. **Inference server**: Messages and Chat Completions HTTP APIs over a shared IR, in a new `inference-server` crate. See [docs/inference-server.md](docs/inference-server.md).
 
 The order may change as the project develops. Each step lands in small, reviewable PRs.
 
