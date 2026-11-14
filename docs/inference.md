@@ -263,7 +263,7 @@ and a test builds a model from an in-memory source to keep it that way.
 | Module | Responsibility |
 |---|---|
 | `weights` | Format-independent `TensorType`, `Tensor` and the `ModelSource` trait (metadata and tensors by name). Each file format implements it; `Model` and `Config` only see this |
-| `gguf` | GGUF parsing: metadata and tensor index in file order, every ggml type. `GgufFile` memory-maps the file and implements `ModelSource` with zero-copy tensors; its `tensor` gates what the engine can compute |
+| `gguf` | GGUF parsing: metadata and tensor index in file order, every ggml type. `GgufFile` memory-maps the file and implements `ModelSource` with zero-copy tensors. Each index entry holds its `Tensor`, built at parse time for the types the engine can compute; `tensor` lends it or reports the unsupported type |
 | `config` | Model hyperparameters, read from any `ModelSource` |
 | `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
 | `ops::cpu` | matmul (including quantised), RMSNorm, RoPE, softmax, SiLU |

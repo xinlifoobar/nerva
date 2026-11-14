@@ -122,8 +122,8 @@ impl ModelSource for MemorySource {
         self.metadata.get(key)
     }
 
-    fn tensor(&self, name: &str) -> inference::Result<Option<Tensor>> {
-        Ok(self.tensors.get(name).cloned())
+    fn tensor(&self, name: &str) -> inference::Result<Option<&Tensor>> {
+        Ok(self.tensors.get(name))
     }
 }
 

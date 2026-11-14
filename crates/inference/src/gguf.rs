@@ -152,7 +152,7 @@ impl std::fmt::Display for GgmlType {
 }
 
 /// Where a tensor lives in the file and what it holds.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct TensorInfo {
     /// Tensor name, e.g. `blk.0.attn_q.weight`.
     pub name: String,
@@ -167,6 +167,9 @@ pub struct TensorInfo {
     offset: usize,
     /// Size of the data in bytes.
     size: usize,
+    /// The engine's handle to the data, built by the parser. `None` if the
+    /// engine cannot compute with `ggml_type`.
+    tensor: Option<Tensor>,
 }
 
 impl TensorInfo {
@@ -184,10 +187,21 @@ impl TensorInfo {
     pub fn dtype(&self) -> Result<TensorType> {
         self.ggml_type
             .tensor_type()
-            .ok_or_else(|| Error::UnsupportedTensorType {
-                tensor: self.name.clone(),
-                type_id: self.ggml_type.id(),
-            })
+            .ok_or_else(|| self.unsupported())
+    }
+
+    /// The tensor as the engine uses it: a handle into the file, no copy.
+    /// [`Error::UnsupportedTensorType`] if the engine cannot compute with
+    /// its type.
+    pub fn tensor(&self) -> Result<&Tensor> {
+        self.tensor.as_ref().ok_or_else(|| self.unsupported())
+    }
+
+    fn unsupported(&self) -> Error {
+        Error::UnsupportedTensorType {
+            tensor: self.name.clone(),
+            type_id: self.ggml_type.id(),
+        }
     }
 }
 
@@ -235,8 +249,11 @@ impl Header {
     /// ```
     ///
     /// Only the metadata and the tensor index are read here. Tensor data is
-    /// left in place, so parsing never touches the bulk of the file.
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
+    /// left in place, so parsing never touches the bulk of the file. Each
+    /// [`TensorInfo`] keeps a handle to `bytes` for its [`Tensor`].
+    pub fn parse(bytes: &SharedBytes) -> Result<Self> {
+        let shared = bytes;
+        let bytes: &[u8] = (**shared).as_ref();
         let mut r = Reader { bytes, pos: 0 };
         if r.take(4)? != MAGIC {
             return Err(Error::invalid_gguf("bad magic"));
@@ -330,13 +347,33 @@ impl Header {
             if index.insert(name.clone(), tensors.len()).is_some() {
                 return Err(Error::invalid_gguf(format!("duplicate tensor `{name}`")));
             }
+            // Both fit in usize: they are bounded by `bytes.len()`.
+            let (offset, size) = (start as usize, size as usize);
+            let tensor = match ggml_type.tensor_type() {
+                Some(dtype) => {
+                    // GGUF lists dimensions innermost first; the engine wants
+                    // outermost first.
+                    let shape = dims
+                        .iter()
+                        .rev()
+                        .map(|&d| usize::try_from(d))
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(|_| {
+                            Error::invalid_gguf(format!("tensor `{name}` is too large"))
+                        })?;
+                    let t = Tensor::new(dtype, shape, shared.clone(), offset..offset + size)
+                        .map_err(|e| Error::invalid_gguf(format!("tensor `{name}`: {e}")))?;
+                    Some(t)
+                }
+                None => None,
+            };
             tensors.push(TensorInfo {
                 name,
                 ggml_type,
                 dims,
-                // Both fit in usize: they are bounded by `bytes.len()`.
-                offset: start as usize,
-                size: size as usize,
+                offset,
+                size,
+                tensor,
             });
         }
 
@@ -413,7 +450,7 @@ impl Header {
 /// A memory-mapped GGUF file. Implements [`ModelSource`], which is how the
 /// engine loads models from it.
 pub struct GgufFile {
-    /// The whole file. Shared with every [`Tensor`] handed out, so tensors
+    /// The whole file. Shared with every [`Tensor`] in the header, so tensors
     /// point into the mapping instead of copying it.
     bytes: SharedBytes,
     header: Header,
@@ -434,7 +471,7 @@ impl GgufFile {
 
     /// Parses a GGUF file already held in memory.
     pub fn from_bytes(bytes: SharedBytes) -> Result<Self> {
-        let header = Header::parse((*bytes).as_ref())?;
+        let header = Header::parse(&bytes)?;
         Ok(GgufFile { bytes, header })
     }
 
@@ -487,17 +524,6 @@ impl GgufFile {
     fn raw(&self) -> &[u8] {
         (*self.bytes).as_ref()
     }
-
-    /// Looks up a tensor by name, whatever its type. For loading a model, use
-    /// [`ModelSource::tensor`], which only returns types the engine supports.
-    pub fn tensor_view(&self, name: &str) -> Option<TensorView<'_>> {
-        let info = self.header.tensor_info(name)?;
-        Some(TensorView {
-            ggml_type: info.ggml_type,
-            dims: &info.dims,
-            data: self.data(info),
-        })
-    }
 }
 
 impl ModelSource for GgufFile {
@@ -505,32 +531,12 @@ impl ModelSource for GgufFile {
         self.header.get(key)
     }
 
-    fn tensor(&self, name: &str) -> Result<Option<Tensor>> {
-        let Some(info) = self.header.tensor_info(name) else {
-            return Ok(None);
-        };
-        // GGUF lists dimensions innermost first; the engine wants outermost first.
-        let shape = info
-            .dims
-            .iter()
-            .rev()
-            .map(|&d| usize::try_from(d))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| Error::invalid_gguf(format!("tensor `{name}` is too large")))?;
-        let range = info.offset..info.offset + info.size;
-        Tensor::new(info.dtype()?, shape, self.bytes.clone(), range).map(Some)
+    fn tensor(&self, name: &str) -> Result<Option<&Tensor>> {
+        self.header
+            .tensor_info(name)
+            .map(TensorInfo::tensor)
+            .transpose()
     }
-}
-
-/// A borrowed view of one tensor's data inside a [`GgufFile`].
-#[derive(Debug, Clone, Copy)]
-pub struct TensorView<'a> {
-    /// Element type.
-    pub ggml_type: GgmlType,
-    /// Dimensions, innermost first.
-    pub dims: &'a [u64],
-    /// Raw little-endian bytes.
-    pub data: &'a [u8],
 }
 
 struct Reader<'a> {
@@ -619,6 +625,11 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(bytes: &[u8]) -> Result<Header> {
+        let bytes: SharedBytes = Arc::new(bytes.to_vec());
+        Header::parse(&bytes)
+    }
 
     /// Builds GGUF files in memory for tests.
     struct Builder {
@@ -723,7 +734,7 @@ mod tests {
     #[test]
     fn parses_metadata_and_tensors() {
         let bytes = sample().build();
-        let h = Header::parse(&bytes).unwrap();
+        let h = parse(&bytes).unwrap();
         assert_eq!(h.version(), 3);
         assert_eq!(h.alignment(), DEFAULT_ALIGNMENT);
         assert_eq!(
@@ -758,7 +769,7 @@ mod tests {
 
     #[test]
     fn keeps_file_order() {
-        let h = Header::parse(&sample().build()).unwrap();
+        let h = parse(&sample().build()).unwrap();
         let keys: Vec<&str> = h.metadata().iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
             keys,
@@ -778,17 +789,14 @@ mod tests {
     fn rejects_bad_magic() {
         let mut bytes = sample().build();
         bytes[0] = b'X';
-        assert!(matches!(Header::parse(&bytes), Err(Error::InvalidGguf(_))));
+        assert!(matches!(parse(&bytes), Err(Error::InvalidGguf(_))));
     }
 
     #[test]
     fn rejects_unsupported_version() {
         let mut b = sample();
         b.version = 1;
-        assert!(matches!(
-            Header::parse(&b.build()),
-            Err(Error::InvalidGguf(_))
-        ));
+        assert!(matches!(parse(&b.build()), Err(Error::InvalidGguf(_))));
     }
 
     #[test]
@@ -796,7 +804,7 @@ mod tests {
         let bytes = sample().build();
         for len in [0, 10, 40, bytes.len() - 1] {
             assert!(
-                matches!(Header::parse(&bytes[..len]), Err(Error::InvalidGguf(_))),
+                matches!(parse(&bytes[..len]), Err(Error::InvalidGguf(_))),
                 "len {len}"
             );
         }
@@ -815,7 +823,7 @@ mod tests {
         let q = h.tensor_info("q").unwrap();
         assert_eq!((q.ggml_type.name(), q.size()), ("Q4_0", 36));
         assert_eq!(h.tensor_info("k").unwrap().size(), 144);
-        assert_eq!(file.tensor_view("k").unwrap().data.len(), 144);
+        assert_eq!(file.data(h.tensor_info("k").unwrap()).len(), 144);
         let t = file.tensor("q").unwrap().unwrap();
         assert_eq!((t.dtype(), t.shape()), (TensorType::Q4_0, &[64][..]));
         // Loading a model still fails on types the engine cannot compute with.
@@ -845,16 +853,10 @@ mod tests {
     #[test]
     fn rejects_unknown_type_and_partial_blocks() {
         let unknown = Builder::new().tensor("u", &[4], 999, vec![0; 4]).build();
-        assert!(matches!(
-            Header::parse(&unknown),
-            Err(Error::InvalidGguf(_))
-        ));
+        assert!(matches!(parse(&unknown), Err(Error::InvalidGguf(_))));
         // 33 is not a whole number of 32-element Q8_0 blocks.
         let partial = Builder::new().tensor("p", &[33], 8, vec![0; 68]).build();
-        assert!(matches!(
-            Header::parse(&partial),
-            Err(Error::InvalidGguf(_))
-        ));
+        assert!(matches!(parse(&partial), Err(Error::InvalidGguf(_))));
     }
 
     #[test]
@@ -863,7 +865,7 @@ mod tests {
             .kv("k", 4, 1u32.to_le_bytes().to_vec())
             .kv("k", 4, 2u32.to_le_bytes().to_vec())
             .build();
-        assert!(matches!(Header::parse(&bytes), Err(Error::InvalidGguf(_))));
+        assert!(matches!(parse(&bytes), Err(Error::InvalidGguf(_))));
     }
 
     #[test]
@@ -871,12 +873,12 @@ mod tests {
         let bytes = Builder::new()
             .kv("s", 8, u64::MAX.to_le_bytes().to_vec())
             .build();
-        assert!(matches!(Header::parse(&bytes), Err(Error::InvalidGguf(_))));
+        assert!(matches!(parse(&bytes), Err(Error::InvalidGguf(_))));
     }
 
     #[test]
     fn require_returns_typed_values() {
-        let h = Header::parse(&sample().build()).unwrap();
+        let h = parse(&sample().build()).unwrap();
         assert_eq!(h.require_str("general.architecture").unwrap(), "qwen3");
         assert_eq!(h.require_u64("x.count").unwrap(), 28);
         assert_eq!(h.require_f32("x.eps").unwrap(), 1e-6);
@@ -887,7 +889,7 @@ mod tests {
         fn missing<T>(r: Result<T>, key: &str) -> bool {
             matches!(r, Err(Error::MissingMetadata(k)) if k == key)
         }
-        let h = Header::parse(&sample().build()).unwrap();
+        let h = parse(&sample().build()).unwrap();
         assert!(missing(h.require_u64("x.nope"), "x.nope"));
         assert!(missing(h.require_f32("x.nope"), "x.nope"));
         assert!(missing(h.require_str("x.nope"), "x.nope"));
@@ -936,14 +938,14 @@ mod tests {
                 .build()
         };
 
-        assert!(Header::parse(&with_alignment(4, 64u32.to_le_bytes().to_vec())).is_ok());
+        assert!(parse(&with_alignment(4, 64u32.to_le_bytes().to_vec())).is_ok());
         for bad in [
             with_alignment(4, 0u32.to_le_bytes().to_vec()),
             with_alignment(4, 48u32.to_le_bytes().to_vec()),
             with_alignment(5, (-32i32).to_le_bytes().to_vec()),
             with_alignment(8, str_payload("32")),
         ] {
-            assert!(matches!(Header::parse(&bad), Err(Error::InvalidGguf(_))));
+            assert!(matches!(parse(&bad), Err(Error::InvalidGguf(_))));
         }
     }
 }

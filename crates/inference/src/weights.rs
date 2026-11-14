@@ -251,7 +251,10 @@ pub trait ModelSource {
     /// A tensor, by name. `Ok(None)` if there is none;
     /// [`Error::UnsupportedTensorType`] if it is stored in a type the engine
     /// cannot compute with.
-    fn tensor(&self, name: &str) -> Result<Option<Tensor>>;
+    ///
+    /// The source owns its tensors and lends them, so a lookup builds
+    /// nothing. Clone one to keep it; that never copies the data.
+    fn tensor(&self, name: &str) -> Result<Option<&Tensor>>;
 
     /// A metadata value that must be present and convert to `T`; otherwise
     /// [`Error::MissingMetadata`].
@@ -286,7 +289,7 @@ pub trait ModelSource {
                 actual: t.shape().to_vec(),
             });
         }
-        Ok(t)
+        Ok(t.clone())
     }
 }
 
@@ -322,8 +325,8 @@ mod tests {
             self.metadata.get(key)
         }
 
-        fn tensor(&self, name: &str) -> Result<Option<Tensor>> {
-            Ok(self.tensors.get(name).cloned())
+        fn tensor(&self, name: &str) -> Result<Option<&Tensor>> {
+            Ok(self.tensors.get(name))
         }
     }
 
