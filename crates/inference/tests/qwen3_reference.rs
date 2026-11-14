@@ -34,6 +34,14 @@ fn real_model_logits_match_transformers() {
 // Qwen3-0.6B that alone moves logits (of about 20) by up to 0.63 at positions
 // 1 and later; the tolerance is about 3x that. With float activations the
 // engine matches the reference to 1e-3, so the weights are read correctly.
+//
+// TODO: check the quantised models against llama.cpp as well as
+// `transformers`. Measured once by hand on Qwen3-0.6B: llama.cpp's CPU
+// backend has the same error against `transformers` (5.0 for Q8_0 and 1.0 for
+// Q4_0 at position 0), the engine is within 0.08 of llama.cpp at position 0
+// and 0.65 after it, and llama.cpp's own scalar and AVX2 builds differ by as
+// much. With llama.cpp logits next to each `.ref.bin`, position 0 no longer
+// needs skipping and the tolerance can come from that build-to-build spread.
 const QUANTISED_TOL: f32 = 2.0;
 
 /// Compares a quantised model with its reference, from position 1 on.

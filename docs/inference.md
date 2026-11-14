@@ -253,6 +253,16 @@ pinned llama.cpp commit are in
   `hf download Qwen/Qwen3-0.6B`. Point `NERVA_QWEN3_DIR` at the output directory
   and run `cargo test -p inference --release -- --ignored`.
 
+**TODO: check against llama.cpp too.** The quantised references above come
+from `transformers`, which keeps activations in float, so they differ from the
+engine by design: on Qwen3-0.6B by about 0.6, and by up to 5.0 at position 0.
+A one-off comparison showed that llama.cpp's CPU backend has the same error
+against `transformers`, and that the engine is within 0.65 of llama.cpp, which
+is also how far llama.cpp's scalar and AVX2 builds are from each other. The
+script should write llama.cpp logits next to each `.ref.bin`, and the tests
+should check both: `transformers` for the float path, llama.cpp for the
+quantised path, with a tolerance taken from that build-to-build spread.
+
 ## Module layout
 
 All modules live in the `inference` crate. We do not add a backend trait until a
