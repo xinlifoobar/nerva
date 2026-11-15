@@ -85,11 +85,15 @@ fn run(a: &Args) -> Result<(), Box<dyn Error>> {
     let mut stdout = io::stdout().lock();
     let mut write_err = None;
     let start = Instant::now();
+    // When the first text arrives, the prompt has been run and one token
+    // sampled; splitting there separates prefill from decode speed.
+    let mut first_text = None;
     let out = Engine::new(model, tokenizer, a.ctx).generate(
         &a.prompt,
         &params,
         &mut sampler,
         |text| {
+            first_text.get_or_insert_with(Instant::now);
             // Stop generating once stdout fails (e.g. a closed pipe); the
             // error is reported after.
             match stdout
@@ -104,18 +108,27 @@ fn run(a: &Args) -> Result<(), Box<dyn Error>> {
             }
         },
     )?;
-    let secs = start.elapsed().as_secs_f64();
+    let end = Instant::now();
+    let secs = (end - start).as_secs_f64();
     if let Some(e) = write_err {
         return Err(e.into());
     }
     writeln!(stdout)?;
     eprintln!(
-        "{} prompt + {} generated tokens in {secs:.2} s ({:.2} tokens/s, prompt included in the time), stop: {:?}",
+        "{} prompt + {} generated tokens in {secs:.2} s, stop: {:?}",
         out.prompt_tokens,
         out.tokens.len(),
-        out.tokens.len() as f64 / secs,
         out.stop
     );
+    if let Some(first) = first_text {
+        let prefill = (first - start).as_secs_f64();
+        let decode = (end - first).as_secs_f64();
+        eprintln!(
+            "prefill {:.2} tokens/s, decode {:.2} tokens/s",
+            out.prompt_tokens as f64 / prefill,
+            out.tokens.len().saturating_sub(1) as f64 / decode
+        );
+    }
     Ok(())
 }
 

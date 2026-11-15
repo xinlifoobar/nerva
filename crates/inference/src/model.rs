@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::gguf::GgufFile;
@@ -157,26 +159,29 @@ impl Model {
 
             let (keys, values) = cache.layer(l, pos + 1);
             let kv_stride = c.n_kv_heads * hd;
-            for (h, (q, out)) in
-                s.q.chunks_exact(hd)
-                    .zip(s.attn.chunks_exact_mut(hd))
-                    .enumerate()
-            {
-                let kv_off = (h / group) * hd;
-                let scores = &mut s.scores[..=pos];
-                for (t, score) in scores.iter_mut().enumerate() {
-                    let k = &keys[t * kv_stride + kv_off..][..hd];
-                    *score = cpu::dot(q, k) * scale;
-                }
-                cpu::softmax(scores);
-                out.fill(0.0);
-                for (t, &p) in scores.iter().enumerate() {
-                    let v = &values[t * kv_stride + kv_off..][..hd];
-                    for (o, v) in out.iter_mut().zip(v) {
-                        *o += p * v;
+            let n_scores = s.scores.len() / c.n_heads;
+            // Heads are independent, so each runs as its own rayon task with
+            // its own slice of the scores buffer.
+            s.q.par_chunks_exact(hd)
+                .zip(s.attn.par_chunks_exact_mut(hd))
+                .zip(s.scores.par_chunks_exact_mut(n_scores))
+                .enumerate()
+                .for_each(|(h, ((q, out), scores))| {
+                    let kv_off = (h / group) * hd;
+                    let scores = &mut scores[..=pos];
+                    for (t, score) in scores.iter_mut().enumerate() {
+                        let k = &keys[t * kv_stride + kv_off..][..hd];
+                        *score = cpu::dot(q, k) * scale;
                     }
-                }
-            }
+                    cpu::softmax(scores);
+                    out.fill(0.0);
+                    for (t, &p) in scores.iter().enumerate() {
+                        let v = &values[t * kv_stride + kv_off..][..hd];
+                        for (o, v) in out.iter_mut().zip(v) {
+                            *o += p * v;
+                        }
+                    }
+                });
             self.matvec(&layer.o, &s.attn, &mut s.xn);
             add(&mut s.x, &s.xn);
 
@@ -225,7 +230,8 @@ impl Scratch {
             k: vec![0.0; kv_dim],
             v: vec![0.0; kv_dim],
             attn: vec![0.0; c.n_heads * c.head_dim],
-            scores: vec![0.0; max_positions],
+            // One row of `max_positions` scores per query head.
+            scores: vec![0.0; c.n_heads * max_positions],
             gate: vec![0.0; c.intermediate_size],
             up: vec![0.0; c.intermediate_size],
         }
