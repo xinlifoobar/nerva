@@ -1,10 +1,35 @@
-//! The internal representation (IR) every API adapter translates to and from.
+//! Chat generation types: a conversation in, a reply out.
 //!
-//! Generation is written once against these types; each HTTP API only
-//! converts its own JSON into a [`GenerateRequest`] and renders a
-//! [`GenerateResponse`] back. Value rules here are the loosest any API needs
-//! (`temperature >= 0`, `0 < top_p <= 1`, `max_tokens >= 1`); adapters apply
-//! their own, tighter ranges.
+//! This is the internal representation (IR) that callers of a chat model
+//! share, independent of any API: `inference-server` translates each HTTP
+//! API's JSON into a [`GenerateRequest`] and renders a [`GenerateResponse`]
+//! back, and the harness can use the same types for local and remote
+//! models. Value rules here are the loosest any API needs
+//! (`temperature >= 0`, `0 < top_p <= 1`, `max_tokens >= 1`); each API
+//! applies its own, tighter ranges.
+//!
+//! [`StopReason`] here is why a *reply* ended; [`crate::StopReason`] is the
+//! engine's lower-level reason in tokens.
+
+/// One turn of the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    /// Who wrote the message.
+    pub role: Role,
+    /// Text only for now.
+    pub content: String,
+}
+
+/// The author of a [`Message`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Instructions that frame the whole conversation.
+    System,
+    /// The person talking to the model.
+    User,
+    /// The model.
+    Assistant,
+}
 
 /// One generation request, independent of the API it came in through.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,27 +44,6 @@ pub struct GenerateRequest {
     pub sampling: SamplingParams,
     /// Text sequences that end generation. Not included in the output.
     pub stop: Vec<String>,
-}
-
-/// One turn of the conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Message {
-    /// Who wrote the message.
-    pub role: Role,
-    /// Text only for now. Becomes a list of content parts when images or tool
-    /// calls are added.
-    pub content: String,
-}
-
-/// The author of a [`Message`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    /// Instructions that frame the whole conversation.
-    System,
-    /// The person talking to the model.
-    User,
-    /// The model.
-    Assistant,
 }
 
 /// Sampling parameters.

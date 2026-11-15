@@ -16,8 +16,8 @@ Cargo workspace. It is in an early stage: most crates have no code yet. Read
 |---|---|---|
 | `harness-core` | `crates/harness-core` | Agent runtime: providers, events, ReAct loop, planning, session store, tool runtime, context management |
 | `harness-plugin` | `crates/harness-plugin` | Plugin API, tool registration and discovery, plugin lifecycle, official plugins |
-| `inference` | `crates/inference` | Local LLM inference: model loading, tokenizer, attention, KV cache, dense/MoE execution, sampling, scheduling |
-| `inference-server` | `crates/inference-server` | `nerva-server` binary: HTTP APIs (Messages) over a shared IR, chat template, request validation |
+| `inference` | `crates/inference` | Local LLM inference: model loading, tokenizer, chat template, attention, KV cache, dense/MoE execution, sampling, scheduling |
+| `inference-server` | `crates/inference-server` | `nerva-server` binary: HTTP APIs (Messages) over a shared IR, request validation |
 | `cli` | `crates/cli` | `nerva` binary: REPL/TUI, streaming output, session management, tool-call and plan visualization |
 | `agent-sandbox` | `crates/agent-sandbox` | Command execution, process lifecycle, filesystem isolation, timeouts, resource limits |
 
@@ -39,8 +39,9 @@ agent-sandbox  -> (no internal crates)
   harness, plugin or CLI types.
 - UI code (terminal rendering, input handling) lives only in `cli`.
 - Process spawning and OS isolation live only in `agent-sandbox`. Other crates go through it.
-- Model math and weights handling live only in `inference`. Roles, messages, chat
-  templates and HTTP live only in `inference-server`; nothing depends on it.
+- Model math, weights handling and the model's prompt format (tokenizer, chat
+  template) live only in `inference`. API formats and HTTP live only in
+  `inference-server`; nothing depends on it.
 - Do not add a new crate, or move responsibilities between crates, unless the task
   explicitly asks for it. If you think a boundary is wrong, say so instead of changing it.
 

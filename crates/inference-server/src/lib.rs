@@ -1,10 +1,11 @@
 //! HTTP server for the Nerva inference engine.
 //!
 //! Serves one loaded model through the Messages API (`POST /v1/messages`),
-//! non-streaming and text only. The request is translated to an internal
-//! representation ([`ir`]), rendered with the model's own Jinja chat
-//! template ([`ChatTemplate`]) and run by a [`Generator`]; the API adapter only converts
-//! JSON to and from the IR, so more APIs can share the generation path. See
+//! non-streaming and text only. The request is translated to the engine's
+//! API-independent chat types ([`inference::chat`]), rendered with the
+//! model's own Jinja chat template ([`inference::ChatTemplate`]) and run by
+//! a [`Generator`]; the API adapter only converts JSON to and from those
+//! types, so more APIs can share the generation path. See
 //! `docs/inference-server.md` for the design and the milestones still to
 //! come (streaming, Chat Completions).
 //!
@@ -12,13 +13,13 @@
 //! use std::sync::Arc;
 //!
 //! use inference::gguf::GgufFile;
-//! use inference::{Model, Tokenizer};
-//! use inference_server::{AppState, ChatTemplate, Generator, router};
+//! use inference::{ChatTemplate, Model, Tokenizer};
+//! use inference_server::{AppState, Generator, router};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let gguf = GgufFile::open("Qwen3-0.6B.gguf")?;
 //! let tokenizer = Arc::new(Tokenizer::from_file("tokenizer.json")?);
-//! let template = ChatTemplate::from_gguf(&gguf, &tokenizer, None)?;
+//! let template = ChatTemplate::from_source(&gguf, &tokenizer, None)?;
 //! let model = Arc::new(Model::from_source(&gguf)?);
 //! let state = Arc::new(AppState {
 //!     model_name: "Qwen3-0.6B".into(),
@@ -37,13 +38,10 @@ use axum::routing::post;
 
 pub mod error;
 pub mod generate;
-pub mod ir;
 mod messages;
-pub mod template;
 
-pub use error::{GenerateError, TemplateError};
+pub use error::GenerateError;
 pub use generate::Generator;
-pub use template::ChatTemplate;
 
 /// What every request handler shares.
 pub struct AppState {
