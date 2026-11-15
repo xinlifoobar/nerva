@@ -1,8 +1,9 @@
 # Inference server design
 
-> **Status:** design only. Nothing in this document is implemented yet. The
-> first code is milestone S0 in the `inference` crate; the `inference-server`
-> crate is created in S1. See [Milestones](#milestones).
+> **Status:** S0 and S1 are implemented: the `inference` crate generates text,
+> and `inference-server` serves `POST /v1/messages` without streaming.
+> Streaming (S2) and Chat Completions (S3) are next. See
+> [Milestones](#milestones).
 
 This document describes `inference-server`: an HTTP service that exposes the
 local [`inference`](inference.md) engine through two widely used LLM APIs, the
@@ -69,11 +70,9 @@ How work is split between the two crates:
 | Concern | Crate | Why |
 |---|---|---|
 | Tokenizer, sampler, generate loop, stop token ids | `inference` | Already planned there (`tokenizer`, `sampler`, `engine` in [inference.md](inference.md#module-layout)). Token in, token out |
-| IR, chat template, API adapters, HTTP | `inference-server` | They are about roles and messages, which `inference` deliberately knows nothing about |
-
-If `harness-core` providers later need the IR (for example to call a remote
-Messages API), the IR types move down into the lowest crate that needs them,
-following architecture rule 5. Not before.
+| Chat template | `inference` (`chat_template`) | The prompt format is part of the model, like its tokenizer, and stored in the same file |
+| IR: `Message`, `Role`, `GenerateRequest`, `GenerateResponse`, `StopReason`, `Usage` | `inference` (`chat`) | Not tied to any API. `harness-core` uses the same types for local and remote models, and it depends on `inference` already, so no extra crate is needed |
+| API adapters, HTTP, stop-sequence matching, the request lock | `inference-server` | They are about serving one API request: field names, value ranges, status codes |
 
 ## Request flow
 
@@ -82,7 +81,7 @@ HTTP JSON
   │  adapter: messages (S1) | chat (S3)   parse + validate
   ▼
 IR GenerateRequest
-  │  chat template (Qwen3 ChatML)
+  │  chat template (the model's Jinja template)
   ▼
 prompt text ──tokenizer──► token ids
   │  inference engine: prefill, decode, sample, stop
@@ -101,7 +100,8 @@ the IR is shared.
 
 ## IR
 
-A sketch of the types. Names may change in S1, but the shape should not.
+The types live in `inference::chat`. `StopReason` there is why a reply
+ended, not the engine's lower-level `inference::StopReason` in tokens.
 
 ```rust
 /// One generation request, independent of the API it came in through.
@@ -136,7 +136,8 @@ pub struct SamplingParams {
 }
 
 pub struct GenerateResponse {
-    pub content: String,
+    /// The reply, with `role: Assistant`.
+    pub message: Message,
     pub stop_reason: StopReason,
     pub usage: Usage,
 }
@@ -255,15 +256,23 @@ Validation rules:
   `user`.
 - If the last message is `assistant`, its text is a prefill: generation
   continues from it, and the response contains only the new text. This is part
-  of the Messages API and costs nothing extra in the template.
+  of the Messages API. Like the real API, a prefill cannot end in whitespace.
 - `max_tokens >= 1`, `temperature` ∈ [0, 1], `top_p` ∈ (0, 1].
 - Content is a string or a list of `text` blocks. Other block types are
   rejected.
 
 ## Chat template
 
-The model expects its own prompt format. v1 renders Qwen3's ChatML format by
-hand, in non-thinking mode, so that output is plain text:
+The model expects its own prompt format, which it ships as a Jinja template
+written for Hugging Face `transformers`. `inference::ChatTemplate` reads it from
+the metadata key `tokenizer.chat_template` (`nerva-server --chat-template`
+gives a file instead) and renders it with `minijinja`, set up
+the way `transformers` sets up Jinja: `trim_blocks` and `lstrip_blocks`, Python
+string methods (`strip`, `split`, `startswith`, ...), loop controls, `tojson`
+and `raise_exception`. The template gets `messages` (`role` and `content`),
+`add_generation_prompt`, `bos_token`, `eos_token` (texts of the GGUF's BOS and
+EOS ids) and `enable_thinking=false`, so Qwen3 answers in plain text. For
+Qwen3 the prompt is:
 
 ```text
 <|im_start|>system
@@ -277,15 +286,18 @@ Name three primes.<|im_end|>
 
 ```
 
-- The empty `<think>` block is what Qwen3's own template inserts when thinking
-  is disabled. Mapping thinking output to Messages `thinking` blocks is later
+- The empty `<think>` block is what Qwen3's template writes when thinking is
+  disabled. Mapping thinking output to Messages `thinking` blocks is later
   work.
+- An assistant prefill is handled like `transformers`' `continue_final_message`:
+  the conversation is rendered with the prefill as the last message and cut
+  right after its (whitespace-trimmed) text.
+- A model file without `tokenizer.chat_template` is refused at startup unless
+  `--chat-template` is given. The
+  template is compiled at startup, so syntax errors show then too; an error
+  the template raises for a conversation is a 400.
 - Generation stops at `<|im_end|>` or `<|endoftext|>` (`StopReason::EndTurn`).
   Their ids come from the tokenizer, not hard-coded numbers.
-- We do not evaluate the Jinja template stored in GGUF metadata or
-  `tokenizer_config.json`. One hand-written template for the one supported
-  model family is simpler and testable. A template engine is added when a
-  second model family needs one.
 
 ## Inference-side work
 
@@ -325,6 +337,7 @@ added with streaming.
 | `tokio` | `inference-server` | Async runtime for the HTTP server |
 | `axum` | `inference-server` | HTTP routing and JSON extraction; small and built on `tokio`/`hyper` |
 | `serde`, `serde_json` | `inference-server` | API request and response types |
+| `minijinja`, `minijinja-contrib` | `inference` | Render the model's Jinja chat template; `contrib` adds the Python string methods Hugging Face templates call |
 
 All are added to `[workspace.dependencies]` in the PR that first uses them.
 
@@ -336,8 +349,10 @@ CI):
 - **Adapters**: JSON → IR for valid requests; every validation rule and
   unsupported field produces the right error; IR → JSON matches the API's
   response shape.
-- **Template**: golden strings for system / no system / multi-turn /
-  assistant prefill.
+- **Template** (in `inference`): Qwen3's real template (copied into
+  `crates/inference/tests/`) gives golden strings for system / no
+  system / multi-turn / assistant prefill; a small template in another style
+  checks `bos_token`, `raise_exception` and whitespace control.
 - **Sampler**: same seed gives same tokens; temperature 0 equals argmax; a
   very small `top_p` equals argmax; probabilities outside the nucleus are never
   picked.
@@ -353,7 +368,7 @@ Each milestone lands as a series of small PRs.
 | Milestone | Crate | Scope | Done when |
 |---|---|---|---|
 | **S0: generation in `inference`** | `inference` | `tokenizer` (wrap `tokenizers`, load `tokenizer.json`); `sampler` (greedy, temperature, top-p, seeded RNG); `engine` (prefill + decode loop, `max_tokens`, stop token ids, per-token callback) | Sampler is deterministic with a seed, temperature 0 = argmax, tiny `top_p` = argmax; the engine runs on the tiny fixture model in CI; an ignored test generates text with a real Qwen3-0.6B |
-| **S1: Messages API, non-streaming** | `inference-server` (new) | Crate and `nerva-server` binary; IR types; Qwen3 ChatML template (non-thinking); `POST /v1/messages` with `model`, `system`, `messages`, `max_tokens`, `temperature`, `top_p`, `stop_sequences`; Messages error format; unsupported fields return 400 | Adapter, IR and template tests pass; `curl` against a local Qwen3-0.6B returns a valid Messages response with the right `stop_reason` and `usage`; AGENTS.md and architecture.md updated for the new crate |
+| **S1: Messages API, non-streaming** | `inference-server` (new) | Crate and `nerva-server` binary; IR types; the model's Jinja chat template (non-thinking); `POST /v1/messages` with `model`, `system`, `messages`, `max_tokens`, `temperature`, `top_p`, `stop_sequences`; Messages error format; unsupported fields return 400 | Adapter, IR and template tests pass; `curl` against a local Qwen3-0.6B returns a valid Messages response with the right `stop_reason` and `usage`; AGENTS.md and architecture.md updated for the new crate |
 | **S2: Messages streaming** | `inference-server` | `stream: true` over SSE (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`); incremental detokenization from the engine callback; cancel on client disconnect | Streamed text concatenates to the non-streamed result at temperature 0; the event sequence matches the Messages API |
 | **S3: Chat Completions** | `inference-server` | `POST /v1/chat/completions` adapter onto the same IR, non-streaming and streaming (`chat.completion.chunk`) | The same conversation through both endpoints yields identical tokens at temperature 0; field mapping tests pass |
 | **Later** | — | Tool use, thinking blocks, image content, `top_k`, multiple loaded models, authentication | Scheduled when there is a need |

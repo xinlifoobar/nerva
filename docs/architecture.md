@@ -38,17 +38,18 @@ tools that ship with Nerva. It builds on `harness-core` and does not change its 
 ### `inference`
 
 A Rust LLM inference engine for local models, both dense and Mixture-of-Experts.
-Expected to cover model loading, tokenization, attention, KV cache, MoE expert
-execution, sampling and request scheduling. It knows nothing about agents, tools
-or sessions: it takes token input and produces token output.
+Expected to cover model loading, tokenization, chat templates, attention, KV
+cache, MoE expert execution, sampling and request scheduling. It knows nothing
+about agents, tools or sessions: it turns a conversation into a prompt with the
+model's own template, and token input into token output.
 See [inference.md](inference.md) for the design of the first version.
 
-### `inference-server` (planned)
+### `inference-server`
 
-An HTTP server that exposes `inference` through the Messages and Chat
-Completions APIs, both translated to one internal representation. It depends
-only on `inference` and holds no agent logic. The crate does not exist yet.
-See [inference-server.md](inference-server.md) for the design.
+An HTTP server (binary `nerva-server`) that exposes `inference` through the
+Messages API, and later the Chat Completions API, both translated to one
+internal representation. It depends only on `inference` and holds no agent
+logic. See [inference-server.md](inference-server.md) for the design.
 
 ### `cli`
 
@@ -66,22 +67,23 @@ is given.
 ## Dependency direction
 
 ```text
-                 ┌──────────────────┐
-                 │       cli        │  (binary: nerva)
-                 └───┬──────────┬───┘
-                     │          │
-                     ▼          │
-           ┌──────────────────┐ │
-           │  harness-plugin  │ │
-           └────────┬─────────┘ │
-                    ▼           ▼
-                 ┌──────────────────┐
-                 │   harness-core   │
-                 └───┬──────────┬───┘
-                     ▼          ▼
-           ┌───────────┐  ┌───────────────┐
-           │ inference │  │ agent-sandbox │
-           └───────────┘  └───────────────┘
+                 ┌──────────────────┐   ┌──────────────────┐
+                 │       cli        │   │ inference-server │  (binary: nerva-server)
+                 └───┬──────────┬───┘   └────────┬─────────┘
+   (binary: nerva)   │          │                │
+                     ▼          │                │
+           ┌──────────────────┐ │                │
+           │  harness-plugin  │ │                │
+           └────────┬─────────┘ │                │
+                    ▼           ▼                │
+                 ┌──────────────────┐            │
+                 │   harness-core   │            │
+                 └───┬──────────┬───┘            │
+                     ▼          ▼                │
+           ┌───────────┐  ┌───────────────┐      │
+           │ inference │  │ agent-sandbox │      │
+           └─────▲─────┘  └───────────────┘      │
+                 └───────────────────────────────┘
 ```
 
 Rules:
@@ -90,7 +92,7 @@ Rules:
 2. `inference` and `agent-sandbox` are leaves: they depend on no other Nerva crate.
 3. `cli` depends only on the harness crates. It reaches inference and the sandbox
    through `harness-core`.
-4. `inference-server` (planned) depends only on `inference`, and nothing depends on it.
+4. `inference-server` depends only on `inference`, and nothing depends on it.
 5. Shared types live in the lowest crate that needs them. No catch-all "common" crate
    is created ahead of time.
 
@@ -99,6 +101,8 @@ only when code actually needs them.
 
 ## Current state
 
-`inference` loads Qwen3 dense models from GGUF and runs them on the CPU (milestone
-M0 in [inference.md](inference.md#milestones)). The other crates are still bootstrap
+`inference` loads Qwen3 dense models from GGUF and generates text with them on
+the CPU (see [inference.md](inference.md#milestones)). `inference-server` serves
+it over the non-streaming Messages API (milestone S1 in
+[inference-server.md](inference-server.md#milestones)). The other crates are still bootstrap
 only: a minimal entry point (`lib.rs` with crate docs, or `main.rs` for `cli`). See the [README roadmap](../README.md#roadmap) for the planned order of work.
