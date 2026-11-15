@@ -52,6 +52,10 @@ pub enum Error {
     InvalidSamplerParams(String),
     /// The prompt encodes to no tokens, so there is nothing to continue.
     EmptyPrompt,
+    /// A chat template does not compile or cannot render a conversation,
+    /// for example because it raised an exception about the message order.
+    /// `minijinja`'s error is kept only as its message, like the tokenizer's.
+    ChatTemplate(String),
 }
 
 impl Error {
@@ -97,6 +101,7 @@ impl fmt::Display for Error {
             Error::Tokenizer(msg) => write!(f, "tokenizer error: {msg}"),
             Error::InvalidSamplerParams(msg) => write!(f, "invalid sampler parameters: {msg}"),
             Error::EmptyPrompt => write!(f, "the prompt is empty"),
+            Error::ChatTemplate(msg) => write!(f, "chat template: {msg}"),
         }
     }
 }

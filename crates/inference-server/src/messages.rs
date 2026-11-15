@@ -18,7 +18,9 @@ use serde_json::Value;
 
 use crate::AppState;
 use crate::error::GenerateError;
-use crate::ir::{GenerateRequest, GenerateResponse, Message, Role, SamplingParams, StopReason};
+use inference::chat::{
+    GenerateRequest, GenerateResponse, Message, Role, SamplingParams, StopReason,
+};
 
 /// Handles `POST /v1/messages`.
 ///
@@ -334,7 +336,7 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::Usage;
+    use inference::chat::Usage;
     use serde_json::json;
 
     const MODEL: &str = "Qwen3-0.6B";

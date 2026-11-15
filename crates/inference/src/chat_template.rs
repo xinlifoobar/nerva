@@ -1,23 +1,24 @@
 //! Renders a conversation with the model's own chat template.
 //!
-//! Models ship their prompt format as a Jinja template, written for Hugging
-//! Face `transformers` (`tokenizer.chat_template` in GGUF metadata). It is
+//! The prompt format is part of the model, like its tokenizer: models ship
+//! it as a Jinja template, written for Hugging Face `transformers`
+//! (`tokenizer.chat_template` in GGUF metadata). It is
 //! rendered with `minijinja`, set up the way `transformers` sets up Jinja:
 //! `trim_blocks` and `lstrip_blocks` on, Python string methods available,
 //! loop controls and `tojson`, and a `raise_exception` function.
 
 use std::fmt;
 
-use inference::Tokenizer;
-use inference::gguf::GgufFile;
 use minijinja::syntax::SyntaxConfig;
 use minijinja::{Environment, ErrorKind, Value, context};
 
-use crate::error::TemplateError;
-use crate::ir::{Message, Role};
+use crate::chat::{Message, Role};
+use crate::error::{Error, Result};
+use crate::tokenizer::Tokenizer;
+use crate::weights::ModelSource;
 
 const NAME: &str = "chat";
-const GGUF_KEY: &str = "tokenizer.chat_template";
+const METADATA_KEY: &str = "tokenizer.chat_template";
 
 /// A compiled chat template.
 pub struct ChatTemplate {
@@ -33,19 +34,24 @@ impl ChatTemplate {
         source: impl Into<String>,
         bos_token: impl Into<String>,
         eos_token: impl Into<String>,
-    ) -> Result<Self, TemplateError> {
+    ) -> Result<Self> {
         let mut env = Environment::new();
         env.set_syntax(
             SyntaxConfig::builder()
                 .trim_blocks(true)
                 .lstrip_blocks(true)
-                .build()?,
+                .build()
+                .map_err(template_error)?,
         );
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        env.add_function("raise_exception", |msg: String| -> Result<String, _> {
-            Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
-        });
-        env.add_template_owned(NAME, source.into())?;
+        env.add_function(
+            "raise_exception",
+            |msg: String| -> std::result::Result<String, _> {
+                Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
+            },
+        );
+        env.add_template_owned(NAME, source.into())
+            .map_err(template_error)?;
         Ok(ChatTemplate {
             env,
             bos_token: bos_token.into(),
@@ -53,24 +59,21 @@ impl ChatTemplate {
         })
     }
 
-    /// Uses the template in a GGUF file's metadata, or `source` instead if
-    /// given (for a model file without one, or to try another format). The
-    /// BOS and EOS token ids in the metadata are turned into text with
-    /// `tokenizer`; a missing one is passed to the template as an empty
-    /// string.
-    pub fn from_gguf(
-        gguf: &GgufFile,
+    /// Uses the template in a model's metadata, or `source` instead if given
+    /// (for a model file without one, or to try another format). The BOS and
+    /// EOS token ids in the metadata are turned into text with `tokenizer`;
+    /// a missing one is passed to the template as an empty string.
+    pub fn from_source(
+        src: &impl ModelSource,
         tokenizer: &Tokenizer,
         source: Option<&str>,
-    ) -> Result<Self, TemplateError> {
+    ) -> Result<Self> {
         let source = match source {
             Some(s) => s,
-            None => gguf
-                .require_str(GGUF_KEY)
-                .map_err(|_| TemplateError(format!("the model file has no `{GGUF_KEY}` string")))?,
+            None => src.require::<&str>(METADATA_KEY)?,
         };
         let token = |key: &str| {
-            gguf.require_u64(key)
+            src.require::<u64>(key)
                 .ok()
                 .and_then(|id| u32::try_from(id).ok())
                 .and_then(|id| tokenizer.decode(&[id]).ok())
@@ -92,7 +95,7 @@ impl ChatTemplate {
     /// with it and cut right after its text, so generation continues it.
     /// This is what `transformers` does for `continue_final_message`,
     /// including stripping the prefill's surrounding whitespace.
-    pub fn render(&self, messages: &[Message]) -> Result<String, TemplateError> {
+    pub fn render(&self, messages: &[Message]) -> Result<String> {
         let prefill = match messages.last() {
             Some(m) if m.role == Role::Assistant && !m.content.trim().is_empty() => {
                 Some(m.content.trim())
@@ -119,18 +122,24 @@ impl ChatTemplate {
                 context! { role => role, content => &m.content }
             })
             .collect();
-        let rendered = self.env.get_template(NAME)?.render(context! {
-            messages => template_messages,
-            add_generation_prompt => prefill.is_none(),
-            enable_thinking => false,
-            bos_token => &self.bos_token,
-            eos_token => &self.eos_token,
-        })?;
+        let rendered = self
+            .env
+            .get_template(NAME)
+            .and_then(|t| {
+                t.render(context! {
+                    messages => template_messages,
+                    add_generation_prompt => prefill.is_none(),
+                    enable_thinking => false,
+                    bos_token => &self.bos_token,
+                    eos_token => &self.eos_token,
+                })
+            })
+            .map_err(template_error)?;
         match prefill {
             None => Ok(rendered),
             Some(text) => {
                 let end = rendered.rfind(text).ok_or_else(|| {
-                    TemplateError(
+                    Error::ChatTemplate(
                         "the rendered prompt does not contain the assistant prefill".into(),
                     )
                 })? + text.len();
@@ -138,6 +147,12 @@ impl ChatTemplate {
             }
         }
     }
+}
+
+/// Keeps `minijinja`'s error type out of this crate's API, as its message.
+fn template_error(e: minijinja::Error) -> Error {
+    // The alternate form includes the template line that failed.
+    Error::ChatTemplate(format!("{e:#}"))
 }
 
 impl fmt::Debug for ChatTemplate {
@@ -152,6 +167,8 @@ impl fmt::Debug for ChatTemplate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gguf::GgufFile;
+    use crate::tokenizer::tests::tokenizer;
 
     /// Qwen3-0.6B's `chat_template`, copied verbatim from its
     /// `tokenizer_config.json` (the same text is in its GGUF metadata).
@@ -259,27 +276,19 @@ mod tests {
     }
 
     #[test]
-    fn missing_template_in_gguf() {
+    fn missing_template_in_metadata() {
         let gguf = GgufFile::open(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../inference/tests/fixtures/qwen3-tiny.gguf"
+            "/tests/fixtures/qwen3-tiny.gguf"
         ))
         .unwrap();
-        let tok = inference::Tokenizer::from_bytes(TINY_TOKENIZER.as_bytes()).unwrap();
-        let e = ChatTemplate::from_gguf(&gguf, &tok, None).unwrap_err();
-        assert!(e.to_string().contains(GGUF_KEY), "{e}");
+        let tok = tokenizer();
+        let e = ChatTemplate::from_source(&gguf, &tok, None).unwrap_err();
+        assert!(e.to_string().contains(METADATA_KEY), "{e}");
         // A given template is used instead; the tiny model has no BOS or
         // EOS ids, so those are empty.
-        let t =
-            ChatTemplate::from_gguf(&gguf, &tok, Some("[{{ bos_token }}{{ eos_token }}]")).unwrap();
+        let t = ChatTemplate::from_source(&gguf, &tok, Some("[{{ bos_token }}{{ eos_token }}]"))
+            .unwrap();
         assert_eq!(t.render(&[]).unwrap(), "[]");
     }
-
-    const TINY_TOKENIZER: &str = r#"{"version": "1.0", "truncation": null, "padding": null,
-        "added_tokens": [], "normalizer": null, "pre_tokenizer": null,
-        "post_processor": null, "decoder": null,
-        "model": {"type": "BPE", "dropout": null, "unk_token": null,
-                  "continuing_subword_prefix": null, "end_of_word_suffix": null,
-                  "fuse_unk": false, "byte_fallback": false,
-                  "vocab": {"a": 0}, "merges": []}}"#;
 }
