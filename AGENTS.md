@@ -17,6 +17,7 @@ Cargo workspace. It is in an early stage: most crates have no code yet. Read
 | `harness-core` | `crates/harness-core` | Agent runtime: providers, events, ReAct loop, planning, session store, tool runtime, context management |
 | `harness-plugin` | `crates/harness-plugin` | Plugin API, tool registration and discovery, plugin lifecycle, official plugins |
 | `inference` | `crates/inference` | Local LLM inference: model loading, tokenizer, attention, KV cache, dense/MoE execution, sampling, scheduling |
+| `inference-server` | `crates/inference-server` | `nerva-server` binary: HTTP APIs (Messages) over a shared IR, chat template, request validation |
 | `cli` | `crates/cli` | `nerva` binary: REPL/TUI, streaming output, session management, tool-call and plan visualization |
 | `agent-sandbox` | `crates/agent-sandbox` | Command execution, process lifecycle, filesystem isolation, timeouts, resource limits |
 
@@ -28,6 +29,7 @@ Allowed dependency direction (arrows point at dependencies):
 cli            -> harness-plugin, harness-core
 harness-plugin -> harness-core
 harness-core   -> inference, agent-sandbox
+inference-server -> inference
 inference      -> (no internal crates)
 agent-sandbox  -> (no internal crates)
 ```
@@ -37,7 +39,8 @@ agent-sandbox  -> (no internal crates)
   harness, plugin or CLI types.
 - UI code (terminal rendering, input handling) lives only in `cli`.
 - Process spawning and OS isolation live only in `agent-sandbox`. Other crates go through it.
-- Model math and weights handling live only in `inference`.
+- Model math and weights handling live only in `inference`. Roles, messages, chat
+  templates and HTTP live only in `inference-server`; nothing depends on it.
 - Do not add a new crate, or move responsibilities between crates, unless the task
   explicitly asks for it. If you think a boundary is wrong, say so instead of changing it.
 
@@ -88,7 +91,9 @@ Run a single crate with `-p <crate>`, for example `cargo test -p harness-core`.
 The CLI runs with `cargo run -p cli`. The GGUF inspector runs with
 `cargo run -p inference --bin gguf-dump -- <file.gguf> [kv|tensors|hex <tensor>|blocks <tensor>]`,
 and text generation with
-`cargo run --release -p inference --bin generate -- <file.gguf> <tokenizer.json> <prompt>`.
+`cargo run --release -p inference --bin generate -- <file.gguf> <tokenizer.json> <prompt>`,
+and the Messages API server with
+`cargo run --release -p inference-server -- <file.gguf> [--tokenizer FILE] [--chat-template FILE] [--name NAME] [--ctx N] [--addr ADDR]`.
 
 ## Python
 
