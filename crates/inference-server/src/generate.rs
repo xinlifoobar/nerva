@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use inference::{ChatTemplate, Engine, GenerateParams, Model, Sampler, Tokenizer};
 
 use crate::error::GenerateError;
-use crate::ir::{GenerateRequest, GenerateResponse, Message, Role, StopReason, Usage};
+use inference::chat::{GenerateRequest, GenerateResponse, Message, Role, StopReason, Usage};
 
 /// Tokens that end a Qwen3 reply or document.
 const STOP_TOKENS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];

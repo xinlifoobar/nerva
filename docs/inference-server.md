@@ -70,12 +70,9 @@ How work is split between the two crates:
 | Concern | Crate | Why |
 |---|---|---|
 | Tokenizer, sampler, generate loop, stop token ids | `inference` | Already planned there (`tokenizer`, `sampler`, `engine` in [inference.md](inference.md#module-layout)). Token in, token out |
-| Chat template, and the `Message` and `Role` it renders | `inference` | The prompt format is part of the model, like its tokenizer, and stored in the same file. `harness-core` needs it too when it runs a local model, without depending on the server |
-| IR requests and responses, API adapters, HTTP | `inference-server` | They are about one API request: sampling parameters, stop sequences, usage, status codes |
-
-If `harness-core` providers later need the IR (for example to call a remote
-Messages API), the IR types move down into the lowest crate that needs them,
-following architecture rule 5. Not before.
+| Chat template | `inference` (`chat_template`) | The prompt format is part of the model, like its tokenizer, and stored in the same file |
+| IR: `Message`, `Role`, `GenerateRequest`, `GenerateResponse`, `StopReason`, `Usage` | `inference` (`chat`) | Not tied to any API. `harness-core` uses the same types for local and remote models, and it depends on `inference` already, so no extra crate is needed |
+| API adapters, HTTP, stop-sequence matching, the request lock | `inference-server` | They are about serving one API request: field names, value ranges, status codes |
 
 ## Request flow
 
@@ -103,7 +100,8 @@ the IR is shared.
 
 ## IR
 
-A sketch of the types. Names may change in S1, but the shape should not.
+The types live in `inference::chat`. `StopReason` there is why a reply
+ended, not the engine's lower-level `inference::StopReason` in tokens.
 
 ```rust
 /// One generation request, independent of the API it came in through.

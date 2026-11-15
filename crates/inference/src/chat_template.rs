@@ -12,32 +12,13 @@ use std::fmt;
 use minijinja::syntax::SyntaxConfig;
 use minijinja::{Environment, ErrorKind, Value, context};
 
+use crate::chat::{Message, Role};
 use crate::error::{Error, Result};
 use crate::tokenizer::Tokenizer;
 use crate::weights::ModelSource;
 
 const NAME: &str = "chat";
 const METADATA_KEY: &str = "tokenizer.chat_template";
-
-/// One turn of the conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Message {
-    /// Who wrote the message.
-    pub role: Role,
-    /// Text only for now.
-    pub content: String,
-}
-
-/// The author of a [`Message`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    /// Instructions that frame the whole conversation.
-    System,
-    /// The person talking to the model.
-    User,
-    /// The model.
-    Assistant,
-}
 
 /// A compiled chat template.
 pub struct ChatTemplate {
