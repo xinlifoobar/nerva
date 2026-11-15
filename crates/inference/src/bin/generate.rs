@@ -22,6 +22,7 @@ options:
   --top-p P         nucleus sampling mass, in (0, 1] (default 1)
   --seed S          random seed for sampling (default 0)
   --ctx N           context length in tokens, prompt included (default 2048)
+  --threads N       compute threads (default: half the logical CPUs)
 
 Generation also stops at <|im_end|> or <|endoftext|>.";
 
@@ -38,6 +39,7 @@ struct Args {
     top_p: f32,
     seed: u64,
     ctx: usize,
+    threads: Option<usize>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -53,6 +55,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         top_p: 1.0,
         seed: 0,
         ctx: 2048,
+        threads: None,
     };
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
@@ -64,13 +67,29 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--top-p" => a.top_p = value.parse().map_err(|_| bad())?,
             "--seed" => a.seed = value.parse().map_err(|_| bad())?,
             "--ctx" => a.ctx = value.parse().map_err(|_| bad())?,
+            "--threads" => match value.parse() {
+                Ok(n) if n > 0 => a.threads = Some(n),
+                _ => return Err(bad()),
+            },
             _ => return Err(format!("unknown option {flag}")),
         }
     }
     Ok(a)
 }
 
+/// Half the logical CPUs. Decode is limited by memory bandwidth, which a few
+/// cores saturate; beyond that, each extra thread adds synchronisation cost,
+/// and on hybrid CPUs the slower efficiency cores hold up every parallel
+/// step. On a 22-thread Core Ultra this lands in the measured best range
+/// (8 to 12 threads), while all 22 threads were about 25% slower.
+fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
+}
+
 fn run(a: &Args) -> Result<(), Box<dyn Error>> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(a.threads.unwrap_or_else(default_threads))
+        .build_global()?;
     let model = Arc::new(Model::load(&a.model)?);
     let tokenizer = Arc::new(Tokenizer::from_file(&a.tokenizer)?);
     let mut sampler = Sampler::new(a.temperature, a.top_p, a.seed)?;
@@ -182,10 +201,12 @@ mod tests {
             "42",
             "--ctx",
             "64",
+            "--threads",
+            "3",
         ]))
         .unwrap();
         assert_eq!((a.max_tokens, a.temperature, a.top_p), (5, 0.7, 0.9));
-        assert_eq!((a.seed, a.ctx), (42, 64));
+        assert_eq!((a.seed, a.ctx, a.threads), (42, 64, Some(3)));
     }
 
     #[test]
@@ -195,6 +216,7 @@ mod tests {
             &["m.gguf", "t.json", "Hi", "--seed"],
             &["m.gguf", "t.json", "Hi", "--seed", "x"],
             &["m.gguf", "t.json", "Hi", "--bogus", "1"],
+            &["m.gguf", "t.json", "Hi", "--threads", "0"],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
         }

@@ -321,8 +321,11 @@ Windows is a first-class target, alongside Linux.
 - **CPU kernels use `std::arch`.** The main hot path is a 4-bit dot product.
   Today it has AVX2+FMA+F16C (picked at run time, with a scalar fallback) and NEON
   versions; AVX-512 and AVX-VNNI are later work. On CPUs with performance and
-  efficiency cores, compute threads should run on performance cores; rayon's
-  pool does not do this yet.
+  efficiency cores, compute threads should run on performance cores. Kernels
+  run on whichever rayon pool the caller sets up, and `generate` defaults to
+  half the logical CPUs (`--threads` overrides it): on a 22-thread Core Ultra,
+  decode was fastest with 8 to 12 threads and about 25% slower with all 22.
+  Pinning threads to performance cores is later work.
 - **SSD tier (M5).** Windows has no `io_uring`. Use unbuffered positioned reads
   (`FILE_FLAG_NO_BUFFERING`) on a thread pool, or the Windows 11 I/O ring API.
   Until then the OS page cache is the RAM tier, and `PrefetchVirtualMemory`
