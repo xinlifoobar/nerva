@@ -1,12 +1,20 @@
-//! Reference CPU kernels.
+//! CPU kernels.
 //!
-//! These are straightforward scalar loops computing in `f32`. They define the
-//! numerics that faster kernels are tested against, so clarity wins over speed
-//! here.
+//! The scalar loops here compute in `f32` and define the numerics that the
+//! SIMD kernels in [`simd`] are tested against, so clarity wins over speed in
+//! them. [`matvec`] and [`dot`] use the SIMD kernels where the CPU has them,
+//! and `matvec` splits its rows across rayon's thread pool.
+
+mod simd;
 
 use half::{bf16, f16};
+use rayon::prelude::*;
 
 use crate::weights::TensorType;
+
+/// Rows of a [`matvec`] per rayon task: enough work per task to hide the
+/// scheduling cost, small enough to balance across cores.
+const ROWS_PER_TASK: usize = 16;
 
 /// Elements per quantised block, for both `Q8_0` and `Q4_0`.
 const QK: usize = 32;
@@ -118,6 +126,8 @@ pub fn quantize_q8_0(x: &[f32], out: &mut [u8]) {
 /// block's dot product is computed in integers, as llama.cpp's CPU backend
 /// does. That keeps our numerics comparable with llama.cpp's.
 ///
+/// Rows are computed in parallel on rayon's global thread pool.
+///
 /// # Panics
 ///
 /// If `w` is too short for the given shape, or `x.len()` is not a whole
@@ -127,36 +137,73 @@ pub fn matvec(dtype: TensorType, w: &[u8], x: &[f32], out: &mut [f32]) {
         .bytes_for(x.len())
         .expect("row length must be a whole number of blocks");
     assert!(w.len() >= row_bytes * out.len(), "weight too small");
-    let rows = out.iter_mut().zip(w.chunks_exact(row_bytes));
+    let w = &w[..row_bytes * out.len()];
+    let tasks = out
+        .par_chunks_mut(ROWS_PER_TASK)
+        .zip(w.par_chunks(ROWS_PER_TASK * row_bytes));
     match dtype {
         TensorType::F32 | TensorType::F16 | TensorType::BF16 => {
-            let mut row = vec![0.0f32; x.len()];
-            for (o, wr) in rows {
-                decode(dtype, wr, &mut row);
-                *o = dot(&row, x);
-            }
+            tasks.for_each_init(
+                || vec![0.0f32; x.len()],
+                |row, (out, w)| {
+                    for (o, wr) in out.iter_mut().zip(w.chunks_exact(row_bytes)) {
+                        decode(dtype, wr, row);
+                        *o = dot(row, x);
+                    }
+                },
+            );
         }
         TensorType::Q8_0 | TensorType::Q4_0 => {
             let mut xq = vec![0u8; x.len() / QK * Q8_0_BYTES];
             quantize_q8_0(x, &mut xq);
-            for (o, wr) in rows {
-                let blocks = wr.chunks_exact(dtype.block_bytes());
-                let mut sum = 0.0f32;
-                for (wb, xb) in blocks.zip(xq.as_chunks::<Q8_0_BYTES>().0) {
-                    let (dw, dx) = (block_scale(wb), block_scale(xb));
-                    // Each arm keeps the operation order of llama.cpp's scalar
-                    // `vec_dot_q8_0_q8_0` / `vec_dot_q4_0_q8_0`, which differ
-                    // in where the two scales are multiplied.
-                    sum += if dtype == TensorType::Q8_0 {
-                        block_dot_q8_0(&wb[2..], &xb[2..]) as f32 * (dw * dx)
-                    } else {
-                        block_dot_q4_0(&wb[2..], &xb[2..]) as f32 * dw * dx
-                    };
+            let row_dot = if dtype == TensorType::Q8_0 {
+                simd::row_dot_q8_0
+            } else {
+                simd::row_dot_q4_0
+            };
+            tasks.for_each(|(out, w)| {
+                for (o, wr) in out.iter_mut().zip(w.chunks_exact(row_bytes)) {
+                    *o = row_dot(wr, &xq);
                 }
-                *o = sum;
-            }
+            });
         }
     }
+}
+
+/// Scalar dot product of a row of `Q8_0` blocks with `Q8_0` blocks of `x`.
+///
+/// Keeps the operation order of llama.cpp's scalar `vec_dot_q8_0_q8_0`, which
+/// multiplies the two scales together before the integer sum.
+fn row_dot_q8_0(w: &[u8], x: &[u8]) -> f32 {
+    let mut sum = 0.0f32;
+    for (wb, xb) in w
+        .as_chunks::<Q8_0_BYTES>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<Q8_0_BYTES>().0)
+    {
+        let (dw, dx) = (block_scale(wb), block_scale(xb));
+        sum += block_dot_q8_0(&wb[2..], &xb[2..]) as f32 * (dw * dx);
+    }
+    sum
+}
+
+/// Scalar dot product of a row of `Q4_0` blocks with `Q8_0` blocks of `x`.
+///
+/// Keeps the operation order of llama.cpp's scalar `vec_dot_q4_0_q8_0`, which
+/// multiplies the integer sum by each scale in turn.
+fn row_dot_q4_0(w: &[u8], x: &[u8]) -> f32 {
+    let mut sum = 0.0f32;
+    for (wb, xb) in w
+        .as_chunks::<Q4_0_BYTES>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<Q8_0_BYTES>().0)
+    {
+        let (dw, dx) = (block_scale(wb), block_scale(xb));
+        sum += block_dot_q4_0(&wb[2..], &xb[2..]) as f32 * dw * dx;
+    }
+    sum
 }
 
 /// Integer dot product of one `Q8_0` block's values with a `Q8_0` block's.
@@ -179,8 +226,17 @@ fn block_dot_q4_0(w: &[u8], x: &[u8]) -> i32 {
         .sum()
 }
 
-/// Dot product of two equal-length vectors.
+/// Dot product of two equal-length vectors, using SIMD where available.
+///
+/// # Panics
+///
+/// If the lengths differ.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    simd::dot(a, b)
+}
+
+/// Scalar reference for [`dot`].
+fn scalar_dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
@@ -425,6 +481,61 @@ mod tests {
         let e = [(-2.0f32).exp(), (-1.0f32).exp(), 1.0];
         let s: f32 = e.iter().sum();
         assert!(close(&x, &[e[0] / s, e[1] / s, e[2] / s], 1e-6));
+    }
+
+    /// Rows that don't fill the last rayon task still get computed, and
+    /// every row matches the scalar reference.
+    #[test]
+    fn parallel_matvec_matches_scalar_rows() {
+        const COLS: usize = 64;
+        const ROWS: usize = 2 * ROWS_PER_TASK + 5;
+        let x = values(COLS, 4);
+        let mut xq = vec![0u8; COLS / QK * Q8_0_BYTES];
+        quantize_q8_0(&x, &mut xq);
+        let raw: Vec<u8> = values(ROWS * COLS, 5)
+            .iter()
+            .map(|v| (v * 127.0) as i8 as u8)
+            .collect();
+        let scales = values(ROWS * COLS / QK, 6);
+        let q8: Vec<u8> = raw
+            .chunks(QK)
+            .zip(&scales)
+            .flat_map(|(qs, d)| block(*d, qs))
+            .collect();
+        let q4: Vec<u8> = raw
+            .chunks(QK)
+            .zip(&scales)
+            .flat_map(|(qs, d)| block(*d, &qs[..QK / 2]))
+            .collect();
+        let bf: Vec<u8> = values(ROWS * COLS, 7)
+            .iter()
+            .flat_map(|v| bf16::from_f32(*v).to_le_bytes())
+            .collect();
+
+        for (dtype, w) in [
+            (TensorType::Q8_0, q8),
+            (TensorType::Q4_0, q4),
+            (TensorType::BF16, bf),
+        ] {
+            let mut out = [f32::NAN; ROWS];
+            matvec(dtype, &w, &x, &mut out);
+            let row_bytes = dtype.bytes_for(COLS).unwrap();
+            for (r, (o, wr)) in out.iter().zip(w.chunks_exact(row_bytes)).enumerate() {
+                let expected = match dtype {
+                    TensorType::Q8_0 => row_dot_q8_0(wr, &xq),
+                    TensorType::Q4_0 => row_dot_q4_0(wr, &xq),
+                    _ => {
+                        let mut row = [0.0; COLS];
+                        decode(dtype, wr, &mut row);
+                        scalar_dot(&row, &x)
+                    }
+                };
+                assert!(
+                    (o - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                    "{dtype:?} row {r}: {o} vs {expected}"
+                );
+            }
+        }
     }
 
     #[test]
