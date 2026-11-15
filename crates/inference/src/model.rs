@@ -115,9 +115,14 @@ impl Model {
         // Tokens are processed one at a time. For a causal model this gives the
         // same result as processing them together; batching prefill is a speed
         // optimisation for later.
-        for (&token, out) in tokens.iter().zip(logits.chunks_exact_mut(c.vocab_size)) {
-            self.step(token, cache, &mut s, out);
-        }
+        // Run the steps on a rayon worker, so the many small parallel calls
+        // inside each step fork from the pool instead of each being injected
+        // into it from outside.
+        rayon::scope(|_| {
+            for (&token, out) in tokens.iter().zip(logits.chunks_exact_mut(c.vocab_size)) {
+                self.step(token, cache, &mut s, out);
+            }
+        });
         Ok(logits)
     }
 
