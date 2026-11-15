@@ -6,7 +6,7 @@
 //! one directly. [`Tokenizer`] turns text into token ids and back, using the
 //! model's `tokenizer.json`. [`Engine`] generates text with a [`Sampler`],
 //! streaming it as it goes. See `docs/inference.md` for the design and the
-//! milestones still to come (fast CPU kernels, MoE, CUDA).
+//! milestones still to come (MoE, CUDA).
 //!
 //! ```no_run
 //! use std::ops::ControlFlow;
