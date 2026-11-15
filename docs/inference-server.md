@@ -266,7 +266,8 @@ Validation rules:
 
 The model expects its own prompt format, which it ships as a Jinja template
 written for Hugging Face `transformers`. `nerva-server` reads it from the GGUF
-metadata key `tokenizer.chat_template` and renders it with `minijinja`, set up
+metadata key `tokenizer.chat_template`, or from a file given with
+`--chat-template`, and renders it with `minijinja`, set up
 the way `transformers` sets up Jinja: `trim_blocks` and `lstrip_blocks`, Python
 string methods (`strip`, `split`, `startswith`, ...), loop controls, `tojson`
 and `raise_exception`. The template gets `messages` (`role` and `content`),
@@ -292,7 +293,8 @@ Name three primes.<|im_end|>
 - An assistant prefill is handled like `transformers`' `continue_final_message`:
   the conversation is rendered with the prefill as the last message and cut
   right after its (whitespace-trimmed) text.
-- A model file without `tokenizer.chat_template` is refused at startup. The
+- A model file without `tokenizer.chat_template` is refused at startup unless
+  `--chat-template` is given. The
   template is compiled at startup, so syntax errors show then too; an error
   the template raises for a conversation is a 400.
 - Generation stops at `<|im_end|>` or `<|endoftext|>` (`StopReason::EndTurn`).

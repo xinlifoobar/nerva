@@ -93,7 +93,7 @@ The CLI runs with `cargo run -p cli`. The GGUF inspector runs with
 and text generation with
 `cargo run --release -p inference --bin generate -- <file.gguf> <tokenizer.json> <prompt>`,
 and the Messages API server with
-`cargo run --release -p inference-server -- <file.gguf> <tokenizer.json> [--name NAME] [--ctx N] [--addr ADDR]`.
+`cargo run --release -p inference-server -- <file.gguf> [--tokenizer FILE] [--chat-template FILE] [--name NAME] [--ctx N] [--addr ADDR]`.
 
 ## Python
 

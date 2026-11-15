@@ -93,10 +93,12 @@ cargo run --release -p inference --bin generate -- model.gguf tokenizer.json "Th
 ```
 
 Serve a Qwen3 model over the Messages API (`POST /v1/messages`, non-streaming,
-text only; `--help` lists the options) and call it:
+text only) and call it. The model's `tokenizer.json` is read from next to the
+GGUF file and the chat template from its metadata; `--tokenizer` and
+`--chat-template` point elsewhere, and `--help` lists all options:
 
 ```bash
-cargo run --release -p inference-server -- model.gguf tokenizer.json --name Qwen3-0.6B
+cargo run --release -p inference-server -- model.gguf --name Qwen3-0.6B
 ```
 
 ```bash

@@ -18,7 +18,7 @@
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let gguf = GgufFile::open("Qwen3-0.6B.gguf")?;
 //! let tokenizer = Arc::new(Tokenizer::from_file("tokenizer.json")?);
-//! let template = ChatTemplate::from_gguf(&gguf, &tokenizer)?;
+//! let template = ChatTemplate::from_gguf(&gguf, &tokenizer, None)?;
 //! let model = Arc::new(Model::from_source(&gguf)?);
 //! let state = Arc::new(AppState {
 //!     model_name: "Qwen3-0.6B".into(),

@@ -53,13 +53,22 @@ impl ChatTemplate {
         })
     }
 
-    /// Reads the template from a GGUF file's metadata. The BOS and EOS
-    /// token ids in the metadata are turned into text with `tokenizer`;
-    /// a missing one is passed to the template as an empty string.
-    pub fn from_gguf(gguf: &GgufFile, tokenizer: &Tokenizer) -> Result<Self, TemplateError> {
-        let source = gguf
-            .require_str(GGUF_KEY)
-            .map_err(|_| TemplateError(format!("the model file has no `{GGUF_KEY}` string")))?;
+    /// Uses the template in a GGUF file's metadata, or `source` instead if
+    /// given (for a model file without one, or to try another format). The
+    /// BOS and EOS token ids in the metadata are turned into text with
+    /// `tokenizer`; a missing one is passed to the template as an empty
+    /// string.
+    pub fn from_gguf(
+        gguf: &GgufFile,
+        tokenizer: &Tokenizer,
+        source: Option<&str>,
+    ) -> Result<Self, TemplateError> {
+        let source = match source {
+            Some(s) => s,
+            None => gguf
+                .require_str(GGUF_KEY)
+                .map_err(|_| TemplateError(format!("the model file has no `{GGUF_KEY}` string")))?,
+        };
         let token = |key: &str| {
             gguf.require_u64(key)
                 .ok()
@@ -257,8 +266,13 @@ mod tests {
         ))
         .unwrap();
         let tok = inference::Tokenizer::from_bytes(TINY_TOKENIZER.as_bytes()).unwrap();
-        let e = ChatTemplate::from_gguf(&gguf, &tok).unwrap_err();
+        let e = ChatTemplate::from_gguf(&gguf, &tok, None).unwrap_err();
         assert!(e.to_string().contains(GGUF_KEY), "{e}");
+        // A given template is used instead; the tiny model has no BOS or
+        // EOS ids, so those are empty.
+        let t =
+            ChatTemplate::from_gguf(&gguf, &tok, Some("[{{ bos_token }}{{ eos_token }}]")).unwrap();
+        assert_eq!(t.render(&[]).unwrap(), "[]");
     }
 
     const TINY_TOKENIZER: &str = r#"{"version": "1.0", "truncation": null, "padding": null,
