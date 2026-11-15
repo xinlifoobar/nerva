@@ -4,8 +4,10 @@
 > reference Qwen3 dense forward pass on the CPU. M0.5 adds the `gguf-dump`
 > inspection tool. M1 is in progress: `Q8_0` and `Q4_0` load and run through
 > scalar reference kernels, `gguf-dump blocks` shows their scales and stored
-> integers, and the `tokenizer` module loads `tokenizer.json`; the fast CPU
-> path, sampling, text generation and the llama.cpp comparison are still
+> integers, and the `tokenizer` module loads `tokenizer.json`. `sampler`
+> (greedy, temperature, top-p) and `engine` (single-sequence generate loop
+> with streaming text) generate text, and the `generate` tool runs them on a
+> GGUF file. The fast CPU path and the llama.cpp comparison are still
 > design, as is everything after M1.
 
 This document describes the first version of the `inference` crate: a minimal

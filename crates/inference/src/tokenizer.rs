@@ -71,7 +71,7 @@ fn tokenizer_error(e: tokenizers::Error) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // A byte-level BPE in the format Qwen3's `tokenizer.json` uses, with just
@@ -102,7 +102,7 @@ mod tests {
       }
     }"#;
 
-    fn tokenizer() -> Tokenizer {
+    pub(crate) fn tokenizer() -> Tokenizer {
         Tokenizer::from_bytes(JSON.as_bytes()).unwrap()
     }
 
