@@ -431,6 +431,8 @@ version = "0.0.0"
 dependencies = [
  "half",
  "memmap2",
+ "minijinja",
+ "minijinja-contrib",
  "tokenizers",
 ]
 
@@ -440,8 +442,6 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "inference",
- "minijinja",
- "minijinja-contrib",
  "serde",
  "serde_json",
  "tokio",

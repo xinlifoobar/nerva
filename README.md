@@ -26,7 +26,7 @@ sandbox, and the whole stack lives in one Rust workspace.
 |---|---|---|---|
 | `harness-core` | `crates/harness-core` | lib | Agent runtime: providers, events, ReAct loop, planning, session store, tool runtime, context management |
 | `harness-plugin` | `crates/harness-plugin` | lib | Official plugins: plugin API, tool registration and discovery, plugin lifecycle |
-| `inference` | `crates/inference` | lib | Local LLM inference engine: model loading, tokenizer, attention, KV cache, dense/MoE execution, sampling, scheduling |
+| `inference` | `crates/inference` | lib | Local LLM inference engine: model loading, tokenizer, chat template, attention, KV cache, dense/MoE execution, sampling, scheduling |
 | `inference-server` | `crates/inference-server` | lib + bin (`nerva-server`) | HTTP server for `inference`: Messages API (Chat Completions later) over a shared IR |
 | `cli` | `crates/cli` | bin (`nerva`) | CLI/TUI client: interactive REPL, streaming output, session management, tool-call and plan visualization |
 | `agent-sandbox` | `crates/agent-sandbox` | lib | Tool and code execution runtime: command execution, process lifecycle, filesystem isolation, timeouts, resource limits |

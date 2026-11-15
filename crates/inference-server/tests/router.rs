@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::http::StatusCode;
-use inference::{Model, Tokenizer};
-use inference_server::ir::{Message, Role};
-use inference_server::{AppState, ChatTemplate, Generator, router};
+use inference::{ChatTemplate, Message, Model, Role, Tokenizer};
+use inference_server::{AppState, Generator, router};
 use serde_json::{Value, json};
 
 use common::post_messages;
@@ -20,7 +19,7 @@ const MODEL: &str = concat!(
 );
 const NAME: &str = "tiny";
 /// The fixture model has no chat template, so the tests use Qwen3's.
-const TEMPLATE: &str = include_str!("qwen3_chat_template.jinja");
+const TEMPLATE: &str = include_str!("../../inference/tests/qwen3_chat_template.jinja");
 
 fn template() -> ChatTemplate {
     ChatTemplate::new(TEMPLATE, "", "<|im_end|>").unwrap()

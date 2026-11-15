@@ -282,6 +282,7 @@ and a test builds a model from an in-memory source to keep it that way.
 | `gguf` | GGUF parsing: metadata and tensor index in file order, every ggml type. `GgufFile` memory-maps the file and implements `ModelSource` with zero-copy tensors. Each index entry holds its `Tensor`, built at parse time for the types the engine can compute; `tensor` lends it or reports the unsupported type |
 | `config` | Model hyperparameters, read from any `ModelSource` |
 | `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
+| `chat_template` | `Message`, `Role` and `ChatTemplate`: render a conversation into a prompt with the model's Jinja template (`tokenizer.chat_template`). See [inference-server.md](inference-server.md#chat-template) |
 | `ops::cpu` | matmul (including quantised), RMSNorm, RoPE, softmax, SiLU |
 | `ops::cuda` | GPU kernels, behind the `cuda` feature (from M3) |
 | `kv_cache` | Contiguous per-layer KV buffers. No paging |
@@ -298,6 +299,7 @@ Following the project's rule of few dependencies:
 | `memmap2` | Memory-mapped weight files |
 | `half` | bf16 and f16 types |
 | `tokenizers` | BPE tokenizer. Writing our own is possible later but not needed now |
+| `minijinja`, `minijinja-contrib` | Models' Jinja chat templates; `contrib` adds the Python string methods Hugging Face templates call |
 | `cudarc` | CUDA driver, cuBLAS and NVRTC bindings. Optional, behind `cuda` |
 
 The GGUF header is a simple binary layout, so we parse it ourselves instead of

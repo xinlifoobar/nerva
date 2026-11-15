@@ -70,7 +70,8 @@ How work is split between the two crates:
 | Concern | Crate | Why |
 |---|---|---|
 | Tokenizer, sampler, generate loop, stop token ids | `inference` | Already planned there (`tokenizer`, `sampler`, `engine` in [inference.md](inference.md#module-layout)). Token in, token out |
-| IR, chat template, API adapters, HTTP | `inference-server` | They are about roles and messages, which `inference` deliberately knows nothing about |
+| Chat template, and the `Message` and `Role` it renders | `inference` | The prompt format is part of the model, like its tokenizer, and stored in the same file. `harness-core` needs it too when it runs a local model, without depending on the server |
+| IR requests and responses, API adapters, HTTP | `inference-server` | They are about one API request: sampling parameters, stop sequences, usage, status codes |
 
 If `harness-core` providers later need the IR (for example to call a remote
 Messages API), the IR types move down into the lowest crate that needs them,
@@ -265,9 +266,9 @@ Validation rules:
 ## Chat template
 
 The model expects its own prompt format, which it ships as a Jinja template
-written for Hugging Face `transformers`. `nerva-server` reads it from the GGUF
-metadata key `tokenizer.chat_template`, or from a file given with
-`--chat-template`, and renders it with `minijinja`, set up
+written for Hugging Face `transformers`. `inference::ChatTemplate` reads it from
+the metadata key `tokenizer.chat_template` (`nerva-server --chat-template`
+gives a file instead) and renders it with `minijinja`, set up
 the way `transformers` sets up Jinja: `trim_blocks` and `lstrip_blocks`, Python
 string methods (`strip`, `split`, `startswith`, ...), loop controls, `tojson`
 and `raise_exception`. The template gets `messages` (`role` and `content`),
@@ -338,7 +339,7 @@ added with streaming.
 | `tokio` | `inference-server` | Async runtime for the HTTP server |
 | `axum` | `inference-server` | HTTP routing and JSON extraction; small and built on `tokio`/`hyper` |
 | `serde`, `serde_json` | `inference-server` | API request and response types |
-| `minijinja`, `minijinja-contrib` | `inference-server` | Render the model's Jinja chat template; `contrib` adds the Python string methods Hugging Face templates call |
+| `minijinja`, `minijinja-contrib` | `inference` | Render the model's Jinja chat template; `contrib` adds the Python string methods Hugging Face templates call |
 
 All are added to `[workspace.dependencies]` in the PR that first uses them.
 
@@ -350,8 +351,8 @@ CI):
 - **Adapters**: JSON → IR for valid requests; every validation rule and
   unsupported field produces the right error; IR → JSON matches the API's
   response shape.
-- **Template**: Qwen3's real template (copied into
-  `crates/inference-server/tests/`) gives golden strings for system / no
+- **Template** (in `inference`): Qwen3's real template (copied into
+  `crates/inference/tests/`) gives golden strings for system / no
   system / multi-turn / assistant prefill; a small template in another style
   checks `bos_token`, `raise_exception` and whitespace control.
 - **Sampler**: same seed gives same tokens; temperature 0 equals argmax; a

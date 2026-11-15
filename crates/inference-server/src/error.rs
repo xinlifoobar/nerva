@@ -2,26 +2,6 @@
 
 use std::fmt;
 
-/// A chat template that does not compile, is missing, or fails to render a
-/// conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TemplateError(pub(crate) String);
-
-impl fmt::Display for TemplateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "chat template: {}", self.0)
-    }
-}
-
-impl std::error::Error for TemplateError {}
-
-impl From<minijinja::Error> for TemplateError {
-    fn from(e: minijinja::Error) -> Self {
-        // The alternate form includes the template line that failed.
-        TemplateError(format!("{e:#}"))
-    }
-}
-
 /// Why a request could not be served.
 #[derive(Debug)]
 pub enum GenerateError {
@@ -36,7 +16,7 @@ pub enum GenerateError {
     },
     /// The chat template could not render the conversation, for example
     /// because it raised an exception about the message order.
-    Template(TemplateError),
+    Template(inference::Error),
     /// The engine failed.
     Engine(inference::Error),
 }
@@ -72,11 +52,5 @@ impl std::error::Error for GenerateError {
 impl From<inference::Error> for GenerateError {
     fn from(e: inference::Error) -> Self {
         GenerateError::Engine(e)
-    }
-}
-
-impl From<TemplateError> for GenerateError {
-    fn from(e: TemplateError) -> Self {
-        GenerateError::Template(e)
     }
 }

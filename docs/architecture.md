@@ -38,9 +38,10 @@ tools that ship with Nerva. It builds on `harness-core` and does not change its 
 ### `inference`
 
 A Rust LLM inference engine for local models, both dense and Mixture-of-Experts.
-Expected to cover model loading, tokenization, attention, KV cache, MoE expert
-execution, sampling and request scheduling. It knows nothing about agents, tools
-or sessions: it takes token input and produces token output.
+Expected to cover model loading, tokenization, chat templates, attention, KV
+cache, MoE expert execution, sampling and request scheduling. It knows nothing
+about agents, tools or sessions: it turns a conversation into a prompt with the
+model's own template, and token input into token output.
 See [inference.md](inference.md) for the design of the first version.
 
 ### `inference-server`

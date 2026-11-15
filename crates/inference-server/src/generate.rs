@@ -4,11 +4,10 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use inference::{Engine, GenerateParams, Model, Sampler, Tokenizer};
+use inference::{ChatTemplate, Engine, GenerateParams, Model, Sampler, Tokenizer};
 
 use crate::error::GenerateError;
 use crate::ir::{GenerateRequest, GenerateResponse, Message, Role, StopReason, Usage};
-use crate::template::ChatTemplate;
 
 /// Tokens that end a Qwen3 reply or document.
 const STOP_TOKENS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
@@ -56,7 +55,10 @@ impl Generator {
     /// is generating and while this one runs, so call it off the async
     /// runtime.
     pub fn generate(&self, req: &GenerateRequest) -> Result<GenerateResponse, GenerateError> {
-        let prompt = self.template.render(&req.messages)?;
+        let prompt = self
+            .template
+            .render(&req.messages)
+            .map_err(GenerateError::Template)?;
         // The engine encodes the prompt again; checking here first turns an
         // oversized request into a clear client error before any compute.
         let prompt_tokens = self.tokenizer.encode(&prompt)?.len();

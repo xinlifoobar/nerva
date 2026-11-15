@@ -5,6 +5,11 @@
 //! [`GenerateResponse`] back. Value rules here are the loosest any API needs
 //! (`temperature >= 0`, `0 < top_p <= 1`, `max_tokens >= 1`); adapters apply
 //! their own, tighter ranges.
+//!
+//! [`Message`] and [`Role`] are the engine's own chat types, since the chat
+//! template that turns them into a prompt belongs to the model.
+
+pub use inference::{Message, Role};
 
 /// One generation request, independent of the API it came in through.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,27 +24,6 @@ pub struct GenerateRequest {
     pub sampling: SamplingParams,
     /// Text sequences that end generation. Not included in the output.
     pub stop: Vec<String>,
-}
-
-/// One turn of the conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Message {
-    /// Who wrote the message.
-    pub role: Role,
-    /// Text only for now. Becomes a list of content parts when images or tool
-    /// calls are added.
-    pub content: String,
-}
-
-/// The author of a [`Message`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    /// Instructions that frame the whole conversation.
-    System,
-    /// The person talking to the model.
-    User,
-    /// The model.
-    Assistant,
 }
 
 /// Sampling parameters.
