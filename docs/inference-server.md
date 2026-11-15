@@ -1,8 +1,9 @@
 # Inference server design
 
-> **Status:** design only. Nothing in this document is implemented yet. The
-> first code is milestone S0 in the `inference` crate; the `inference-server`
-> crate is created in S1. See [Milestones](#milestones).
+> **Status:** S0 and S1 are implemented: the `inference` crate generates text,
+> and `inference-server` serves `POST /v1/messages` without streaming.
+> Streaming (S2) and Chat Completions (S3) are next. See
+> [Milestones](#milestones).
 
 This document describes `inference-server`: an HTTP service that exposes the
 local [`inference`](inference.md) engine through two widely used LLM APIs, the

@@ -153,7 +153,9 @@ The `inference` tests compare our logits with `transformers`:
   ```
 
   The script also writes `model-q8_0.*` and `model-q4_0.*` and copies the
-  model's `tokenizer.json`, and the same command runs their tests. The three GGUF files take about 2.5 GB, so write
+  model's `tokenizer.json`, and the same command runs their tests.
+  `NERVA_QWEN3_DIR=/data/qwen3-0.6b cargo test -p inference-server --release -- --ignored`
+  sends a Messages API request to the same model. The three GGUF files take about 2.5 GB, so write
   them outside the repository.
 
 ## License
