@@ -14,9 +14,9 @@ use super::{Q8_0_BYTES, QK};
 /// Dot product of a row of `Q8_0` blocks with `Q8_0` blocks of `x`.
 pub(super) fn row_dot_q8_0(w: &[u8], x: &[u8]) -> f32 {
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+    if has_avx2() {
         #[allow(unsafe_code)]
-        // SAFETY: AVX2 and FMA support was checked just above.
+        // SAFETY: `has_avx2` checked every feature the function enables.
         return unsafe { x86::row_dot::<false>(w, x) };
     }
     #[cfg(target_arch = "aarch64")]
@@ -30,9 +30,9 @@ pub(super) fn row_dot_q8_0(w: &[u8], x: &[u8]) -> f32 {
 /// Dot product of a row of `Q4_0` blocks with `Q8_0` blocks of `x`.
 pub(super) fn row_dot_q4_0(w: &[u8], x: &[u8]) -> f32 {
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+    if has_avx2() {
         #[allow(unsafe_code)]
-        // SAFETY: AVX2 and FMA support was checked just above.
+        // SAFETY: `has_avx2` checked every feature the function enables.
         return unsafe { x86::row_dot::<true>(w, x) };
     }
     #[cfg(target_arch = "aarch64")]
@@ -47,9 +47,9 @@ pub(super) fn row_dot_q4_0(w: &[u8], x: &[u8]) -> f32 {
 pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+    if has_avx2() {
         #[allow(unsafe_code)]
-        // SAFETY: AVX2 and FMA support was checked just above.
+        // SAFETY: `has_avx2` checked every feature the function enables.
         return unsafe { x86::dot(a, b) };
     }
     #[cfg(target_arch = "aarch64")]
@@ -58,6 +58,14 @@ pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
     return unsafe { neon::dot(a, b) };
     #[allow(unreachable_code)]
     super::scalar_dot(a, b)
+}
+
+/// Whether the CPU has every feature the `x86` kernels enable.
+#[cfg(target_arch = "x86_64")]
+fn has_avx2() -> bool {
+    is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("f16c")
 }
 
 /// The number of whole blocks a weight row and `x` share, checking that both
@@ -74,11 +82,11 @@ mod x86 {
     use std::arch::x86_64::*;
 
     use super::{Q8_0_BYTES, QK, n_blocks};
-    use crate::ops::cpu::{Q4_0_BYTES, block_scale};
+    use crate::ops::cpu::Q4_0_BYTES;
 
     /// Row dot product for `Q4_0` (`Q4 = true`) or `Q8_0` weights, following
     /// llama.cpp's AVX2 `ggml_vec_dot_q{4,8}_0_q8_0`.
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub(super) fn row_dot<const Q4: bool>(w: &[u8], x: &[u8]) -> f32 {
         let wb = if Q4 { Q4_0_BYTES } else { Q8_0_BYTES };
         let n = n_blocks(w, wb, x);
@@ -88,7 +96,7 @@ mod x86 {
             .zip(x.as_chunks::<Q8_0_BYTES>().0)
             .take(n)
         {
-            let d = _mm256_set1_ps(block_scale(wb) * block_scale(xb));
+            let d = _mm256_set1_ps(scale_product(wb, xb));
             let qw = if Q4 {
                 // Low nibbles are elements 0..16, high nibbles 16..32.
                 let raw = load_128(&wb[2..]);
@@ -104,13 +112,24 @@ mod x86 {
         hsum(acc)
     }
 
+    /// The product of the f16 scales at the start of two blocks, converted
+    /// together with one F16C instruction. `half`'s conversion costs about
+    /// as much as the rest of a block's work.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    fn scale_product(a: &[u8], b: &[u8]) -> f32 {
+        let bits = i32::from(u16::from_le_bytes([a[0], a[1]]))
+            | i32::from(u16::from_le_bytes([b[0], b[1]])) << 16;
+        let s = _mm_cvtph_ps(_mm_cvtsi32_si128(bits));
+        _mm_cvtss_f32(_mm_mul_ss(s, _mm_movehdup_ps(s)))
+    }
+
     /// Sums of products of pairs of signed bytes, as 8 f32 lanes.
     ///
     /// `maddubs` multiplies unsigned by signed bytes, so the sign of `a` is
     /// moved onto `b` first. Neither operand is -128 here (`Q8_0` values are
     /// within ±127 and `Q4_0` within -8..=7), so the i16 pair sums, at most
     /// 2·127·127, cannot saturate.
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     fn mul_sum_i8(a: __m256i, b: __m256i) -> __m256 {
         let abs_a = _mm256_sign_epi8(a, a);
         let signed_b = _mm256_sign_epi8(b, a);
@@ -121,7 +140,7 @@ mod x86 {
 
     /// f32 dot product with four independent accumulators, so consecutive
     /// FMAs don't wait on each other.
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
         let mut acc = [_mm256_setzero_ps(); 4];
         let (a32, a_tail) = a.as_chunks::<32>();
@@ -136,7 +155,7 @@ mod x86 {
         hsum(sum) + crate::ops::cpu::scalar_dot(a_tail, b_tail)
     }
 
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     fn hsum(v: __m256) -> f32 {
         let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
         let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
@@ -144,7 +163,7 @@ mod x86 {
         _mm_cvtss_f32(s)
     }
 
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     fn load_128(b: &[u8]) -> __m128i {
         let b = &b[..QK / 2];
         #[allow(unsafe_code)]
@@ -154,7 +173,7 @@ mod x86 {
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     fn load_256(b: &[u8]) -> __m256i {
         let b = &b[..QK];
         #[allow(unsafe_code)]
@@ -164,7 +183,7 @@ mod x86 {
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     fn load_ps(v: &[f32]) -> __m256 {
         let v = &v[..8];
         #[allow(unsafe_code)]

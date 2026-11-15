@@ -319,7 +319,7 @@ Windows is a first-class target, alongside Linux.
   `build.rs`, which is a common source of Windows build problems. Dense bf16
   GEMM uses cuBLAS.
 - **CPU kernels use `std::arch`.** The main hot path is a 4-bit dot product.
-  Today it has AVX2+FMA (picked at run time, with a scalar fallback) and NEON
+  Today it has AVX2+FMA+F16C (picked at run time, with a scalar fallback) and NEON
   versions; AVX-512 and AVX-VNNI are later work. On CPUs with performance and
   efficiency cores, compute threads should run on performance cores; rayon's
   pool does not do this yet.
