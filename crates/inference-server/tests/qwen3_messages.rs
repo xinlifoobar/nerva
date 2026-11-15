@@ -11,8 +11,9 @@ mod common;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
+use inference::gguf::GgufFile;
 use inference::{Model, Tokenizer};
-use inference_server::{AppState, Generator, router};
+use inference_server::{AppState, ChatTemplate, Generator, router};
 use serde_json::json;
 
 use common::post_messages;
@@ -21,11 +22,14 @@ use common::post_messages;
 #[ignore = "needs a real model; set NERVA_QWEN3_DIR"]
 async fn real_model_answers() {
     let dir = std::env::var("NERVA_QWEN3_DIR").expect("NERVA_QWEN3_DIR is not set");
-    let model = Arc::new(Model::load(format!("{dir}/model.gguf")).unwrap());
+    let gguf = GgufFile::open(format!("{dir}/model.gguf")).unwrap();
     let tokenizer = Arc::new(Tokenizer::from_file(format!("{dir}/tokenizer.json")).unwrap());
+    // The template comes from the model file, as in `nerva-server`.
+    let template = ChatTemplate::from_gguf(&gguf, &tokenizer).unwrap();
+    let model = Arc::new(Model::from_source(&gguf).unwrap());
     let app = router(Arc::new(AppState {
         model_name: "qwen3".into(),
-        generator: Generator::new(model, tokenizer, 1024),
+        generator: Generator::new(model, tokenizer, template, 1024),
     }));
 
     let req = json!({

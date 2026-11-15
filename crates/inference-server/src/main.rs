@@ -6,8 +6,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use inference::gguf::GgufFile;
 use inference::{Model, Tokenizer};
-use inference_server::{AppState, Generator, router};
+use inference_server::{AppState, ChatTemplate, Generator, router};
 
 const USAGE: &str = "\
 usage: nerva-server <model.gguf> <tokenizer.json> [options]
@@ -17,7 +18,8 @@ options:
   --ctx N       context length in tokens, prompt included (default 4096)
   --addr ADDR   address to listen on (default 127.0.0.1:8080)
 
-Serves POST /v1/messages (Messages API, non-streaming, text only).";
+Serves POST /v1/messages (Messages API, non-streaming, text only). Prompts
+are written with the chat template in the GGUF file's metadata.";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -60,11 +62,13 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 async fn run(a: Args) -> Result<(), Box<dyn Error>> {
-    let model = Arc::new(Model::load(&a.model)?);
+    let gguf = GgufFile::open(&a.model)?;
     let tokenizer = Arc::new(Tokenizer::from_file(&a.tokenizer)?);
+    let template = ChatTemplate::from_gguf(&gguf, &tokenizer)?;
+    let model = Arc::new(Model::from_source(&gguf)?);
     let state = Arc::new(AppState {
         model_name: a.name,
-        generator: Generator::new(model, tokenizer, a.ctx),
+        generator: Generator::new(model, tokenizer, template, a.ctx),
     });
     let listener = tokio::net::TcpListener::bind(a.addr).await?;
     eprintln!(

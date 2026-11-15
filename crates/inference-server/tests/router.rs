@@ -9,7 +9,7 @@ use axum::Router;
 use axum::http::StatusCode;
 use inference::{Model, Tokenizer};
 use inference_server::ir::{Message, Role};
-use inference_server::{AppState, Generator, router, template};
+use inference_server::{AppState, ChatTemplate, Generator, router};
 use serde_json::{Value, json};
 
 use common::post_messages;
@@ -19,6 +19,12 @@ const MODEL: &str = concat!(
     "/../inference/tests/fixtures/qwen3-tiny.gguf"
 );
 const NAME: &str = "tiny";
+/// The fixture model has no chat template, so the tests use Qwen3's.
+const TEMPLATE: &str = include_str!("qwen3_chat_template.jinja");
+
+fn template() -> ChatTemplate {
+    ChatTemplate::new(TEMPLATE, "", "<|im_end|>").unwrap()
+}
 
 /// A byte-level BPE without merges: one token per printable ASCII byte, plus
 /// space, newline and the ChatML special tokens. 99 tokens, so every id is
@@ -68,7 +74,7 @@ fn app(context_len: usize) -> Router {
     let model = Arc::new(Model::load(MODEL).unwrap());
     router(Arc::new(AppState {
         model_name: NAME.into(),
-        generator: Generator::new(model, Arc::new(tokenizer()), context_len),
+        generator: Generator::new(model, Arc::new(tokenizer()), template(), context_len),
     }))
 }
 
@@ -82,10 +88,12 @@ fn request(max_tokens: u32) -> Value {
 }
 
 fn prompt_tokens() -> u32 {
-    let prompt = template::render(&[Message {
-        role: Role::User,
-        content: "Hi".into(),
-    }]);
+    let prompt = template()
+        .render(&[Message {
+            role: Role::User,
+            content: "Hi".into(),
+        }])
+        .unwrap();
     tokenizer().encode(&prompt).unwrap().len() as u32
 }
 

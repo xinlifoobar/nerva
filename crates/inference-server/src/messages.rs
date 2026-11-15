@@ -42,7 +42,9 @@ async fn handle(state: Arc<AppState>, body: &[u8]) -> Result<MessagesResponse, A
         .await
         .map_err(|e| ApiError::api(format!("generation task failed: {e}")))?
         .map_err(|e| match e {
-            GenerateError::ContextTooLong { .. } => ApiError::invalid_request(e.to_string()),
+            GenerateError::ContextTooLong { .. } | GenerateError::Template(_) => {
+                ApiError::invalid_request(e.to_string())
+            }
             GenerateError::Engine(_) => ApiError::api(e.to_string()),
         })?;
     Ok(MessagesResponse::new(model, resp))
@@ -177,6 +179,15 @@ fn to_ir(req: MessagesRequest, model_name: &str) -> Result<GenerateRequest, ApiE
             InputRole::User => InputRole::Assistant,
             InputRole::Assistant => InputRole::User,
         };
+    }
+
+    if let Some(last) = req.messages.last()
+        && last.role == InputRole::Assistant
+        && last.content.0.ends_with(char::is_whitespace)
+    {
+        return Err(ApiError::invalid_request(
+            "final assistant content cannot end with trailing whitespace",
+        ));
     }
 
     let system = req.system.map(|Content(content)| Message {
@@ -552,6 +563,7 @@ mod tests {
             json!([user, user]),
             json!([user, assistant, assistant]),
             json!([{ "role": "system", "content": "s" }]),
+            json!([user, { "role": "assistant", "content": "prefill " }]),
         ] {
             let e = ir(with("messages", messages.clone())).unwrap_err();
             assert_eq!(

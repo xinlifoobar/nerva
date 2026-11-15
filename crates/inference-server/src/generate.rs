@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use inference::{Engine, GenerateParams, Model, Sampler, Tokenizer};
 
 use crate::ir::{GenerateRequest, GenerateResponse, StopReason, Usage};
-use crate::template;
+use crate::template::{ChatTemplate, TemplateError};
 
 /// Tokens that end a Qwen3 reply or document.
 const STOP_TOKENS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
@@ -19,6 +19,7 @@ pub struct Generator {
     /// for this lock.
     engine: Mutex<Engine>,
     tokenizer: Arc<Tokenizer>,
+    template: ChatTemplate,
     context_len: usize,
     stop_tokens: Vec<u32>,
     /// Seed for the next request's sampler. A counter rather than a clock,
@@ -38,6 +39,9 @@ pub enum GenerateError {
         /// The server's context length.
         context_len: usize,
     },
+    /// The chat template could not render the conversation, for example
+    /// because it raised an exception about the message order.
+    Template(TemplateError),
     /// The engine failed.
     Engine(inference::Error),
 }
@@ -54,6 +58,7 @@ impl fmt::Display for GenerateError {
                 "prompt is {prompt_tokens} tokens; with max_tokens {max_tokens} \
                  it exceeds the context length of {context_len} tokens"
             ),
+            GenerateError::Template(e) => e.fmt(f),
             GenerateError::Engine(e) => write!(f, "inference failed: {e}"),
         }
     }
@@ -63,6 +68,7 @@ impl std::error::Error for GenerateError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             GenerateError::Engine(e) => Some(e),
+            GenerateError::Template(e) => Some(e),
             GenerateError::ContextTooLong { .. } => None,
         }
     }
@@ -74,11 +80,23 @@ impl From<inference::Error> for GenerateError {
     }
 }
 
+impl From<TemplateError> for GenerateError {
+    fn from(e: TemplateError) -> Self {
+        GenerateError::Template(e)
+    }
+}
+
 impl Generator {
     /// Creates a generator whose context (prompt plus reply) holds at most
-    /// `context_len` tokens. Stop tokens are looked up in the tokenizer by
-    /// name, so no ids are hard-coded.
-    pub fn new(model: Arc<Model>, tokenizer: Arc<Tokenizer>, context_len: usize) -> Self {
+    /// `context_len` tokens, and which writes prompts with `template`. Stop
+    /// tokens are looked up in the tokenizer by name, so no ids are
+    /// hard-coded.
+    pub fn new(
+        model: Arc<Model>,
+        tokenizer: Arc<Tokenizer>,
+        template: ChatTemplate,
+        context_len: usize,
+    ) -> Self {
         let stop_tokens = STOP_TOKENS
             .iter()
             .filter_map(|t| tokenizer.token_id(t))
@@ -86,6 +104,7 @@ impl Generator {
         Generator {
             engine: Mutex::new(Engine::new(model, tokenizer.clone(), context_len)),
             tokenizer,
+            template,
             context_len,
             stop_tokens,
             next_seed: AtomicU64::new(0),
@@ -96,7 +115,7 @@ impl Generator {
     /// is generating and while this one runs, so call it off the async
     /// runtime.
     pub fn generate(&self, req: &GenerateRequest) -> Result<GenerateResponse, GenerateError> {
-        let prompt = template::render(&req.messages);
+        let prompt = self.template.render(&req.messages)?;
         // The engine encodes the prompt again; checking here first turns an
         // oversized request into a clear client error before any compute.
         let prompt_tokens = self.tokenizer.encode(&prompt)?.len();
