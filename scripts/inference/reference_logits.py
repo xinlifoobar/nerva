@@ -28,7 +28,6 @@ quantised weights dequantised back to float32.
 """
 
 import argparse
-import copy
 import shutil
 import struct
 import subprocess
@@ -102,15 +101,21 @@ def hf_name(gguf_name: str) -> str:
     return f"model.layers.{layer}.{HF_NAMES[kind]}.weight"
 
 
-def quantize_gguf(llama_cpp: Path, src: Path, dst: Path, qtype_name: str) -> dict[str, np.ndarray]:
+def quantize_gguf(llama_cpp: Path, src: Path, dst: Path, qtype_name: str, model: torch.nn.Module) -> None:
     """Writes `src` to `dst` with every 2-D tensor quantised to `qtype_name`;
-    1-D tensors (norms) and all metadata are copied. Returns the quantised
-    tensors dequantised to float32, by GGUF name, shaped `[rows, cols]`."""
+    1-D tensors (norms) and all metadata are copied. Each 2-D parameter of
+    `model` is overwritten with its quantised tensor dequantised to float32.
+
+    Tensors are written one at a time, in row chunks, and go straight into
+    `model`: holding every quantised tensor, or a second copy of the model,
+    does not fit in memory for Qwen3-4B. Q8_0 and Q4_0 blocks lie within a
+    row, so chunking by rows gives the same bytes."""
     sys.path.insert(0, str(llama_cpp / "gguf-py"))
     import gguf
 
     qtype = gguf.GGMLQuantizationType[qtype_name]
     file_type = gguf.LlamaFileType[f"MOSTLY_{qtype_name}"]
+    block, type_size = gguf.GGML_QUANT_SIZES[qtype]
     reader = gguf.GGUFReader(src)
     arch = reader.fields[gguf.Keys.General.ARCHITECTURE].contents()
     writer = gguf.GGUFWriter(dst, arch)
@@ -123,47 +128,52 @@ def quantize_gguf(llama_cpp: Path, src: Path, dst: Path, qtype_name: str) -> dic
         value = int(file_type) if field.name == gguf.Keys.General.FILE_TYPE else field.contents()
         writer.add_key_value(field.name, value, val_type, sub_type=sub_type)
 
-    dequantized = {}
-    for t in reader.tensors:
-        weights = gguf.quants.dequantize(t.data, t.tensor_type)
-        if weights.ndim == 2:
-            q = gguf.quants.quantize(weights, qtype)
-            writer.add_tensor(t.name, q, raw_dtype=qtype)
-            dequantized[t.name] = gguf.quants.dequantize(q, qtype)
+    # GGUF lists dims innermost first; numpy and torch want `[rows, cols]`.
+    shapes = [tuple(int(d) for d in reversed(t.shape)) for t in reader.tensors]
+    for t, shape in zip(reader.tensors, shapes):
+        if len(shape) == 2:
+            nbytes = shape[0] * (shape[1] // block) * type_size
+            writer.add_tensor_info(t.name, shape, np.dtype(np.float32), nbytes, raw_dtype=qtype)
         else:
             assert t.tensor_type == gguf.GGMLQuantizationType.F32, t.name
-            writer.add_tensor(t.name, weights)
-
+            writer.add_tensor_info(t.name, shape, np.dtype(np.float32), shape[0] * 4)
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
-    writer.write_tensors_to_file()
-    writer.close()
-    return dequantized
+    writer.write_ti_data_to_file()
 
-
-def with_weights(model: torch.nn.Module, weights: dict[str, np.ndarray]) -> torch.nn.Module:
-    """A copy of `model` whose 2-D parameters are replaced by `weights`."""
-    model = copy.deepcopy(model)
     # With tied embeddings, `lm_head.weight` and `model.embed_tokens.weight`
-    # are one parameter under two names, and the GGUF file has a tensor for
-    # each. Keep both names, so that each tensor finds its parameter.
+    # are one parameter under two names, and the GGUF file may have a tensor
+    # for each. Keep both names, and copy into the shared data in place.
     params = dict(model.named_parameters(remove_duplicate=False))
-    for name, w in weights.items():
-        p = params.pop(hf_name(name))
-        assert tuple(p.shape) == w.shape, name
-        p.data = torch.from_numpy(w.astype(np.float32))
+    replaced = set()
+    for t, shape in zip(reader.tensors, shapes):
+        if len(shape) != 2:
+            writer.write_tensor_data(gguf.quants.dequantize(t.data, t.tensor_type).astype(np.float32))
+            continue
+        p = params[hf_name(t.name)]
+        assert tuple(p.shape) == shape, t.name
+        chunks = []
+        for r in range(0, shape[0], 2048):
+            q = gguf.quants.quantize(gguf.quants.dequantize(t.data[r : r + 2048], t.tensor_type), qtype)
+            chunks.append(q)
+            w = gguf.quants.dequantize(q, qtype).astype(np.float32)
+            with torch.no_grad():
+                p.data[r : r + 2048].copy_(torch.from_numpy(w))
+        writer.write_tensor_data(np.concatenate(chunks))
+        replaced.add(p.data_ptr())
+    writer.close()
     # Every 2-D parameter must have been replaced.
-    assert all(p.ndim == 1 for p in params.values()), list(params)
-    return model
+    missing = [n for n, p in params.items() if p.ndim == 2 and p.data_ptr() not in replaced]
+    assert not missing, missing
 
 
 def write_quantised(llama_cpp: Path, gguf: Path, model: torch.nn.Module, tokens: list[int]) -> None:
-    """Writes the Q8_0 and Q4_0 copies of `gguf` next to it, with their references."""
+    """Writes the Q8_0 and Q4_0 copies of `gguf` next to it, with their
+    references. Overwrites `model`'s 2-D parameters."""
     for qtype in ["Q8_0", "Q4_0"]:
         out = gguf.with_name(f"{gguf.stem}-{qtype.lower()}")
-        weights = quantize_gguf(llama_cpp, gguf, out.with_suffix(".gguf"), qtype)
-        logits = reference(with_weights(model, weights), tokens)
-        write_ref(out.with_suffix(".ref.bin"), tokens, logits)
+        quantize_gguf(llama_cpp, gguf, out.with_suffix(".gguf"), qtype, model)
+        write_ref(out.with_suffix(".ref.bin"), tokens, reference(model, tokens))
 
 
 def tiny(llama_cpp: Path, out_dir: Path) -> None:
