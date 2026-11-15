@@ -1,5 +1,8 @@
 //! Single-sequence text generation with streaming output.
 
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
 use crate::error::{Error, Result};
 use crate::kv_cache::KvCache;
 use crate::model::Model;
@@ -10,10 +13,12 @@ use crate::tokenizer::Tokenizer;
 /// tokens one by one and streams their text.
 ///
 /// The engine owns the KV cache so its allocation is reused across calls.
-/// Each [`generate`](Engine::generate) call starts from an empty cache.
-pub struct Engine<'a> {
-    model: &'a Model,
-    tokenizer: &'a Tokenizer,
+/// Each [`generate`](Engine::generate) call starts from an empty cache. Model
+/// and tokenizer are shared through [`Arc`], so an engine has no borrowed
+/// lifetime and can be kept behind a mutex and moved to a worker thread.
+pub struct Engine {
+    model: Arc<Model>,
+    tokenizer: Arc<Tokenizer>,
     cache: KvCache,
 }
 
@@ -36,39 +41,47 @@ pub enum StopReason {
     MaxTokens,
     /// The KV cache is full.
     ContextFull,
+    /// The text callback returned [`ControlFlow::Break`], for example because
+    /// a stop sequence matched or the client went away.
+    Cancelled,
 }
 
 /// The result of [`Engine::generate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generation {
+    /// Number of tokens the prompt encoded to.
+    pub prompt_tokens: usize,
     /// Generated token ids, without the prompt or the stop token.
     pub tokens: Vec<u32>,
     /// Why generation ended.
     pub stop: StopReason,
 }
 
-impl<'a> Engine<'a> {
+impl Engine {
     /// Creates an engine whose context (prompt plus output) holds at most
     /// `context_len` tokens.
-    pub fn new(model: &'a Model, tokenizer: &'a Tokenizer, context_len: usize) -> Self {
+    pub fn new(model: Arc<Model>, tokenizer: Arc<Tokenizer>, context_len: usize) -> Self {
+        let cache = KvCache::new(model.config(), context_len);
         Engine {
             model,
             tokenizer,
-            cache: KvCache::new(model.config(), context_len),
+            cache,
         }
     }
 
     /// Generates a continuation of `prompt`, calling `on_text` with each new
     /// piece of text as soon as it is complete.
     ///
-    /// The prompt is used as is: chat templates are the caller's job. Fails if
-    /// the prompt is empty or does not fit in the context.
+    /// `on_text` returns [`ControlFlow::Break`] to stop early; generation then
+    /// ends with [`StopReason::Cancelled`] and the piece just passed is the
+    /// last one. The prompt is used as is: chat templates are the caller's
+    /// job. Fails if the prompt is empty or does not fit in the context.
     pub fn generate(
         &mut self,
         prompt: &str,
         params: &GenerateParams,
         sampler: &mut Sampler,
-        mut on_text: impl FnMut(&str),
+        mut on_text: impl FnMut(&str) -> ControlFlow<()>,
     ) -> Result<Generation> {
         self.cache.clear();
         let prompt = self.tokenizer.encode(prompt)?;
@@ -86,32 +99,44 @@ impl<'a> Engine<'a> {
 
         let mut tokens = Vec::new();
         let mut stream = TextStream::default();
-        let stop = loop {
-            if tokens.len() >= params.max_tokens {
-                break StopReason::MaxTokens;
+        let stop = if params.max_tokens == 0 {
+            StopReason::MaxTokens
+        } else {
+            loop {
+                let token = sampler.sample(&logits[..sampled_vocab]);
+                if params.stop_tokens.contains(&token) {
+                    break StopReason::StopToken(token);
+                }
+                tokens.push(token);
+                if let Some(text) = stream.push(&self.tokenizer, token)?
+                    && on_text(&text).is_break()
+                {
+                    break StopReason::Cancelled;
+                }
+                // `tokens` grows by one per step from empty, so it reaches
+                // `max_tokens` exactly.
+                if tokens.len() == params.max_tokens {
+                    break StopReason::MaxTokens;
+                }
+                if self.cache.len() == self.cache.capacity() {
+                    break StopReason::ContextFull;
+                }
+                logits = self.model.forward(&[token], &mut self.cache)?;
             }
-            let token = sampler.sample(&logits[..sampled_vocab]);
-            if params.stop_tokens.contains(&token) {
-                break StopReason::StopToken(token);
-            }
-            tokens.push(token);
-            if let Some(text) = stream.push(self.tokenizer, token)? {
-                on_text(&text);
-            }
-            // Checked here as well as at the top, to skip a forward pass
-            // whose logits would never be used.
-            if tokens.len() >= params.max_tokens {
-                break StopReason::MaxTokens;
-            }
-            if self.cache.len() == self.cache.capacity() {
-                break StopReason::ContextFull;
-            }
-            logits = self.model.forward(&[token], &mut self.cache)?;
         };
-        if let Some(text) = stream.flush(self.tokenizer)? {
-            on_text(&text);
+        // A cancelled caller asked for no more text, so held-back bytes are
+        // dropped rather than flushed.
+        if stop != StopReason::Cancelled
+            && let Some(text) = stream.flush(&self.tokenizer)?
+        {
+            // Generation is over either way, so a Break here changes nothing.
+            let _ = on_text(&text);
         }
-        Ok(Generation { tokens, stop })
+        Ok(Generation {
+            prompt_tokens: prompt.len(),
+            tokens,
+            stop,
+        })
     }
 }
 
@@ -181,18 +206,35 @@ mod tests {
         }
     }
 
+    fn setup(context_len: usize) -> (Engine, Arc<Model>, Arc<Tokenizer>) {
+        let model = Arc::new(Model::load(MODEL).unwrap());
+        let tok = Arc::new(tokenizer());
+        let engine = Engine::new(model.clone(), tok.clone(), context_len);
+        (engine, model, tok)
+    }
+
+    fn ignore(_: &str) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    #[test]
+    fn engine_can_move_to_another_thread() {
+        fn assert_send<T: Send + 'static>() {}
+        assert_send::<Engine>();
+    }
+
     #[test]
     fn greedy_matches_full_recomputation() {
-        let model = Model::load(MODEL).unwrap();
-        let tok = tokenizer();
-        let mut engine = Engine::new(&model, &tok, 64);
+        let (mut engine, model, tok) = setup(64);
         let mut text = String::new();
         let out = engine
             .generate("hello", &params(8), &mut Sampler::greedy(), |t| {
-                text.push_str(t)
+                text.push_str(t);
+                ControlFlow::Continue(())
             })
             .unwrap();
         assert_eq!(out.stop, StopReason::MaxTokens);
+        assert_eq!(out.prompt_tokens, tok.encode("hello").unwrap().len());
         assert_eq!(out.tokens.len(), 8);
         assert_eq!(text, tok.decode(&out.tokens).unwrap());
 
@@ -211,11 +253,9 @@ mod tests {
 
     #[test]
     fn stops_on_stop_token() {
-        let model = Model::load(MODEL).unwrap();
-        let tok = tokenizer();
-        let mut engine = Engine::new(&model, &tok, 64);
+        let (mut engine, _, _) = setup(64);
         let first = engine
-            .generate("hello", &params(1), &mut Sampler::greedy(), |_| {})
+            .generate("hello", &params(1), &mut Sampler::greedy(), ignore)
             .unwrap()
             .tokens[0];
 
@@ -225,7 +265,10 @@ mod tests {
         };
         let mut text = String::new();
         let out = engine
-            .generate("hello", &p, &mut Sampler::greedy(), |t| text.push_str(t))
+            .generate("hello", &p, &mut Sampler::greedy(), |t| {
+                text.push_str(t);
+                ControlFlow::Continue(())
+            })
             .unwrap();
         assert_eq!(out.stop, StopReason::StopToken(first));
         assert!(out.tokens.is_empty());
@@ -233,13 +276,28 @@ mod tests {
     }
 
     #[test]
-    fn stops_when_context_is_full() {
-        let model = Model::load(MODEL).unwrap();
-        let tok = tokenizer();
-        let prompt_len = tok.encode("hello").unwrap().len();
-        let mut engine = Engine::new(&model, &tok, prompt_len + 2);
+    fn callback_can_cancel() {
+        let (mut engine, _, tok) = setup(64);
+        let mut pieces = Vec::new();
         let out = engine
-            .generate("hello", &params(100), &mut Sampler::greedy(), |_| {})
+            .generate("hello", &params(8), &mut Sampler::greedy(), |t| {
+                pieces.push(t.to_string());
+                ControlFlow::Break(())
+            })
+            .unwrap();
+        assert_eq!(out.stop, StopReason::Cancelled);
+        assert_eq!(pieces.len(), 1, "no text after Break: {pieces:?}");
+        assert_eq!(pieces[0], tok.decode(&out.tokens).unwrap());
+        assert!(out.tokens.len() < 8);
+    }
+
+    #[test]
+    fn stops_when_context_is_full() {
+        let (_, model, tok) = setup(1);
+        let prompt_len = tok.encode("hello").unwrap().len();
+        let mut engine = Engine::new(model, tok, prompt_len + 2);
+        let out = engine
+            .generate("hello", &params(100), &mut Sampler::greedy(), ignore)
             .unwrap();
         assert_eq!(out.stop, StopReason::ContextFull);
         // The last token is sampled from the full cache but never fed back.
@@ -248,10 +306,9 @@ mod tests {
 
     #[test]
     fn zero_max_tokens_generates_nothing() {
-        let model = Model::load(MODEL).unwrap();
-        let tok = tokenizer();
-        let out = Engine::new(&model, &tok, 64)
-            .generate("hello", &params(0), &mut Sampler::greedy(), |_| {})
+        let (mut engine, _, _) = setup(64);
+        let out = engine
+            .generate("hello", &params(0), &mut Sampler::greedy(), ignore)
             .unwrap();
         assert_eq!(out.stop, StopReason::MaxTokens);
         assert!(out.tokens.is_empty());
@@ -259,16 +316,14 @@ mod tests {
 
     #[test]
     fn rejects_empty_and_oversized_prompts() {
-        let model = Model::load(MODEL).unwrap();
-        let tok = tokenizer();
-        let mut engine = Engine::new(&model, &tok, 2);
+        let (mut engine, _, _) = setup(2);
         let mut s = Sampler::greedy();
         assert!(matches!(
-            engine.generate("", &params(4), &mut s, |_| {}),
+            engine.generate("", &params(4), &mut s, ignore),
             Err(Error::EmptyPrompt)
         ));
         assert!(matches!(
-            engine.generate("hello world", &params(4), &mut s, |_| {}),
+            engine.generate("hello world", &params(4), &mut s, ignore),
             Err(Error::ContextOverflow { .. })
         ));
     }

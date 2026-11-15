@@ -9,16 +9,22 @@
 //! milestones still to come (fast CPU kernels, MoE, CUDA).
 //!
 //! ```no_run
+//! use std::ops::ControlFlow;
+//! use std::sync::Arc;
+//!
 //! use inference::{Engine, GenerateParams, Model, Sampler, Tokenizer};
 //!
-//! let model = Model::load("Qwen3-0.6B-BF16.gguf")?;
-//! let tokenizer = Tokenizer::from_file("tokenizer.json")?;
+//! let model = Arc::new(Model::load("Qwen3-0.6B-BF16.gguf")?);
+//! let tokenizer = Arc::new(Tokenizer::from_file("tokenizer.json")?);
 //! let params = GenerateParams {
 //!     max_tokens: 32,
 //!     stop_tokens: tokenizer.token_id("<|im_end|>").into_iter().collect(),
 //! };
-//! let mut engine = Engine::new(&model, &tokenizer, 512);
-//! engine.generate("Hello,", &params, &mut Sampler::greedy(), |text| print!("{text}"))?;
+//! let mut engine = Engine::new(model, tokenizer, 512);
+//! engine.generate("Hello,", &params, &mut Sampler::greedy(), |text| {
+//!     print!("{text}");
+//!     ControlFlow::Continue(())
+//! })?;
 //! # Ok::<(), inference::Error>(())
 //! ```
 

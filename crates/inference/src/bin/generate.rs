@@ -6,7 +6,9 @@
 
 use std::error::Error;
 use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use inference::{Engine, GenerateParams, Model, Sampler, Tokenizer};
@@ -69,8 +71,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 fn run(a: &Args) -> Result<(), Box<dyn Error>> {
-    let model = Model::load(&a.model)?;
-    let tokenizer = Tokenizer::from_file(&a.tokenizer)?;
+    let model = Arc::new(Model::load(&a.model)?);
+    let tokenizer = Arc::new(Tokenizer::from_file(&a.tokenizer)?);
     let mut sampler = Sampler::new(a.temperature, a.top_p, a.seed)?;
     let params = GenerateParams {
         max_tokens: a.max_tokens,
@@ -83,18 +85,22 @@ fn run(a: &Args) -> Result<(), Box<dyn Error>> {
     let mut stdout = io::stdout().lock();
     let mut write_err = None;
     let start = Instant::now();
-    let out = Engine::new(&model, &tokenizer, a.ctx).generate(
+    let out = Engine::new(model, tokenizer, a.ctx).generate(
         &a.prompt,
         &params,
         &mut sampler,
         |text| {
-            // Keep generating even if stdout fails; the error is reported after.
-            if write_err.is_none()
-                && let Err(e) = stdout
-                    .write_all(text.as_bytes())
-                    .and_then(|()| stdout.flush())
+            // Stop generating once stdout fails (e.g. a closed pipe); the
+            // error is reported after.
+            match stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.flush())
             {
-                write_err = Some(e);
+                Ok(()) => ControlFlow::Continue(()),
+                Err(e) => {
+                    write_err = Some(e);
+                    ControlFlow::Break(())
+                }
             }
         },
     )?;
@@ -104,7 +110,8 @@ fn run(a: &Args) -> Result<(), Box<dyn Error>> {
     }
     writeln!(stdout)?;
     eprintln!(
-        "{} tokens in {secs:.2} s ({:.2} tokens/s, prompt included in the time), stop: {:?}",
+        "{} prompt + {} generated tokens in {secs:.2} s ({:.2} tokens/s, prompt included in the time), stop: {:?}",
+        out.prompt_tokens,
         out.tokens.len(),
         out.tokens.len() as f64 / secs,
         out.stop
