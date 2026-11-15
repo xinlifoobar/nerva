@@ -63,8 +63,9 @@ impl Default for SamplingParams {
 /// The result of a [`GenerateRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerateResponse {
-    /// Generated text, without a prefill, stop token or stop sequence.
-    pub content: String,
+    /// The reply, from [`Role::Assistant`]. Its content is the generated
+    /// text, without a prefill, stop token or stop sequence.
+    pub message: Message,
     /// Why generation ended.
     pub stop_reason: StopReason,
     /// Token counts.

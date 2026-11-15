@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::AppState;
-use crate::generate::GenerateError;
+use crate::error::GenerateError;
 use crate::ir::{GenerateRequest, GenerateResponse, Message, Role, SamplingParams, StopReason};
 
 /// Handles `POST /v1/messages`.
@@ -248,12 +248,12 @@ impl MessagesResponse {
         };
         // The API returns no block rather than an empty one, for example when
         // a prefilled reply ends at once.
-        let content = if resp.content.is_empty() {
+        let content = if resp.message.content.is_empty() {
             vec![]
         } else {
             vec![TextBlock {
                 kind: "text",
-                text: resp.content,
+                text: resp.message.content,
             }]
         };
         MessagesResponse {
@@ -585,7 +585,7 @@ mod tests {
             let mut v = serde_json::to_value(MessagesResponse::new(
                 MODEL.into(),
                 GenerateResponse {
-                    content: content.into(),
+                    message: msg(Role::Assistant, content),
                     stop_reason,
                     usage,
                 },

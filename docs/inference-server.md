@@ -137,7 +137,8 @@ pub struct SamplingParams {
 }
 
 pub struct GenerateResponse {
-    pub content: String,
+    /// The reply, with `role: Assistant`.
+    pub message: Message,
     pub stop_reason: StopReason,
     pub usage: Usage,
 }

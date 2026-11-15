@@ -13,6 +13,7 @@ use inference::gguf::GgufFile;
 use minijinja::syntax::SyntaxConfig;
 use minijinja::{Environment, ErrorKind, Value, context};
 
+use crate::error::TemplateError;
 use crate::ir::{Message, Role};
 
 const NAME: &str = "chat";
@@ -23,26 +24,6 @@ pub struct ChatTemplate {
     env: Environment<'static>,
     bos_token: String,
     eos_token: String,
-}
-
-/// A chat template that does not compile, is missing, or fails to render a
-/// conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TemplateError(String);
-
-impl fmt::Display for TemplateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "chat template: {}", self.0)
-    }
-}
-
-impl std::error::Error for TemplateError {}
-
-impl From<minijinja::Error> for TemplateError {
-    fn from(e: minijinja::Error) -> Self {
-        // The alternate form includes the template line that failed.
-        TemplateError(format!("{e:#}"))
-    }
 }
 
 impl ChatTemplate {

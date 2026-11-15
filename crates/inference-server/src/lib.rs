@@ -35,13 +35,15 @@ use std::sync::Arc;
 use axum::Router;
 use axum::routing::post;
 
+pub mod error;
 pub mod generate;
 pub mod ir;
 mod messages;
 pub mod template;
 
-pub use generate::{GenerateError, Generator};
-pub use template::{ChatTemplate, TemplateError};
+pub use error::{GenerateError, TemplateError};
+pub use generate::Generator;
+pub use template::ChatTemplate;
 
 /// What every request handler shares.
 pub struct AppState {

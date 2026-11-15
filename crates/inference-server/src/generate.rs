@@ -1,14 +1,14 @@
 //! Runs an IR [`GenerateRequest`] on the engine.
 
-use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use inference::{Engine, GenerateParams, Model, Sampler, Tokenizer};
 
-use crate::ir::{GenerateRequest, GenerateResponse, StopReason, Usage};
-use crate::template::{ChatTemplate, TemplateError};
+use crate::error::GenerateError;
+use crate::ir::{GenerateRequest, GenerateResponse, Message, Role, StopReason, Usage};
+use crate::template::ChatTemplate;
 
 /// Tokens that end a Qwen3 reply or document.
 const STOP_TOKENS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
@@ -25,65 +25,6 @@ pub struct Generator {
     /// Seed for the next request's sampler. A counter rather than a clock,
     /// so a fresh server replays the same samples for the same requests.
     next_seed: AtomicU64,
-}
-
-/// Why a request could not be served.
-#[derive(Debug)]
-pub enum GenerateError {
-    /// The prompt plus `max_tokens` does not fit in the context.
-    ContextTooLong {
-        /// Tokens in the rendered prompt.
-        prompt_tokens: usize,
-        /// Requested `max_tokens`.
-        max_tokens: u32,
-        /// The server's context length.
-        context_len: usize,
-    },
-    /// The chat template could not render the conversation, for example
-    /// because it raised an exception about the message order.
-    Template(TemplateError),
-    /// The engine failed.
-    Engine(inference::Error),
-}
-
-impl fmt::Display for GenerateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            GenerateError::ContextTooLong {
-                prompt_tokens,
-                max_tokens,
-                context_len,
-            } => write!(
-                f,
-                "prompt is {prompt_tokens} tokens; with max_tokens {max_tokens} \
-                 it exceeds the context length of {context_len} tokens"
-            ),
-            GenerateError::Template(e) => e.fmt(f),
-            GenerateError::Engine(e) => write!(f, "inference failed: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for GenerateError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            GenerateError::Engine(e) => Some(e),
-            GenerateError::Template(e) => Some(e),
-            GenerateError::ContextTooLong { .. } => None,
-        }
-    }
-}
-
-impl From<inference::Error> for GenerateError {
-    fn from(e: inference::Error) -> Self {
-        GenerateError::Engine(e)
-    }
-}
-
-impl From<TemplateError> for GenerateError {
-    fn from(e: TemplateError) -> Self {
-        GenerateError::Template(e)
-    }
 }
 
 impl Generator {
@@ -172,7 +113,10 @@ impl Generator {
             },
         };
         Ok(GenerateResponse {
-            content: text,
+            message: Message {
+                role: Role::Assistant,
+                content: text,
+            },
             stop_reason,
             usage: Usage {
                 input_tokens: count(out.prompt_tokens),
