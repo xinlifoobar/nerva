@@ -48,6 +48,10 @@ pub enum Error {
     /// crate's own error is kept only as its message, so that its types stay
     /// out of this crate's public API.
     Tokenizer(String),
+    /// Sampling parameters are out of range.
+    InvalidSamplerParams(String),
+    /// The prompt encodes to no tokens, so there is nothing to continue.
+    EmptyPrompt,
 }
 
 impl Error {
@@ -91,6 +95,8 @@ impl fmt::Display for Error {
                 "KV cache holds {capacity} tokens, but {requested} were requested"
             ),
             Error::Tokenizer(msg) => write!(f, "tokenizer error: {msg}"),
+            Error::InvalidSamplerParams(msg) => write!(f, "invalid sampler parameters: {msg}"),
+            Error::EmptyPrompt => write!(f, "the prompt is empty"),
         }
     }
 }
