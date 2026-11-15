@@ -149,9 +149,14 @@ impl Model {
         for (l, layer) in self.layers.iter().enumerate() {
             // Attention block.
             cpu::rms_norm(&s.x, &layer.attn_norm, c.rms_norm_eps, &mut s.xn);
-            self.matvec(&layer.q, &s.xn, &mut s.q);
-            self.matvec(&layer.k, &s.xn, &mut s.k);
-            self.matvec(&layer.v, &s.xn, &mut s.v);
+            matvecs(
+                &s.xn,
+                [
+                    (&layer.q, &mut s.q),
+                    (&layer.k, &mut s.k),
+                    (&layer.v, &mut s.v),
+                ],
+            );
             for head in s.q.chunks_exact_mut(hd) {
                 cpu::rms_norm_inplace(head, &layer.q_norm, c.rms_norm_eps);
                 cpu::rope_neox(head, pos, c.rope_theta);
@@ -192,8 +197,7 @@ impl Model {
 
             // Feed-forward block (SwiGLU).
             cpu::rms_norm(&s.x, &layer.ffn_norm, c.rms_norm_eps, &mut s.xn);
-            self.matvec(&layer.gate, &s.xn, &mut s.gate);
-            self.matvec(&layer.up, &s.xn, &mut s.up);
+            matvecs(&s.xn, [(&layer.gate, &mut s.gate), (&layer.up, &mut s.up)]);
             for (g, u) in s.gate.iter_mut().zip(&s.up) {
                 *g = cpu::silu(*g) * u;
             }
@@ -241,6 +245,15 @@ impl Scratch {
             up: vec![0.0; c.intermediate_size],
         }
     }
+}
+
+/// [`cpu::matvecs`] over model matrices, checking their shapes.
+fn matvecs<const N: usize>(x: &[f32], mats: [(&Matrix, &mut [f32]); N]) {
+    let mut mats = mats.map(|(m, out)| {
+        debug_assert_eq!(m.shape(), [out.len(), x.len()]);
+        (m.dtype(), m.bytes(), out)
+    });
+    cpu::matvecs(x, &mut mats);
 }
 
 fn add(x: &mut [f32], y: &[f32]) {
