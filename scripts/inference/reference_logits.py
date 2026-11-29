@@ -24,7 +24,12 @@ N u32 token ids, then N*V f32 logits (row per token).
 Both modes also write `<stem>-q8_0.*` and `<stem>-q4_0.*`: the BF16 file with
 every 2-D tensor quantised by llama.cpp's gguf-py (the equivalent of
 `llama-quantize --pure`), and `transformers` logits for the model with those
-quantised weights dequantised back to float32.
+quantised weights dequantised back to float32. Next to each of those it writes
+`<stem>-q8_0.llama.bin` and `<stem>-q4_0.llama.bin`, the same layout, with the
+logits llama.cpp's CPU backend computes for the quantised GGUF file. These come
+from `llama_logits/llama_logits.cpp`, which the script builds against the
+llama.cpp checkout under `build-nerva-llama-logits/` (CMake from
+scripts/requirements.txt and a C++17 compiler).
 """
 
 import argparse
@@ -167,13 +172,39 @@ def quantize_gguf(llama_cpp: Path, src: Path, dst: Path, qtype_name: str, model:
     assert not missing, missing
 
 
+def build_llama_logits(llama_cpp: Path) -> Path:
+    """Builds `llama_logits` against `llama_cpp` and returns its path."""
+    src = Path(__file__).resolve().parent / "llama_logits"
+    build = llama_cpp / "build-nerva-llama-logits"
+    cmake = [sys.executable, "-m", "cmake"]
+    subprocess.run(
+        [*cmake, "-S", str(src), "-B", str(build), f"-DLLAMA_CPP={llama_cpp.resolve()}",
+         "-DCMAKE_BUILD_TYPE=Release"],
+        check=True,
+    )
+    subprocess.run([*cmake, "--build", str(build), "--config", "Release", "--parallel"], check=True)
+    # Multi-config generators (Visual Studio) put the binary in a subdirectory.
+    for exe in [build / "llama_logits", build / "Release" / "llama_logits.exe", build / "llama_logits.exe"]:
+        if exe.exists():
+            return exe
+    raise FileNotFoundError(f"llama_logits not found under {build}")
+
+
 def write_quantised(llama_cpp: Path, gguf: Path, model: torch.nn.Module, tokens: list[int]) -> None:
     """Writes the Q8_0 and Q4_0 copies of `gguf` next to it, with their
-    references. Overwrites `model`'s 2-D parameters."""
+    `transformers` and llama.cpp references. Overwrites `model`'s 2-D
+    parameters."""
+    llama_logits = build_llama_logits(llama_cpp)
     for qtype in ["Q8_0", "Q4_0"]:
         out = gguf.with_name(f"{gguf.stem}-{qtype.lower()}")
         quantize_gguf(llama_cpp, gguf, out.with_suffix(".gguf"), qtype, model)
         write_ref(out.with_suffix(".ref.bin"), tokens, reference(model, tokens))
+        # Takes its token ids from the `.ref.bin` just written.
+        subprocess.run(
+            [str(llama_logits), str(out.with_suffix(".gguf")), str(out.with_suffix(".ref.bin")),
+             str(out.with_suffix(".llama.bin"))],
+            check=True,
+        )
 
 
 def tiny(llama_cpp: Path, out_dir: Path) -> None:

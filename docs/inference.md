@@ -2,15 +2,16 @@
 
 > **Status:** M0 is implemented: GGUF loading (`F32`, `F16`, `BF16`) and a
 > reference Qwen3 dense forward pass on the CPU. M0.5 adds the `gguf-dump`
-> inspection tool. M1 is in progress: `Q8_0` and `Q4_0` load and run through
+> inspection tool. M1 is done: `Q8_0` and `Q4_0` load and run through
 > scalar reference kernels, `gguf-dump blocks` shows their scales and stored
 > integers, and the `tokenizer` module loads `tokenizer.json`. `sampler`
 > (greedy, temperature, top-p) and `engine` (single-sequence generate loop
 > with streaming text) generate text, and the `generate` tool runs them on a
 > GGUF file. The first fast CPU path is in: AVX2 dot products,
 > chosen at run time, with matvec rows and attention heads spread across
-> cores by rayon. The llama.cpp comparison is still design, as is everything
-> after M1.
+> cores by rayon. Quantised logits match llama.cpp within its own
+> build-to-build spread (see [Reference checks](#reference-checks)).
+> Everything after M1 is still design.
 
 This document describes the first version of the `inference` crate: a minimal
 engine that serves a Mixture-of-Experts (MoE) model on one local machine, using
@@ -261,15 +262,25 @@ pinned llama.cpp commit are in
   ids as `transformers`. Point `NERVA_QWEN3_DIR` at the output directory and
   run `cargo test -p inference --release -- --ignored`.
 
-**TODO: check against llama.cpp too.** The quantised references above come
-from `transformers`, which keeps activations in float, so they differ from the
-engine by design: on Qwen3-0.6B by about 0.6, and by up to 5.0 at position 0.
-A one-off comparison showed that llama.cpp's CPU backend has the same error
-against `transformers`, and that the engine is within 0.65 of llama.cpp, which
-is also how far llama.cpp's scalar and AVX2 builds are from each other. The
-script should write llama.cpp logits next to each `.ref.bin`, and the tests
-should check both: `transformers` for the float path, llama.cpp for the
-quantised path, with a tolerance taken from that build-to-build spread.
+The quantised `transformers` references keep activations in float, so they
+differ from the engine by design: on Qwen3-0.6B by about 0.6, and by up to 5.0
+at position 0, where a few huge activations make Q8_0 blocks lose the rest of
+their values. The tests therefore also check each quantised file against
+llama.cpp, which quantises activations the same way. The script builds
+`scripts/inference/llama_logits`, a small program that runs llama.cpp's CPU
+backend on the file and writes `<stem>.llama.bin` next to the `.ref.bin`:
+
+- It uses llama.cpp's portable C kernels (no SIMD, no weight repacking), so
+  the references don't depend on the machine that made them, with an F32 K/V
+  cache and no flash attention, as in the engine. Thread count does not change
+  its output.
+- On the tiny model the engine matches it to 2.4e-7, apart from one logit at
+  8.0e-3 where a Q8_0 activation rounds the other way. The tolerance is 0.03.
+- On real models the order of float additions matters: llama.cpp's C and AVX2
+  builds differ by up to 0.55 (Qwen3-0.6B) and 1.17 (Qwen3-4B), and the
+  engine is within 0.69 and 0.80 of the C build. The tolerance is 1.5, at
+  every position, and the best token must agree wherever the reference's lead
+  is larger than that.
 
 ## Module layout
 
