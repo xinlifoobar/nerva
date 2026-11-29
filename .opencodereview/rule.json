@@ -1,0 +1,9 @@
+{
+  "include": ["**/*.md"],
+  "rules": [
+    {
+      "path": "**/*.md",
+      "rule": "Review this documentation for correctness against the code in the repository. Check that commands, flags, file paths, crate and binary names, and described behaviour match what the code does now. Check that crate boundaries and dependency directions agree with AGENTS.md and docs/architecture.md, and that README.md, CONTRIBUTING.md and AGENTS.md do not contradict each other. Flag broken relative links and statements that are ambiguous or wrong. Do not comment on wording style or formatting."
+    }
+  ]
+}
