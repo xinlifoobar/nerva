@@ -2,7 +2,8 @@ name: OpenCodeReview
 
 # PR review by alibaba/open-code-review in delegation mode: the `ocr` CLI picks the
 # files and supplies the review rules, and Claude Code (through claude-code-action,
-# with the same CLAUDE_CODE_OAUTH_TOKEN as the Claude review) does the review.
+# with the CLAUDE_CODE_OAUTH_TOKEN secret) does the review. It replaces the old
+# Claude Code Review workflow (code-review plugin).
 # Delegation mode needs no separate LLM key. See
 # https://github.com/alibaba/open-code-review/blob/main/plugins/open-code-review/README.md
 
