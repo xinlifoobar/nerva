@@ -1,4 +1,5 @@
-//! Checks a real Qwen3 model against `transformers`.
+//! Checks a real Qwen3 model against `transformers`, and its quantised copies
+//! against llama.cpp too.
 //!
 //! Needs files from `scripts/inference/reference_logits.py model`, so it is
 //! ignored by default. Run with:
@@ -38,14 +39,7 @@ fn real_model_logits_match_transformers() {
 // Qwen3-0.6B that alone moves logits (of about 20) by up to 0.63 at positions
 // 1 and later; the tolerance is about 3x that. With float activations the
 // engine matches the reference to 1e-3, so the weights are read correctly.
-//
-// TODO: check the quantised models against llama.cpp as well as
-// `transformers`. Measured once by hand on Qwen3-0.6B: llama.cpp's CPU
-// backend has the same error against `transformers` (5.0 for Q8_0 and 1.0 for
-// Q4_0 at position 0), the engine is within 0.08 of llama.cpp at position 0
-// and 0.65 after it, and llama.cpp's own scalar and AVX2 builds differ by as
-// much. With llama.cpp logits next to each `.ref.bin`, position 0 no longer
-// needs skipping and the tolerance can come from that build-to-build spread.
+// The llama.cpp tests below check the quantised path itself.
 const QUANTISED_TOL: f32 = 2.0;
 
 /// Compares a quantised model with its reference, from position 1 on.
@@ -56,18 +50,21 @@ const QUANTISED_TOL: f32 = 2.0;
 /// the reference's two best tokens are only 0.02 apart.
 fn check_quantised(stem: &str) {
     let (logits, r) = load(stem);
+    check_rows(&logits, &r, 1, QUANTISED_TOL);
+}
+
+/// Checks every row from `skip` on against `r`: values within `tol`, and the
+/// same best token wherever the reference's lead over the runner-up is more
+/// than `tol`.
+fn check_rows(logits: &[f32], r: &Reference, skip: usize, tol: f32) {
     let rows = logits
         .chunks_exact(r.vocab)
         .zip(r.logits.chunks_exact(r.vocab))
         .enumerate();
-    for (i, (a, e)) in rows.skip(1) {
+    for (i, (a, e)) in rows.skip(skip) {
         let diff = max_abs_diff(a, e);
         eprintln!("position {i}: max abs diff {diff:e}");
-        assert!(
-            diff <= QUANTISED_TOL,
-            "position {i}: max abs diff {diff} > {QUANTISED_TOL}"
-        );
-        // The best token must agree wherever the reference is decisive.
+        assert!(diff <= tol, "position {i}: max abs diff {diff} > {tol}");
         let best = argmax(e);
         let runner_up = e
             .iter()
@@ -75,10 +72,26 @@ fn check_quantised(stem: &str) {
             .filter(|(j, _)| *j != best)
             .map(|(_, v)| *v)
             .fold(f32::NEG_INFINITY, f32::max);
-        if e[best] - runner_up > QUANTISED_TOL {
+        if e[best] - runner_up > tol {
             assert_eq!(argmax(a), best, "argmax differs at position {i}");
         }
     }
+}
+
+// llama.cpp's portable C build and its AVX2 build differ by up to 0.55 on
+// Qwen3-0.6B and 1.17 on Qwen3-4B: the same integer block sums, added up in a
+// different order, drift apart over the layers. The engine is within 0.69 and
+// 0.80 of the C build. The tolerance sits just above the build-to-build
+// spread, so the engine is held to the standard llama.cpp holds itself to.
+const LLAMA_CPP_TOL: f32 = 1.5;
+
+/// Compares a quantised model with llama.cpp's CPU backend running the same
+/// file (`<stem>.llama.bin`), at every position. Unlike `transformers`,
+/// llama.cpp also quantises activations, so position 0 needs no exception.
+fn check_quantised_llama_cpp(stem: &str) {
+    let (logits, _) = load(stem);
+    let r = Reference::load(format!("{}/{stem}.llama.bin", dir()));
+    check_rows(&logits, &r, 0, LLAMA_CPP_TOL);
 }
 
 #[test]
@@ -91,6 +104,18 @@ fn real_q8_0_logits_match_dequantised_reference() {
 #[ignore = "needs a real model; set NERVA_QWEN3_DIR"]
 fn real_q4_0_logits_match_dequantised_reference() {
     check_quantised("model-q4_0");
+}
+
+#[test]
+#[ignore = "needs a real model; set NERVA_QWEN3_DIR"]
+fn real_q8_0_logits_match_llama_cpp() {
+    check_quantised_llama_cpp("model-q8_0");
+}
+
+#[test]
+#[ignore = "needs a real model; set NERVA_QWEN3_DIR"]
+fn real_q4_0_logits_match_llama_cpp() {
+    check_quantised_llama_cpp("model-q4_0");
 }
 
 /// `PROMPT` in `scripts/inference/reference_logits.py`; keep the two in sync.
