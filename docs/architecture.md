@@ -42,7 +42,9 @@ Expected to cover model loading, tokenization, chat templates, attention, KV
 cache, MoE expert execution, sampling and request scheduling. It knows nothing
 about agents, tools or sessions: it turns a conversation into a prompt with the
 model's own template, and token input into token output.
-See [inference.md](inference.md) for the design of the first version.
+See [inference.md](inference.md) for the design of the first version, and
+[model-support.md](model-support.md) for how it supports more than one model
+architecture.
 
 ### `inference-server`
 
