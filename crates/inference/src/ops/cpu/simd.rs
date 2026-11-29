@@ -1,15 +1,14 @@
 //! SIMD versions of the hot dot products, chosen at run time.
 //!
-//! Each public function checks CPU support on every call and falls back to the
-//! scalar reference in [`super`]. The check is a cached atomic load, which is
-//! negligible next to a row of a few thousand elements, and keeping it next to
-//! the `unsafe` call makes the call's safety local.
+//! Only x86-64 has SIMD versions (AVX2, FMA and F16C). Each public function
+//! checks CPU support on every call and falls back to the scalar reference in
+//! [`super`], which other architectures always use. The check is a cached
+//! atomic load, which is negligible next to a row of a few thousand elements,
+//! and keeping it next to the `unsafe` call makes the call's safety local.
 //!
 //! The integer sum of each block is exact, as in the scalar kernels; only the
 //! order in which the f32 block results are added differs. That is the same
 //! difference as between llama.cpp's scalar and SIMD builds.
-
-use super::{Q8_0_BYTES, QK};
 
 /// Dot product of a row of `Q8_0` blocks with `Q8_0` blocks of `x`.
 pub(super) fn row_dot_q8_0(w: &[u8], x: &[u8]) -> f32 {
@@ -19,11 +18,6 @@ pub(super) fn row_dot_q8_0(w: &[u8], x: &[u8]) -> f32 {
         // SAFETY: `has_avx2` checked every feature the function enables.
         return unsafe { x86::row_dot::<false>(w, x) };
     }
-    #[cfg(target_arch = "aarch64")]
-    #[allow(unsafe_code)]
-    // SAFETY: NEON is part of the aarch64 baseline.
-    return unsafe { neon::row_dot::<false>(w, x) };
-    #[allow(unreachable_code)]
     super::row_dot_q8_0(w, x)
 }
 
@@ -35,11 +29,6 @@ pub(super) fn row_dot_q4_0(w: &[u8], x: &[u8]) -> f32 {
         // SAFETY: `has_avx2` checked every feature the function enables.
         return unsafe { x86::row_dot::<true>(w, x) };
     }
-    #[cfg(target_arch = "aarch64")]
-    #[allow(unsafe_code)]
-    // SAFETY: NEON is part of the aarch64 baseline.
-    return unsafe { neon::row_dot::<true>(w, x) };
-    #[allow(unreachable_code)]
     super::row_dot_q4_0(w, x)
 }
 
@@ -52,11 +41,6 @@ pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: `has_avx2` checked every feature the function enables.
         return unsafe { x86::dot(a, b) };
     }
-    #[cfg(target_arch = "aarch64")]
-    #[allow(unsafe_code)]
-    // SAFETY: NEON is part of the aarch64 baseline.
-    return unsafe { neon::dot(a, b) };
-    #[allow(unreachable_code)]
     super::scalar_dot(a, b)
 }
 
@@ -68,21 +52,20 @@ fn has_avx2() -> bool {
         && is_x86_feature_detected!("f16c")
 }
 
-/// The number of whole blocks a weight row and `x` share, checking that both
-/// hold that many.
-fn n_blocks(w: &[u8], block_bytes: usize, x: &[u8]) -> usize {
-    let n = w.len() / block_bytes;
-    assert_eq!(w.len(), n * block_bytes, "weight row is not whole blocks");
-    assert!(x.len() >= n * Q8_0_BYTES, "x has fewer blocks than the row");
-    n
-}
-
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
 
-    use super::{Q8_0_BYTES, QK, n_blocks};
-    use crate::ops::cpu::Q4_0_BYTES;
+    use crate::ops::cpu::{Q4_0_BYTES, Q8_0_BYTES, QK};
+
+    /// The number of whole blocks a weight row and `x` share, checking that both
+    /// hold that many.
+    fn n_blocks(w: &[u8], block_bytes: usize, x: &[u8]) -> usize {
+        let n = w.len() / block_bytes;
+        assert_eq!(w.len(), n * block_bytes, "weight row is not whole blocks");
+        assert!(x.len() >= n * Q8_0_BYTES, "x has fewer blocks than the row");
+        n
+    }
 
     /// Row dot product for `Q4_0` (`Q4 = true`) or `Q8_0` weights, following
     /// llama.cpp's AVX2 `ggml_vec_dot_q{4,8}_0_q8_0`.
@@ -194,96 +177,10 @@ mod x86 {
     }
 }
 
-/// NEON is part of the aarch64 baseline, so these need no run-time check,
-/// but Rust still requires the `target_feature` attribute and an `unsafe` call.
-#[cfg(target_arch = "aarch64")]
-mod neon {
-    use std::arch::aarch64::*;
-
-    use super::{Q8_0_BYTES, QK, n_blocks};
-    use crate::ops::cpu::{Q4_0_BYTES, block_scale};
-
-    /// Row dot product for `Q4_0` (`Q4 = true`) or `Q8_0` weights.
-    #[target_feature(enable = "neon")]
-    pub(super) fn row_dot<const Q4: bool>(w: &[u8], x: &[u8]) -> f32 {
-        let wb = if Q4 { Q4_0_BYTES } else { Q8_0_BYTES };
-        let n = n_blocks(w, wb, x);
-        let mut acc = vdupq_n_f32(0.0);
-        for (wb, xb) in w
-            .chunks_exact(wb)
-            .zip(x.as_chunks::<Q8_0_BYTES>().0)
-            .take(n)
-        {
-            let d = block_scale(wb) * block_scale(xb);
-            let (w0, w1) = if Q4 {
-                // Low nibbles are elements 0..16, high nibbles 16..32.
-                let raw = load_u8(&wb[2..]);
-                let lo = vreinterpretq_s8_u8(vandq_u8(raw, vdupq_n_u8(0x0f)));
-                let hi = vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw));
-                (vsubq_s8(lo, vdupq_n_s8(8)), vsubq_s8(hi, vdupq_n_s8(8)))
-            } else {
-                (load_s8(&wb[2..]), load_s8(&wb[2 + QK / 2..]))
-            };
-            let (x0, x1) = (load_s8(&xb[2..]), load_s8(&xb[2 + QK / 2..]));
-            let sum = vaddq_s32(mul_sum_i8(w0, x0), mul_sum_i8(w1, x1));
-            acc = vmlaq_n_f32(acc, vcvtq_f32_s32(sum), d);
-        }
-        vaddvq_f32(acc)
-    }
-
-    /// Products of 16 signed byte pairs, summed into 4 i32 lanes. Each i16
-    /// product is at most 127·127, so widening before adding cannot overflow.
-    #[target_feature(enable = "neon")]
-    fn mul_sum_i8(a: int8x16_t, b: int8x16_t) -> int32x4_t {
-        let lo = vmull_s8(vget_low_s8(a), vget_low_s8(b));
-        let hi = vmull_high_s8(a, b);
-        vaddq_s32(vpaddlq_s16(lo), vpaddlq_s16(hi))
-    }
-
-    #[target_feature(enable = "neon")]
-    pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
-        let mut acc = [vdupq_n_f32(0.0); 4];
-        let (a16, a_tail) = a.as_chunks::<16>();
-        let (b16, b_tail) = b.as_chunks::<16>();
-        for (a, b) in a16.iter().zip(b16) {
-            for (i, acc) in acc.iter_mut().enumerate() {
-                *acc = vfmaq_f32(*acc, load_f32(&a[i * 4..]), load_f32(&b[i * 4..]));
-            }
-        }
-        let sum = vaddq_f32(vaddq_f32(acc[0], acc[1]), vaddq_f32(acc[2], acc[3]));
-        vaddvq_f32(sum) + crate::ops::cpu::scalar_dot(a_tail, b_tail)
-    }
-
-    #[target_feature(enable = "neon")]
-    fn load_u8(b: &[u8]) -> uint8x16_t {
-        let b = &b[..16];
-        #[allow(unsafe_code)]
-        // SAFETY: `b` has 16 readable bytes; `vld1q` has no alignment requirement.
-        unsafe {
-            vld1q_u8(b.as_ptr())
-        }
-    }
-
-    #[target_feature(enable = "neon")]
-    fn load_s8(b: &[u8]) -> int8x16_t {
-        vreinterpretq_s8_u8(load_u8(b))
-    }
-
-    #[target_feature(enable = "neon")]
-    fn load_f32(v: &[f32]) -> float32x4_t {
-        let v = &v[..4];
-        #[allow(unsafe_code)]
-        // SAFETY: `v` has 4 readable f32s; `vld1q` has no alignment requirement.
-        unsafe {
-            vld1q_f32(v.as_ptr())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::cpu::{Q4_0_BYTES, quantize_q8_0};
+    use crate::ops::cpu::{Q4_0_BYTES, Q8_0_BYTES, QK, quantize_q8_0};
 
     /// Deterministic pseudo-random values in `[-1, 1)`.
     fn values(n: usize, seed: u32) -> Vec<f32> {
