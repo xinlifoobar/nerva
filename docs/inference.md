@@ -325,8 +325,8 @@ Windows is a first-class target, alongside Linux.
   Today it has an AVX2+FMA+F16C version, picked at run time, with a scalar
   fallback. AVX-512 and AVX-VNNI are later work. On CPUs with performance and
   efficiency cores, compute threads should run on performance cores. Kernels
-  run on whichever rayon pool the caller sets up, and `generate` defaults to
-  half the logical CPUs (`--threads` overrides it): on a 22-thread Core Ultra,
+  run on whichever rayon pool the caller sets up, and `generate` and
+  `nerva-server` default to half the logical CPUs (`--threads` overrides it): on a 22-thread Core Ultra,
   decode was fastest with 8 to 12 threads and about 25% slower with all 22.
   Pinning threads to performance cores is later work.
 - **SSD tier (M5).** Windows has no `io_uring`. Use unbuffered positioned reads
