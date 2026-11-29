@@ -79,11 +79,7 @@ mod x86 {
         for (wb, xb) in w.chunks_exact(block_bytes).zip(x).take(n) {
             let d = _mm256_set1_ps(scale_product(wb, xb));
             let qw = if Q4 {
-                // Low nibbles are elements 0..16, high nibbles 16..32.
-                let raw = load_128(&wb[2..]);
-                let both = _mm256_set_m128i(_mm_srli_epi16::<4>(raw), raw);
-                let nibbles = _mm256_and_si256(both, _mm256_set1_epi8(0x0f));
-                _mm256_sub_epi8(nibbles, _mm256_set1_epi8(8))
+                unpack_q4_0(&wb[2..])
             } else {
                 load_256(&wb[2..])
             };
@@ -91,6 +87,24 @@ mod x86 {
             acc = _mm256_fmadd_ps(d, mul_sum_i8(qw, qx), acc);
         }
         hsum(acc)
+    }
+
+    /// Unpacks one `Q4_0` block's 16 data bytes into its 32 weights as `i8`,
+    /// in element order. Byte i holds element i in its low 4 bits and
+    /// element i + 16 in its high 4 bits.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    fn unpack_q4_0(data: &[u8]) -> __m256i {
+        let bytes = load_128(data);
+        // There is no per-byte shift, so shift 16-bit lanes: each byte's high
+        // 4 bits move into its low 4 bits, with bits of the next byte above them.
+        let high_down = _mm_srli_epi16::<4>(bytes);
+        // Low 128 bits: elements 0..16. High 128 bits: elements 16..32.
+        let both = _mm256_set_m128i(high_down, bytes);
+        // Keep each byte's low 4 bits (0..=15); this also clears the bits the
+        // 16-bit shift brought in from the neighbouring byte.
+        let nibbles = _mm256_and_si256(both, _mm256_set1_epi8(0x0f));
+        // Values are stored with an offset of 8: 0..=15 becomes -8..=7.
+        _mm256_sub_epi8(nibbles, _mm256_set1_epi8(8))
     }
 
     /// The product of the f16 scales at the start of two blocks, converted
