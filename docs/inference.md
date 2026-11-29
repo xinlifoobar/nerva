@@ -7,8 +7,10 @@
 > integers, and the `tokenizer` module loads `tokenizer.json`. `sampler`
 > (greedy, temperature, top-p) and `engine` (single-sequence generate loop
 > with streaming text) generate text, and the `generate` tool runs them on a
-> GGUF file. The fast CPU path and the llama.cpp comparison are still
-> design, as is everything after M1.
+> GGUF file. The first fast CPU path is in: AVX2 dot products,
+> chosen at run time, with matvec rows and attention heads spread across
+> cores by rayon. The llama.cpp comparison is still design, as is everything
+> after M1.
 
 This document describes the first version of the `inference` crate: a minimal
 engine that serves a Mixture-of-Experts (MoE) model on one local machine, using
@@ -284,7 +286,7 @@ and a test builds a model from an in-memory source to keep it that way.
 | `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
 | `chat` | API-independent chat types: `Message`, `Role`, `GenerateRequest`, `GenerateResponse`, `StopReason`, `Usage`. The IR of [inference-server.md](inference-server.md#ir) |
 | `chat_template` | `ChatTemplate`: render a conversation into a prompt with the model's Jinja template (`tokenizer.chat_template`). See [inference-server.md](inference-server.md#chat-template) |
-| `ops::cpu` | matmul (including quantised), RMSNorm, RoPE, softmax, SiLU |
+| `ops::cpu` | matmul (including quantised), RMSNorm, RoPE, softmax, SiLU. Scalar reference kernels, plus SIMD dot products in `ops::cpu::simd` that are tested against them |
 | `ops::cuda` | GPU kernels, behind the `cuda` feature (from M3) |
 | `kv_cache` | Contiguous per-layer KV buffers. No paging |
 | `moe` | Router, top-k selection, expert placement and caching (from M2) |
@@ -300,6 +302,7 @@ Following the project's rule of few dependencies:
 | `memmap2` | Memory-mapped weight files |
 | `half` | bf16 and f16 types |
 | `tokenizers` | BPE tokenizer. Writing our own is possible later but not needed now |
+| `rayon` | Work-stealing thread pool for matvec rows and attention heads. No Rust crate has fast GGUF block-quantised kernels (only ggml in C, or all of candle), so the kernels themselves are ours |
 | `minijinja`, `minijinja-contrib` | Models' Jinja chat templates; `contrib` adds the Python string methods Hugging Face templates call |
 | `cudarc` | CUDA driver, cuBLAS and NVRTC bindings. Optional, behind `cuda` |
 
@@ -318,9 +321,14 @@ Windows is a first-class target, alongside Linux.
 - **Kernels compile at runtime with NVRTC.** This avoids running `nvcc` from
   `build.rs`, which is a common source of Windows build problems. Dense bf16
   GEMM uses cuBLAS.
-- **CPU kernels use `std::arch`.** The main hot path is a 4-bit dot product with
-  AVX2, and AVX-512 where available. On CPUs with performance and efficiency
-  cores, compute threads should run on performance cores.
+- **CPU kernels use `std::arch`.** The main hot path is a 4-bit dot product.
+  Today it has an AVX2+FMA+F16C version, picked at run time, with a scalar
+  fallback. AVX-512 and AVX-VNNI are later work. On CPUs with performance and
+  efficiency cores, compute threads should run on performance cores. Kernels
+  run on whichever rayon pool the caller sets up, and `generate` defaults to
+  half the logical CPUs (`--threads` overrides it): on a 22-thread Core Ultra,
+  decode was fastest with 8 to 12 threads and about 25% slower with all 22.
+  Pinning threads to performance cores is later work.
 - **SSD tier (M5).** Windows has no `io_uring`. Use unbuffered positioned reads
   (`FILE_FLAG_NO_BUFFERING`) on a thread pool, or the Windows 11 I/O ring API.
   Until then the OS page cache is the RAM tier, and `PrefetchVirtualMemory`

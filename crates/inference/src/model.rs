@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::gguf::GgufFile;
@@ -113,9 +115,14 @@ impl Model {
         // Tokens are processed one at a time. For a causal model this gives the
         // same result as processing them together; batching prefill is a speed
         // optimisation for later.
-        for (&token, out) in tokens.iter().zip(logits.chunks_exact_mut(c.vocab_size)) {
-            self.step(token, cache, &mut s, out);
-        }
+        // Run the steps on a rayon worker, so the many small parallel calls
+        // inside each step fork from the pool instead of each being injected
+        // into it from outside.
+        rayon::scope(|_| {
+            for (&token, out) in tokens.iter().zip(logits.chunks_exact_mut(c.vocab_size)) {
+                self.step(token, cache, &mut s, out);
+            }
+        });
         Ok(logits)
     }
 
@@ -142,9 +149,14 @@ impl Model {
         for (l, layer) in self.layers.iter().enumerate() {
             // Attention block.
             cpu::rms_norm(&s.x, &layer.attn_norm, c.rms_norm_eps, &mut s.xn);
-            self.matvec(&layer.q, &s.xn, &mut s.q);
-            self.matvec(&layer.k, &s.xn, &mut s.k);
-            self.matvec(&layer.v, &s.xn, &mut s.v);
+            matvecs(
+                &s.xn,
+                [
+                    (&layer.q, &mut s.q),
+                    (&layer.k, &mut s.k),
+                    (&layer.v, &mut s.v),
+                ],
+            );
             for head in s.q.chunks_exact_mut(hd) {
                 cpu::rms_norm_inplace(head, &layer.q_norm, c.rms_norm_eps);
                 cpu::rope_neox(head, pos, c.rope_theta);
@@ -157,33 +169,35 @@ impl Model {
 
             let (keys, values) = cache.layer(l, pos + 1);
             let kv_stride = c.n_kv_heads * hd;
-            for (h, (q, out)) in
-                s.q.chunks_exact(hd)
-                    .zip(s.attn.chunks_exact_mut(hd))
-                    .enumerate()
-            {
-                let kv_off = (h / group) * hd;
-                let scores = &mut s.scores[..=pos];
-                for (t, score) in scores.iter_mut().enumerate() {
-                    let k = &keys[t * kv_stride + kv_off..][..hd];
-                    *score = cpu::dot(q, k) * scale;
-                }
-                cpu::softmax(scores);
-                out.fill(0.0);
-                for (t, &p) in scores.iter().enumerate() {
-                    let v = &values[t * kv_stride + kv_off..][..hd];
-                    for (o, v) in out.iter_mut().zip(v) {
-                        *o += p * v;
+            let n_scores = s.scores.len() / c.n_heads;
+            // Heads are independent, so each runs as its own rayon task with
+            // its own slice of the scores buffer.
+            s.q.par_chunks_exact(hd)
+                .zip(s.attn.par_chunks_exact_mut(hd))
+                .zip(s.scores.par_chunks_exact_mut(n_scores))
+                .enumerate()
+                .for_each(|(h, ((q, out), scores))| {
+                    let kv_off = (h / group) * hd;
+                    let scores = &mut scores[..=pos];
+                    for (t, score) in scores.iter_mut().enumerate() {
+                        let k = &keys[t * kv_stride + kv_off..][..hd];
+                        *score = cpu::dot(q, k) * scale;
                     }
-                }
-            }
+                    cpu::softmax(scores);
+                    out.fill(0.0);
+                    for (t, &p) in scores.iter().enumerate() {
+                        let v = &values[t * kv_stride + kv_off..][..hd];
+                        for (o, v) in out.iter_mut().zip(v) {
+                            *o += p * v;
+                        }
+                    }
+                });
             self.matvec(&layer.o, &s.attn, &mut s.xn);
             add(&mut s.x, &s.xn);
 
             // Feed-forward block (SwiGLU).
             cpu::rms_norm(&s.x, &layer.ffn_norm, c.rms_norm_eps, &mut s.xn);
-            self.matvec(&layer.gate, &s.xn, &mut s.gate);
-            self.matvec(&layer.up, &s.xn, &mut s.up);
+            matvecs(&s.xn, [(&layer.gate, &mut s.gate), (&layer.up, &mut s.up)]);
             for (g, u) in s.gate.iter_mut().zip(&s.up) {
                 *g = cpu::silu(*g) * u;
             }
@@ -225,11 +239,21 @@ impl Scratch {
             k: vec![0.0; kv_dim],
             v: vec![0.0; kv_dim],
             attn: vec![0.0; c.n_heads * c.head_dim],
-            scores: vec![0.0; max_positions],
+            // One row of `max_positions` scores per query head.
+            scores: vec![0.0; c.n_heads * max_positions],
             gate: vec![0.0; c.intermediate_size],
             up: vec![0.0; c.intermediate_size],
         }
     }
+}
+
+/// [`cpu::matvecs`] over model matrices, checking their shapes.
+fn matvecs<const N: usize>(x: &[f32], mats: [(&Matrix, &mut [f32]); N]) {
+    let mut mats = mats.map(|(m, out)| {
+        debug_assert_eq!(m.shape(), [out.len(), x.len()]);
+        (m.dtype(), m.bytes(), out)
+    });
+    cpu::matvecs(x, &mut mats);
 }
 
 fn add(x: &mut [f32], y: &[f32]) {
