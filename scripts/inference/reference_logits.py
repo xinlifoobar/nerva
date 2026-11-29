@@ -249,7 +249,12 @@ def real(llama_cpp: Path, hf_dir: Path, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     convert(llama_cpp, hf_dir, out_dir / "model.gguf", no_vocab=False)
     # The engine tokenises with the original tokenizer.json, not GGUF metadata.
-    shutil.copy(hf_dir / "tokenizer.json", out_dir / "tokenizer.json")
+    # Copy the bytes only: files in the Hugging Face cache are read-only, and
+    # copying their mode as well would make the next run fail to overwrite
+    # this one.
+    dst = out_dir / "tokenizer.json"
+    dst.unlink(missing_ok=True)
+    shutil.copyfile(hf_dir / "tokenizer.json", dst)
     tokens = AutoTokenizer.from_pretrained(hf_dir)(PROMPT)["input_ids"]
     model = AutoModelForCausalLM.from_pretrained(
         hf_dir, dtype=torch.float32, attn_implementation="eager"
