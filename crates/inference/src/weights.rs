@@ -116,6 +116,14 @@ impl Value {
         }
     }
 
+    /// The value as a bool, if it is a bool.
+    pub fn as_bool(&self) -> Option<bool> {
+        match *self {
+            Value::Bool(v) => Some(v),
+            _ => None,
+        }
+    }
+
     /// The value as a string slice, if it is a string.
     pub fn as_str(&self) -> Option<&str> {
         match self {
@@ -152,6 +160,33 @@ impl<'a> TryFrom<&'a Value> for &'a str {
 
     fn try_from(v: &'a Value) -> std::result::Result<Self, WrongValueType> {
         v.as_str().ok_or(WrongValueType)
+    }
+}
+
+impl TryFrom<&Value> for Vec<u64> {
+    type Error = WrongValueType;
+
+    /// Accepts an array whose elements all convert to `u64`.
+    fn try_from(v: &Value) -> std::result::Result<Self, WrongValueType> {
+        match v {
+            Value::Array(items) => items.iter().map(u64::try_from).collect(),
+            _ => Err(WrongValueType),
+        }
+    }
+}
+
+impl TryFrom<&Value> for Vec<bool> {
+    type Error = WrongValueType;
+
+    /// Accepts an array of bools.
+    fn try_from(v: &Value) -> std::result::Result<Self, WrongValueType> {
+        match v {
+            Value::Array(items) => items
+                .iter()
+                .map(|v| v.as_bool().ok_or(WrongValueType))
+                .collect(),
+            _ => Err(WrongValueType),
+        }
     }
 }
 
@@ -339,6 +374,19 @@ mod tests {
         assert_eq!(f32::try_from(&Value::U8(1)), Err(WrongValueType));
         assert_eq!(<&str>::try_from(&Value::String("a".into())), Ok("a"));
         assert_eq!(<&str>::try_from(&Value::Bool(true)), Err(WrongValueType));
+    }
+
+    #[test]
+    fn arrays_convert_by_element_type() {
+        let ints = Value::Array(vec![Value::I32(0), Value::U32(4)]);
+        assert_eq!(Vec::<u64>::try_from(&ints), Ok(vec![0, 4]));
+        let bools = Value::Array(vec![Value::Bool(false), Value::Bool(true)]);
+        assert_eq!(Vec::<bool>::try_from(&bools), Ok(vec![false, true]));
+        // Every element must convert, and a scalar is not an array.
+        let mixed = Value::Array(vec![Value::U32(1), Value::Bool(true)]);
+        assert_eq!(Vec::<u64>::try_from(&mixed), Err(WrongValueType));
+        assert_eq!(Vec::<bool>::try_from(&ints), Err(WrongValueType));
+        assert_eq!(Vec::<u64>::try_from(&Value::U32(1)), Err(WrongValueType));
     }
 
     #[test]
