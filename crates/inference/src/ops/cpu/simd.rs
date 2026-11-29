@@ -1,10 +1,9 @@
 //! SIMD versions of the hot dot products, chosen at run time.
 //!
-//! Only x86-64 has SIMD versions (AVX2, FMA and F16C). Each public function
-//! checks CPU support on every call and falls back to the scalar reference in
-//! [`super`], which other architectures always use. The check is a cached
-//! atomic load, which is negligible next to a row of a few thousand elements,
-//! and keeping it next to the `unsafe` call makes the call's safety local.
+//! Each public function checks CPU support on every call and falls back to the
+//! scalar reference in [`super`]. The check is a cached atomic load, which is
+//! negligible next to a row of a few thousand elements, and keeping it next to
+//! the `unsafe` call makes the call's safety local.
 //!
 //! The integer sum of each block is exact, as in the scalar kernels; only the
 //! order in which the f32 block results are added differs. That is the same
@@ -52,6 +51,7 @@ fn has_avx2() -> bool {
         && is_x86_feature_detected!("f16c")
 }
 
+// TODO: NEON versions for aarch64.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;

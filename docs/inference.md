@@ -7,7 +7,7 @@
 > integers, and the `tokenizer` module loads `tokenizer.json`. `sampler`
 > (greedy, temperature, top-p) and `engine` (single-sequence generate loop
 > with streaming text) generate text, and the `generate` tool runs them on a
-> GGUF file. The first fast CPU path is in: AVX2 dot products on x86-64,
+> GGUF file. The first fast CPU path is in: AVX2 dot products,
 > chosen at run time, with matvec rows and attention heads spread across
 > cores by rayon. The llama.cpp comparison is still design, as is everything
 > after M1.
@@ -322,8 +322,8 @@ Windows is a first-class target, alongside Linux.
   `build.rs`, which is a common source of Windows build problems. Dense bf16
   GEMM uses cuBLAS.
 - **CPU kernels use `std::arch`.** The main hot path is a 4-bit dot product.
-  Today it has an AVX2+FMA+F16C version on x86-64, picked at run time; other
-  CPUs use the scalar kernels. NEON, AVX-512 and AVX-VNNI are later work. On CPUs with performance and
+  Today it has an AVX2+FMA+F16C version, picked at run time, with a scalar
+  fallback. AVX-512 and AVX-VNNI are later work. On CPUs with performance and
   efficiency cores, compute threads should run on performance cores. Kernels
   run on whichever rayon pool the caller sets up, and `generate` defaults to
   half the logical CPUs (`--threads` overrides it): on a 22-thread Core Ultra,
