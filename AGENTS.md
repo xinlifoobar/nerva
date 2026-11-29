@@ -93,6 +93,8 @@ The CLI runs with `cargo run -p cli`. The GGUF inspector runs with
 `cargo run -p inference --bin gguf-dump -- <file.gguf> [kv|tensors|hex <tensor>|blocks <tensor>]`,
 and text generation with
 `cargo run --release -p inference --bin generate -- <file.gguf> <tokenizer.json> <prompt>`,
+the kernel benchmark with
+`cargo run --release -p inference --bin kernel-bench -- [--threads N,...] [--dtype q4_0,q8_0,bf16]`,
 and the Messages API server with
 `cargo run --release -p inference-server -- <file.gguf> [--tokenizer FILE] [--chat-template FILE] [--name NAME] [--ctx N] [--addr ADDR] [--threads N]`.
 

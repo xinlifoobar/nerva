@@ -92,6 +92,15 @@ Generate text from a Qwen3 GGUF model, given the model's `tokenizer.json`
 cargo run --release -p inference --bin generate -- model.gguf tokenizer.json "The capital of France is"
 ```
 
+Time the CPU matrix-vector kernel on random weights shaped like Qwen3-0.6B's
+matrices (no model file needed). It prints time per call and weight bytes read
+per second for each matrix and thread count; `--threads 1,8` and
+`--dtype q4_0,q8_0,bf16` choose what to run:
+
+```bash
+cargo run --release -p inference --bin kernel-bench
+```
+
 Serve a Qwen3 model over the Messages API (`POST /v1/messages`, non-streaming,
 text only) and call it. The model's `tokenizer.json` is read from next to the
 GGUF file and the chat template from its metadata; `--tokenizer` and
