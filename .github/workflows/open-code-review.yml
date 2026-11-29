@@ -1,0 +1,57 @@
+name: OpenCodeReview
+
+# PR review by alibaba/open-code-review in delegation mode: the `ocr` CLI picks the
+# files and supplies the review rules, and Claude Code (through claude-code-action,
+# with the same CLAUDE_CODE_OAUTH_TOKEN as the Claude review) does the review.
+# Delegation mode needs no separate LLM key. See
+# https://github.com/alibaba/open-code-review/blob/main/plugins/open-code-review/README.md
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # `ocr delegate` diffs from the merge-base with the base branch.
+          fetch-depth: 0
+
+      - name: Install OpenCodeReview CLI
+        run: npm install -g @alibaba-group/open-code-review@1.14.4
+
+      - name: Run OpenCodeReview (delegation mode)
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # PRs are usually opened by our own PR bot; the action rejects bot actors by default.
+          allowed_bots: 'nerva-dev-agent'
+          plugin_marketplaces: 'https://github.com/alibaba/open-code-review.git'
+          plugins: 'open-code-review@open-code-review'
+          # The command ends with "fix High and Medium issues"; in CI we only comment.
+          prompt: |
+            /open-code-review:delegate-review --from origin/${{ github.base_ref }} --to ${{ github.event.pull_request.head.sha }}
+
+            This runs in CI on pull request ${{ github.event.pull_request.html_url }}.
+            Do not modify, commit or push any files: skip the fix part of Step 4.
+            Post each High or Medium issue as an inline comment on the changed line with
+            mcp__github_inline_comment__create_inline_comment. Then post one summary comment
+            with `gh pr comment ${{ github.event.pull_request.number }} --body ...` that gives
+            the coverage numbers and the issue counts, or says that no issues were found.
+          claude_args: |
+            --allowedTools "Bash(ocr delegate:*),Bash(git --no-pager:*),Bash(gh pr comment:*),mcp__github_inline_comment__create_inline_comment,Read,Glob,Grep"
