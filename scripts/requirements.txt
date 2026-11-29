@@ -17,3 +17,7 @@ numpy==2.5.4
 sentencepiece==0.2.3
 PyYAML==6.0.3
 tqdm==4.70.1
+
+# Builds llama.cpp's library and scripts/inference/llama_logits for the
+# llama.cpp reference logits.
+cmake==4.4.5
