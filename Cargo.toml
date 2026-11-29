@@ -37,6 +37,8 @@ minijinja = { version = "3", default-features = false, features = ["builtins", "
 # Python string methods (`strip`, `split`, `startswith`, ...) that Hugging
 # Face templates call and plain Jinja lacks.
 minijinja-contrib = { version = "3", features = ["pycompat"] }
+# Work-stealing thread pool: matvec rows and attention heads run across cores.
+rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Pure-Rust regex (`fancy-regex`) instead of the default `onig`, which needs a
