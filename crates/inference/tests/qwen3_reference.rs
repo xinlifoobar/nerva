@@ -11,7 +11,7 @@
 mod common;
 
 use common::{Reference, argmax, assert_logits_match, max_abs_diff};
-use inference::{KvCache, Model, Tokenizer};
+use inference::Tokenizer;
 
 fn dir() -> String {
     std::env::var("NERVA_QWEN3_DIR").expect("NERVA_QWEN3_DIR is not set")
@@ -19,10 +19,10 @@ fn dir() -> String {
 
 fn load(stem: &str) -> (Vec<f32>, Reference) {
     let dir = dir();
-    let model = Model::load(format!("{dir}/{stem}.gguf")).unwrap();
+    let model = inference::load_file(format!("{dir}/{stem}.gguf")).unwrap();
     let r = Reference::load(format!("{dir}/{stem}.ref.bin"));
-    assert_eq!(r.vocab, model.config().vocab_size);
-    let mut cache = KvCache::new(model.config(), r.tokens.len());
+    assert_eq!(r.vocab, model.info().vocab_size);
+    let mut cache = model.new_cache(r.tokens.len());
     let logits = model.forward(&r.tokens, &mut cache).unwrap();
     (logits, r)
 }

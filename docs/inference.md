@@ -292,15 +292,17 @@ and a test builds a model from an in-memory source to keep it that way.
 
 | Module | Responsibility |
 |---|---|
-| `weights` | Format-independent `TensorType`, `Tensor` and the `ModelSource` trait (metadata and tensors by name). Each file format implements it; `Model` and `Config` only see this |
+| `weights` | Format-independent `TensorType`, `Tensor` and the `ModelSource` trait (metadata and tensors by name). Each file format implements it; models only see this |
 | `gguf` | GGUF parsing: metadata and tensor index in file order, every ggml type. `GgufFile` memory-maps the file and implements `ModelSource` with zero-copy tensors. Each index entry holds its `Tensor`, built at parse time for the types the engine can compute; `tensor` lends it or reports the unsupported type |
-| `config` | Model hyperparameters, read from any `ModelSource` |
+| `models` | The `Model` trait (`Arc<dyn Model>`), `ModelInfo`, and `load`/`load_file`, which pick the architecture from `general.architecture`. See [model-support.md](model-support.md) |
+| `models::qwen3` | `Qwen3Config` (hyperparameters, read from any `ModelSource`) and `Qwen3`, the Qwen3 dense forward pass |
+| `layers` | Blocks architectures share: attention over the cache, SwiGLU, weight helpers |
 | `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
 | `chat` | API-independent chat types: `Message`, `Role`, `GenerateRequest`, `GenerateResponse`, `StopReason`, `Usage`. The IR of [inference-server.md](inference-server.md#ir) |
 | `chat_template` | `ChatTemplate`: render a conversation into a prompt with the model's Jinja template (`tokenizer.chat_template`). See [inference-server.md](inference-server.md#chat-template) |
 | `ops::cpu` | matmul (including quantised), RMSNorm, RoPE, softmax, SiLU. Scalar reference kernels, plus SIMD dot products in `ops::cpu::simd` that are tested against them |
 | `ops::cuda` | GPU kernels, behind the `cuda` feature (from M3) |
-| `kv_cache` | Contiguous per-layer KV buffers. No paging |
+| `cache` | `Cache`: per-layer state for one sequence, allocated from each model's `LayerCacheSpec`s. Contiguous KV buffers, no paging |
 | `moe` | Router, top-k selection, expert placement and caching (from M2) |
 | `sampler` | Greedy first, then temperature and top-p |
 | `engine` | Single-sequence generate loop with streaming output |

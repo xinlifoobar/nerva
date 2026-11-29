@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use inference::gguf::GgufFile;
-use inference::{ChatTemplate, Model, Tokenizer};
+use inference::{ChatTemplate, Tokenizer};
 use inference_server::{AppState, Generator, router};
 
 const USAGE: &str = "\
@@ -107,7 +107,7 @@ async fn run(a: Args) -> Result<(), Box<dyn Error>> {
         None => None,
     };
     let template = ChatTemplate::from_source(&gguf, &tokenizer, source.as_deref())?;
-    let model = Arc::new(Model::from_source(&gguf)?);
+    let model = inference::load(&gguf)?;
     let state = Arc::new(AppState {
         model_name: a.name,
         generator: Generator::new(model, tokenizer, template, a.ctx),

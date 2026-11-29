@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use inference::gguf::GgufFile;
-use inference::{ChatTemplate, Model, Tokenizer};
+use inference::{ChatTemplate, Tokenizer};
 use inference_server::{AppState, Generator, router};
 use serde_json::json;
 
@@ -26,7 +26,7 @@ async fn real_model_answers() {
     let tokenizer = Arc::new(Tokenizer::from_file(format!("{dir}/tokenizer.json")).unwrap());
     // The template comes from the model file, as in `nerva-server`.
     let template = ChatTemplate::from_source(&gguf, &tokenizer, None).unwrap();
-    let model = Arc::new(Model::from_source(&gguf).unwrap());
+    let model = inference::load(&gguf).unwrap();
     let app = router(Arc::new(AppState {
         model_name: "qwen3".into(),
         generator: Generator::new(model, tokenizer, template, 1024),
