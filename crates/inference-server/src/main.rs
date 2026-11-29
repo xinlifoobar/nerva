@@ -22,6 +22,7 @@ options:
                         file stem)
   --ctx N               context length in tokens, prompt included (default 4096)
   --addr ADDR           address to listen on (default 127.0.0.1:8080)
+  --threads N           compute threads (default: half the logical CPUs)
 
 Serves POST /v1/messages (Messages API, non-streaming, text only).";
 
@@ -33,6 +34,7 @@ struct Args {
     name: String,
     ctx: usize,
     addr: SocketAddr,
+    threads: Option<usize>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -54,6 +56,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             .unwrap_or_else(|| model.clone()),
         ctx: 4096,
         addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
+        threads: None,
     };
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
@@ -65,6 +68,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--name" => a.name = value.clone(),
             "--ctx" => a.ctx = value.parse().map_err(|_| bad())?,
             "--addr" => a.addr = value.parse().map_err(|_| bad())?,
+            "--threads" => match value.parse() {
+                Ok(n) if n > 0 => a.threads = Some(n),
+                _ => return Err(bad()),
+            },
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -74,7 +81,20 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
+/// Half the logical CPUs. Decode is limited by memory bandwidth, which a few
+/// cores saturate; beyond that, each extra thread adds synchronisation cost,
+/// and on hybrid CPUs the slower efficiency cores hold up every parallel
+/// step. See `generate`, which uses the same default.
+fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
+}
+
 async fn run(a: Args) -> Result<(), Box<dyn Error>> {
+    // Model compute runs on rayon's global pool, separate from tokio's
+    // threads that handle HTTP.
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(a.threads.unwrap_or_else(default_threads))
+        .build_global()?;
     let gguf = GgufFile::open(&a.model)?;
     let tokenizer = Tokenizer::from_file(&a.tokenizer)
         .map_err(|e| format!("loading {}: {e}", a.tokenizer.display()))?;
@@ -142,8 +162,8 @@ mod tests {
         let a = parse_args(&args(&["m.gguf"])).unwrap();
         assert_eq!(a.tokenizer, Path::new("tokenizer.json"));
         assert_eq!(
-            (a.ctx, a.addr.to_string().as_str()),
-            (4096, "127.0.0.1:8080")
+            (a.ctx, a.addr.to_string().as_str(), a.threads),
+            (4096, "127.0.0.1:8080", None)
         );
 
         let a = parse_args(&args(&[
@@ -158,12 +178,15 @@ mod tests {
             "512",
             "--addr",
             "0.0.0.0:9000",
+            "--threads",
+            "3",
         ]))
         .unwrap();
         assert_eq!((a.name.as_str(), a.ctx), ("qwen", 512));
         assert_eq!(a.tokenizer, Path::new("t.json"));
         assert_eq!(a.chat_template.as_deref(), Some(Path::new("c.jinja")));
         assert_eq!(a.addr.to_string(), "0.0.0.0:9000");
+        assert_eq!(a.threads, Some(3));
     }
 
     #[test]
@@ -176,6 +199,8 @@ mod tests {
             &["m.gguf", "--addr", "nowhere"],
             &["m.gguf", "--bogus", "1"],
             &["m.gguf", "--chat-template"],
+            &["m.gguf", "--threads", "0"],
+            &["m.gguf", "--threads", "x"],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
         }

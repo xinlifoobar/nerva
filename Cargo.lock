@@ -443,6 +443,7 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "inference",
+ "rayon",
  "serde",
  "serde_json",
  "tokio",
