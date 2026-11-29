@@ -9,8 +9,10 @@
 //! order in which the f32 block results are added differs. That is the same
 //! difference as between llama.cpp's scalar and SIMD builds.
 
-/// Dot product of a row of `Q8_0` blocks with `Q8_0` blocks of `x`.
-pub(super) fn row_dot_q8_0(w: &[u8], x: &[u8]) -> f32 {
+use super::Q8_0_BYTES;
+
+/// Dot product of a row of `Q8_0` blocks with the `Q8_0` blocks of `x`.
+pub(super) fn row_dot_q8_0(w: &[u8], x: &[[u8; Q8_0_BYTES]]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
         #[allow(unsafe_code)]
@@ -20,8 +22,8 @@ pub(super) fn row_dot_q8_0(w: &[u8], x: &[u8]) -> f32 {
     super::row_dot_q8_0(w, x)
 }
 
-/// Dot product of a row of `Q4_0` blocks with `Q8_0` blocks of `x`.
-pub(super) fn row_dot_q4_0(w: &[u8], x: &[u8]) -> f32 {
+/// Dot product of a row of `Q4_0` blocks with the `Q8_0` blocks of `x`.
+pub(super) fn row_dot_q4_0(w: &[u8], x: &[[u8; Q8_0_BYTES]]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
         #[allow(unsafe_code)]
@@ -58,27 +60,23 @@ mod x86 {
 
     use crate::ops::cpu::{Q4_0_BYTES, Q8_0_BYTES, QK};
 
-    /// The number of whole blocks a weight row and `x` share, checking that both
-    /// hold that many.
-    fn n_blocks(w: &[u8], block_bytes: usize, x: &[u8]) -> usize {
+    /// The number of blocks in a weight row, checking that the row is whole
+    /// blocks and that `x` has at least as many.
+    fn n_blocks(w: &[u8], block_bytes: usize, x: &[[u8; Q8_0_BYTES]]) -> usize {
         let n = w.len() / block_bytes;
         assert_eq!(w.len(), n * block_bytes, "weight row is not whole blocks");
-        assert!(x.len() >= n * Q8_0_BYTES, "x has fewer blocks than the row");
+        assert!(x.len() >= n, "x has fewer blocks than the row");
         n
     }
 
     /// Row dot product for `Q4_0` (`Q4 = true`) or `Q8_0` weights, following
     /// llama.cpp's AVX2 `ggml_vec_dot_q{4,8}_0_q8_0`.
     #[target_feature(enable = "avx2,fma,f16c")]
-    pub(super) fn row_dot<const Q4: bool>(w: &[u8], x: &[u8]) -> f32 {
-        let wb = if Q4 { Q4_0_BYTES } else { Q8_0_BYTES };
-        let n = n_blocks(w, wb, x);
+    pub(super) fn row_dot<const Q4: bool>(w: &[u8], x: &[[u8; Q8_0_BYTES]]) -> f32 {
+        let block_bytes = if Q4 { Q4_0_BYTES } else { Q8_0_BYTES };
+        let n = n_blocks(w, block_bytes, x);
         let mut acc = _mm256_setzero_ps();
-        for (wb, xb) in w
-            .chunks_exact(wb)
-            .zip(x.as_chunks::<Q8_0_BYTES>().0)
-            .take(n)
-        {
+        for (wb, xb) in w.chunks_exact(block_bytes).zip(x).take(n) {
             let d = _mm256_set1_ps(scale_product(wb, xb));
             let qw = if Q4 {
                 // Low nibbles are elements 0..16, high nibbles 16..32.
@@ -221,16 +219,17 @@ mod tests {
         for n_blocks in [1, 3, 8, 37, 128] {
             let mut xq = vec![0u8; n_blocks * Q8_0_BYTES];
             quantize_q8_0(&values(n_blocks * QK, 7), &mut xq);
+            let xq = xq.as_chunks::<Q8_0_BYTES>().0;
             let q8 = weight_blocks(n_blocks, QK, 11);
             let q4 = weight_blocks(n_blocks, Q4_0_BYTES - 2, 13);
             assert_close(
-                row_dot_q8_0(&q8, &xq),
-                crate::ops::cpu::row_dot_q8_0(&q8, &xq),
+                row_dot_q8_0(&q8, xq),
+                crate::ops::cpu::row_dot_q8_0(&q8, xq),
                 &format!("Q8_0 x{n_blocks}"),
             );
             assert_close(
-                row_dot_q4_0(&q4, &xq),
-                crate::ops::cpu::row_dot_q4_0(&q4, &xq),
+                row_dot_q4_0(&q4, xq),
+                crate::ops::cpu::row_dot_q4_0(&q4, xq),
                 &format!("Q4_0 x{n_blocks}"),
             );
         }

@@ -154,6 +154,7 @@ pub fn matvecs(x: &[f32], mats: &mut [(TensorType, &[u8], &mut [f32])]) {
         xq.resize(x.len() / QK * Q8_0_BYTES, 0);
         quantize_q8_0(x, &mut xq);
     }
+    let xq = xq.as_chunks::<Q8_0_BYTES>().0;
 
     let mut tasks = Vec::new();
     for (dtype, w, out) in mats.iter_mut() {
@@ -180,43 +181,33 @@ pub fn matvecs(x: &[f32], mats: &mut [(TensorType, &[u8], &mut [f32])]) {
                         *o = dot(row, x);
                     }
                 }
-                TensorType::Q8_0 => rows.for_each(|(o, wr)| *o = simd::row_dot_q8_0(wr, &xq)),
-                TensorType::Q4_0 => rows.for_each(|(o, wr)| *o = simd::row_dot_q4_0(wr, &xq)),
+                TensorType::Q8_0 => rows.for_each(|(o, wr)| *o = simd::row_dot_q8_0(wr, xq)),
+                TensorType::Q4_0 => rows.for_each(|(o, wr)| *o = simd::row_dot_q4_0(wr, xq)),
             }
         },
     );
 }
 
-/// Scalar dot product of a row of `Q8_0` blocks with `Q8_0` blocks of `x`.
+/// Scalar dot product of a row of `Q8_0` blocks with the `Q8_0` blocks of `x`.
 ///
 /// Keeps the operation order of llama.cpp's scalar `vec_dot_q8_0_q8_0`, which
 /// multiplies the two scales together before the integer sum.
-fn row_dot_q8_0(w: &[u8], x: &[u8]) -> f32 {
+fn row_dot_q8_0(w: &[u8], x: &[[u8; Q8_0_BYTES]]) -> f32 {
     let mut sum = 0.0f32;
-    for (wb, xb) in w
-        .as_chunks::<Q8_0_BYTES>()
-        .0
-        .iter()
-        .zip(x.as_chunks::<Q8_0_BYTES>().0)
-    {
+    for (wb, xb) in w.as_chunks::<Q8_0_BYTES>().0.iter().zip(x) {
         let (dw, dx) = (block_scale(wb), block_scale(xb));
         sum += block_dot_q8_0(&wb[2..], &xb[2..]) as f32 * (dw * dx);
     }
     sum
 }
 
-/// Scalar dot product of a row of `Q4_0` blocks with `Q8_0` blocks of `x`.
+/// Scalar dot product of a row of `Q4_0` blocks with the `Q8_0` blocks of `x`.
 ///
 /// Keeps the operation order of llama.cpp's scalar `vec_dot_q4_0_q8_0`, which
 /// multiplies the integer sum by each scale in turn.
-fn row_dot_q4_0(w: &[u8], x: &[u8]) -> f32 {
+fn row_dot_q4_0(w: &[u8], x: &[[u8; Q8_0_BYTES]]) -> f32 {
     let mut sum = 0.0f32;
-    for (wb, xb) in w
-        .as_chunks::<Q4_0_BYTES>()
-        .0
-        .iter()
-        .zip(x.as_chunks::<Q8_0_BYTES>().0)
-    {
+    for (wb, xb) in w.as_chunks::<Q4_0_BYTES>().0.iter().zip(x) {
         let (dw, dx) = (block_scale(wb), block_scale(xb));
         sum += block_dot_q4_0(&wb[2..], &xb[2..]) as f32 * dw * dx;
     }
@@ -539,8 +530,8 @@ mod tests {
             let row_bytes = dtype.bytes_for(COLS).unwrap();
             for (r, (o, wr)) in out.iter().zip(w.chunks_exact(row_bytes)).enumerate() {
                 let expected = match dtype {
-                    TensorType::Q8_0 => row_dot_q8_0(wr, &xq),
-                    TensorType::Q4_0 => row_dot_q4_0(wr, &xq),
+                    TensorType::Q8_0 => row_dot_q8_0(wr, xq.as_chunks().0),
+                    TensorType::Q4_0 => row_dot_q4_0(wr, xq.as_chunks().0),
                     _ => {
                         let mut row = [0.0; COLS];
                         decode(dtype, wr, &mut row);
