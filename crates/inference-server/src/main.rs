@@ -25,7 +25,8 @@ options:
   --threads N           compute threads (default: half the logical CPUs)
 
 Serves POST /v1/messages (Messages API) and POST /nerva/v1/generate (the
-IR as JSON, used by harness-core), both non-streaming and text only.";
+IR as JSON, used by harness-core), text only, whole or streamed as
+server-sent events with `stream: true`.";
 
 #[derive(Debug, PartialEq)]
 struct Args {
