@@ -615,6 +615,7 @@ name = "inference-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "futures-util",
  "inference",
  "rayon",
  "serde",

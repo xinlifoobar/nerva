@@ -23,10 +23,13 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 pub use inference::chat::{
-    GenerateRequest, GenerateResponse, Message, Role, SamplingParams, StopReason, Usage,
+    GenerateRequest, GenerateResponse, Message, Role, SamplingParams, StopReason, StreamEvent,
+    Usage,
 };
 
 use crate::AppState;
+use crate::error::GenerateError;
+use crate::sse::{self, SseEvent};
 
 /// The path the endpoint is served at.
 pub const PATH: &str = "/nerva/v1/generate";
@@ -47,6 +50,14 @@ pub struct IrRequest {
     /// [`GenerateRequest::stop`]. Omitted means none.
     #[serde(default)]
     pub stop: Vec<String>,
+    /// Whether to answer with a stream of [`StreamEventJson`] server-sent
+    /// events instead of one [`IrResponse`]. Omitted means `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stream: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl IrRequest {
@@ -58,6 +69,7 @@ impl IrRequest {
             max_tokens: req.max_tokens,
             sampling: req.sampling.into(),
             stop: req.stop.clone(),
+            stream: false,
         }
     }
 
@@ -278,6 +290,58 @@ impl From<UsageJson> for Usage {
     }
 }
 
+/// One server-sent event of a streamed reply, tagged by `type`, which is
+/// also the SSE event name:
+/// `{"type": "text_delta", "text": "..."}`, then
+/// `{"type": "stop", "stop_reason": {...}, "usage": {...}}`; or, if
+/// generation fails after the stream started,
+/// `{"type": "error", "error": {"type": ..., "message": ...}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StreamEventJson {
+    /// [`StreamEvent::TextDelta`].
+    TextDelta {
+        /// The new text.
+        text: String,
+    },
+    /// [`StreamEvent::Stop`]. Always the last event of a stream that did not
+    /// fail.
+    Stop {
+        /// Why generation ended.
+        stop_reason: StopReasonJson,
+        /// Token counts.
+        usage: UsageJson,
+    },
+    /// Generation failed; the stream ends here.
+    Error {
+        /// What went wrong.
+        error: ErrorDetail,
+    },
+}
+
+impl StreamEventJson {
+    /// The SSE event name: the same as `type`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            StreamEventJson::TextDelta { .. } => "text_delta",
+            StreamEventJson::Stop { .. } => "stop",
+            StreamEventJson::Error { .. } => "error",
+        }
+    }
+}
+
+impl From<&StreamEvent> for StreamEventJson {
+    fn from(e: &StreamEvent) -> Self {
+        match e {
+            StreamEvent::TextDelta(text) => StreamEventJson::TextDelta { text: text.clone() },
+            StreamEvent::Stop { reason, usage } => StreamEventJson::Stop {
+                stop_reason: reason.into(),
+                usage: (*usage).into(),
+            },
+        }
+    }
+}
+
 /// An error body: `{"error": {"type": ..., "message": ...}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -332,6 +396,17 @@ impl ErrorBody {
     }
 }
 
+impl From<GenerateError> for ErrorBody {
+    fn from(e: GenerateError) -> Self {
+        let kind = if e.is_client_error() {
+            ErrorKind::InvalidRequest
+        } else {
+            ErrorKind::Internal
+        };
+        ErrorBody::new(kind, e.to_string())
+    }
+}
+
 impl IntoResponse for ErrorBody {
     fn into_response(self) -> Response {
         (self.error.kind.status(), Json(self)).into_response()
@@ -375,15 +450,18 @@ pub fn validate(req: &GenerateRequest) -> Result<(), String> {
 /// Handles `POST /nerva/v1/generate`.
 ///
 /// Like the Messages handler, the body is parsed here rather than by axum's
-/// `Json` extractor, so every failure gets an [`ErrorBody`].
+/// `Json` extractor, so every failure gets an [`ErrorBody`]. With
+/// `stream: true` the reply is a stream of [`StreamEventJson`] server-sent
+/// events; a request that fails before generation starts still gets an
+/// [`ErrorBody`] with its status.
 pub(crate) async fn generate(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     match handle(state, &body).await {
-        Ok(resp) => Json(resp).into_response(),
+        Ok(resp) => resp,
         Err(e) => e.into_response(),
     }
 }
 
-async fn handle(state: Arc<AppState>, body: &[u8]) -> Result<IrResponse, ErrorBody> {
+async fn handle(state: Arc<AppState>, body: &[u8]) -> Result<Response, ErrorBody> {
     let req: IrRequest = serde_json::from_slice(body)
         .map_err(|e| ErrorBody::new(ErrorKind::InvalidRequest, e.to_string()))?;
     if req.model != state.model_name {
@@ -397,18 +475,31 @@ async fn handle(state: Arc<AppState>, body: &[u8]) -> Result<IrResponse, ErrorBo
     }
     let ir = req.to_ir();
     validate(&ir).map_err(|m| ErrorBody::new(ErrorKind::InvalidRequest, m))?;
+    let task_failed =
+        |e| ErrorBody::new(ErrorKind::Internal, format!("generation task failed: {e}"));
+    if req.stream {
+        let s = Arc::clone(&state);
+        let prepared = tokio::task::spawn_blocking(move || s.generator.prepare(&ir))
+            .await
+            .map_err(task_failed)??;
+        return Ok(sse::respond(state, prepared, Vec::new(), |event| {
+            let json = match event {
+                Ok(event) => StreamEventJson::from(&event),
+                Err(e) => StreamEventJson::Error {
+                    error: ErrorBody::from(e).error,
+                },
+            };
+            vec![stream_event(&json)]
+        }));
+    }
     let resp = tokio::task::spawn_blocking(move || state.generator.generate(&ir))
         .await
-        .map_err(|e| ErrorBody::new(ErrorKind::Internal, format!("generation task failed: {e}")))?
-        .map_err(|e| {
-            let kind = if e.is_client_error() {
-                ErrorKind::InvalidRequest
-            } else {
-                ErrorKind::Internal
-            };
-            ErrorBody::new(kind, e.to_string())
-        })?;
-    Ok(IrResponse::new(req.model, &resp))
+        .map_err(task_failed)??;
+    Ok(Json(IrResponse::new(req.model, &resp)).into_response())
+}
+
+fn stream_event(event: &StreamEventJson) -> SseEvent {
+    SseEvent::json(event.name(), event)
 }
 
 #[cfg(test)]
@@ -508,6 +599,66 @@ mod tests {
         );
         let back: IrResponse = serde_json::from_value(json).unwrap();
         assert_eq!(back.to_ir(), resp);
+    }
+
+    #[test]
+    fn stream_flag_defaults_off_and_is_omitted() {
+        let body: IrRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "Hi" }],
+            "max_tokens": 1,
+        }))
+        .unwrap();
+        assert!(!body.stream);
+        assert!(serde_json::to_value(&body).unwrap().get("stream").is_none());
+
+        let mut body = IrRequest::new("m", &request());
+        body.stream = true;
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(json["stream"], true);
+        assert_eq!(serde_json::from_value::<IrRequest>(json).unwrap(), body);
+    }
+
+    #[test]
+    fn stream_events_round_trip() {
+        let cases = [
+            (
+                StreamEvent::TextDelta("Hel".into()),
+                json!({ "type": "text_delta", "text": "Hel" }),
+            ),
+            (
+                StreamEvent::Stop {
+                    reason: StopReason::MaxTokens,
+                    usage: Usage {
+                        input_tokens: 3,
+                        output_tokens: 2,
+                    },
+                },
+                json!({
+                    "type": "stop",
+                    "stop_reason": { "type": "max_tokens" },
+                    "usage": { "input_tokens": 3, "output_tokens": 2 },
+                }),
+            ),
+        ];
+        for (event, expected) in cases {
+            let wire = StreamEventJson::from(&event);
+            let sse = stream_event(&wire);
+            assert_eq!(sse.name, expected["type"]);
+            assert_eq!(sse.parsed(), expected);
+            assert_eq!(
+                serde_json::from_value::<StreamEventJson>(expected).unwrap(),
+                wire
+            );
+        }
+
+        let error = json!({
+            "type": "error",
+            "error": { "type": "internal", "message": "boom" },
+        });
+        let parsed: StreamEventJson = serde_json::from_value(error.clone()).unwrap();
+        assert_eq!(parsed.name(), "error");
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), error);
     }
 
     #[test]

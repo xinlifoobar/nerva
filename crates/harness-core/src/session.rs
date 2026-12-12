@@ -122,11 +122,27 @@ impl Session {
     /// failed turn (server down, context full) leaves the history as it
     /// was, so the user can retry or [`clear`](Self::clear) it.
     pub async fn send(&mut self, text: &str) -> Result<Reply, ProviderError> {
+        self.send_streaming(text, |_| {}).await
+    }
+
+    /// Like [`send`](Self::send), but passes the reply's text to `on_text`
+    /// piece by piece as the model generates it.
+    ///
+    /// If the call fails partway, the pieces already passed are not part of
+    /// any reply: the history stays as it was.
+    pub async fn send_streaming(
+        &mut self,
+        text: &str,
+        on_text: impl FnMut(&str),
+    ) -> Result<Reply, ProviderError> {
         let user = Message {
             role: Role::User,
             content: text.to_owned(),
         };
-        let resp = self.provider.generate(&self.request(&user)).await?;
+        let resp = self
+            .provider
+            .generate_stream(&self.request(&user), on_text)
+            .await?;
         let reply = Reply {
             text: resp.message.content.clone(),
             stop_reason: resp.stop_reason,
