@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::gguf::GgufFile;
 use crate::layers::{self, Ffn, Matrix, add, matvec, matvecs};
 use crate::models::meta::{Meta, check_grouping, size};
-use crate::models::{Model, ModelInfo, StepModel};
+use crate::models::{Model, ModelInfo, Scratch};
 use crate::ops::cpu;
 use crate::weights::ModelSource;
 
@@ -261,7 +261,7 @@ impl Lfm3 {
     }
 
     /// Attention of the token at `pos` over the positions its layer reads,
-    /// from `s.shared.xn` into `s.shared.out`.
+    /// from `s.xn` into `s.out`.
     fn attention(
         &self,
         l: usize,
@@ -275,11 +275,11 @@ impl Lfm3 {
         let hd = c.head_dim;
         let eps = c.rms_norm_eps;
         matvecs(
-            &s.shared.xn,
+            &s.xn,
             [
-                (&a.q, &mut s.shared.q),
-                (&a.k, &mut s.shared.k),
-                (&a.v, &mut s.shared.v),
+                (&a.q, &mut s.q),
+                (&a.k, &mut s.k),
+                (&a.v, &mut s.v),
                 (&a.gate, &mut s.head_gate),
             ],
         );
@@ -293,19 +293,19 @@ impl Lfm3 {
             ),
             _ => (c.rope_theta, Some(&self.rope_freqs[..]), 0),
         };
-        layers::qk_norm_rope(&mut s.shared.q, hd, &a.q_norm, eps, pos, theta, factors);
-        layers::qk_norm_rope(&mut s.shared.k, hd, &a.k_norm, eps, pos, theta, factors);
-        layers::attend(cache, l, pos, start, c.n_kv_heads, hd, &mut s.shared);
-        layers::gate_heads(&mut s.shared.attn, &s.head_gate);
-        matvec(&a.o, &s.shared.attn, &mut s.shared.out);
+        layers::qk_norm_rope(&mut s.q, hd, &a.q_norm, eps, pos, theta, factors);
+        layers::qk_norm_rope(&mut s.k, hd, &a.k_norm, eps, pos, theta, factors);
+        layers::attend(cache, l, pos, start, c.n_kv_heads, hd, s);
+        layers::gate_heads(&mut s.attn, &s.head_gate);
+        matvec(&a.o, &s.attn, &mut s.out);
     }
 }
 
-/// The short convolution block of layer `l`, from `s.shared.xn` into
-/// `s.shared.out`: `out_proj(C ⊙ conv(B ⊙ x))`.
+/// The short convolution block of layer `l`, from `s.xn` into
+/// `s.out`: `out_proj(C ⊙ conv(B ⊙ x))`.
 fn short_conv(l: usize, conv: &ShortConv, cache: &mut Cache, s: &mut Scratch) {
-    matvec(&conv.in_proj, &s.shared.xn, &mut s.bcx);
-    let (b, rest) = s.bcx.split_at_mut(s.shared.xn.len());
+    matvec(&conv.in_proj, &s.xn, &mut s.bcx);
+    let (b, rest) = s.bcx.split_at_mut(s.xn.len());
     let (c, x) = rest.split_at(b.len());
     for (b, x) in b.iter_mut().zip(x) {
         *b *= x;
@@ -314,7 +314,7 @@ fn short_conv(l: usize, conv: &ShortConv, cache: &mut Cache, s: &mut Scratch) {
     for (y, c) in s.conv.iter_mut().zip(c) {
         *y *= c;
     }
-    matvec(&conv.out_proj, &s.conv, &mut s.shared.out);
+    matvec(&conv.out_proj, &s.conv, &mut s.out);
 }
 
 impl Model for Lfm3 {
@@ -326,73 +326,46 @@ impl Model for Lfm3 {
         &self.cache_specs
     }
 
-    fn forward(&self, tokens: &[u32], cache: &mut Cache) -> Result<Vec<f32>> {
-        self.forward_steps(tokens, cache)
-    }
-}
-
-impl StepModel for Lfm3 {
-    type Scratch = Scratch;
-
     fn new_scratch(&self, max_positions: usize) -> Scratch {
         let c = &self.config;
-        Scratch {
-            shared: layers::Scratch::new(
-                c.hidden_size,
-                c.n_heads,
-                c.n_kv_heads,
-                c.head_dim,
-                c.intermediate_size,
-                max_positions,
-            ),
-            head_gate: vec![0.0; c.n_heads],
-            bcx: vec![0.0; 3 * c.hidden_size],
-            conv: vec![0.0; c.hidden_size],
-        }
+        Scratch::new(
+            c.hidden_size,
+            c.n_heads,
+            c.n_kv_heads,
+            c.head_dim,
+            c.intermediate_size,
+            max_positions,
+        )
+        // LFM3 gates each attention head and has short-convolution layers.
+        .with_head_gate(c.n_heads)
+        .with_short_conv(c.hidden_size)
     }
 
     fn step(&self, token: u32, cache: &mut Cache, s: &mut Scratch, logits: &mut [f32]) {
         let c = &self.config;
         let pos = cache.len();
         let eps = c.rms_norm_eps;
-        layers::embed(&self.embd, token, &mut s.shared.x);
+        layers::embed(&self.embd, token, &mut s.x);
 
         for (l, layer) in self.layers.iter().enumerate() {
             // Mixer block, with norms before and after.
-            cpu::rms_norm(&s.shared.x, &layer.attn_norm, eps, &mut s.shared.xn);
+            cpu::rms_norm(&s.x, &layer.attn_norm, eps, &mut s.xn);
             match &layer.mixer {
                 Mixer::Attention(a) => self.attention(l, layer.kind, a, pos, cache, s),
                 Mixer::ShortConv(conv) => short_conv(l, conv, cache, s),
             }
-            cpu::rms_norm_inplace(&mut s.shared.out, &layer.post_attention_norm, eps);
-            add(&mut s.shared.x, &s.shared.out);
+            cpu::rms_norm_inplace(&mut s.out, &layer.post_attention_norm, eps);
+            add(&mut s.x, &s.out);
 
             // Feed-forward block (SwiGLU), with norms before and after.
-            cpu::rms_norm(&s.shared.x, &layer.ffn_norm, eps, &mut s.shared.xn);
-            layer.ffn.forward(
-                &s.shared.xn,
-                &mut s.shared.gate,
-                &mut s.shared.up,
-                &mut s.shared.out,
-            );
-            cpu::rms_norm_inplace(&mut s.shared.out, &layer.post_ffw_norm, eps);
-            add(&mut s.shared.x, &s.shared.out);
+            cpu::rms_norm(&s.x, &layer.ffn_norm, eps, &mut s.xn);
+            layer.ffn.forward(&s.xn, &mut s.gate, &mut s.up, &mut s.out);
+            cpu::rms_norm_inplace(&mut s.out, &layer.post_ffw_norm, eps);
+            add(&mut s.x, &s.out);
         }
 
-        cpu::rms_norm(&s.shared.x, &self.output_norm, eps, &mut s.shared.xn);
-        matvec(&self.output, &s.shared.xn, logits);
+        cpu::rms_norm(&s.x, &self.output_norm, eps, &mut s.xn);
+        matvec(&self.output, &s.xn, logits);
         cache.advance(1);
     }
-}
-
-/// Per-call buffers: the ones every architecture needs, plus what LFM3's
-/// attention gate and short convolutions need.
-pub(crate) struct Scratch {
-    shared: layers::Scratch,
-    /// One output gate per query head.
-    head_gate: Vec<f32>,
-    /// The convolution's input projection: B, C and x.
-    bcx: Vec<f32>,
-    /// The convolution's output, one value per channel.
-    conv: Vec<f32>,
 }

@@ -6,6 +6,7 @@ use rayon::prelude::*;
 
 use crate::cache::Cache;
 use crate::error::Result;
+use crate::models::Scratch;
 use crate::ops::cpu;
 use crate::weights::{ModelSource, Tensor};
 
@@ -280,61 +281,6 @@ pub(crate) fn attend(
         scores,
         attn,
     );
-}
-
-/// The buffers every architecture's step needs, allocated once per
-/// [`crate::models::Model::forward`]. An architecture holds this and adds
-/// whatever its own mixers need.
-pub(crate) struct Scratch {
-    /// The residual stream.
-    pub(crate) x: Vec<f32>,
-    /// A normalised copy of `x`, the input of a block.
-    pub(crate) xn: Vec<f32>,
-    /// The output of a block, before it is added back into `x`.
-    pub(crate) out: Vec<f32>,
-    /// Queries, `[n_heads][head_dim]`.
-    pub(crate) q: Vec<f32>,
-    /// Keys of this position, `[n_kv_heads][head_dim]`.
-    pub(crate) k: Vec<f32>,
-    /// Values of this position, `[n_kv_heads][head_dim]`.
-    pub(crate) v: Vec<f32>,
-    /// Attention output, `[n_heads][head_dim]`.
-    pub(crate) attn: Vec<f32>,
-    /// One row of scores per query head.
-    pub(crate) scores: Vec<f32>,
-    /// The feed-forward gate branch.
-    pub(crate) gate: Vec<f32>,
-    /// The feed-forward up branch.
-    pub(crate) up: Vec<f32>,
-}
-
-impl Scratch {
-    /// Buffers for a model of these widths, attending over at most
-    /// `max_positions` positions.
-    pub(crate) fn new(
-        hidden_size: usize,
-        n_heads: usize,
-        n_kv_heads: usize,
-        head_dim: usize,
-        intermediate_size: usize,
-        max_positions: usize,
-    ) -> Self {
-        let q_dim = n_heads * head_dim;
-        let kv_dim = n_kv_heads * head_dim;
-        Scratch {
-            x: vec![0.0; hidden_size],
-            xn: vec![0.0; hidden_size],
-            out: vec![0.0; hidden_size],
-            q: vec![0.0; q_dim],
-            k: vec![0.0; kv_dim],
-            v: vec![0.0; kv_dim],
-            attn: vec![0.0; q_dim],
-            // One row of `max_positions` scores per query head.
-            scores: vec![0.0; n_heads * max_positions],
-            gate: vec![0.0; intermediate_size],
-            up: vec![0.0; intermediate_size],
-        }
-    }
 }
 
 #[cfg(test)]

@@ -5,9 +5,9 @@ use std::path::Path;
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::Result;
 use crate::gguf::GgufFile;
-use crate::layers::{self, Ffn, Matrix, Scratch, add, matvec, matvecs};
+use crate::layers::{self, Ffn, Matrix, add, matvec, matvecs};
 use crate::models::meta::{Meta, check_grouping};
-use crate::models::{Model, ModelInfo, StepModel};
+use crate::models::{Model, ModelInfo, Scratch};
 use crate::ops::cpu;
 use crate::weights::ModelSource;
 
@@ -156,15 +156,7 @@ impl Model for Qwen3 {
         &self.cache_specs
     }
 
-    fn forward(&self, tokens: &[u32], cache: &mut Cache) -> Result<Vec<f32>> {
-        self.forward_steps(tokens, cache)
-    }
-}
-
-impl StepModel for Qwen3 {
-    /// Qwen3's layers need nothing beyond the shared buffers.
-    type Scratch = Scratch;
-
+    /// Qwen3's layers need nothing beyond the buffers every architecture uses.
     fn new_scratch(&self, max_positions: usize) -> Scratch {
         let c = &self.config;
         Scratch::new(

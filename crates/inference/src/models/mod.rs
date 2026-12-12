@@ -41,39 +41,24 @@ pub trait Model: Send + Sync {
         Cache::new(self.cache_specs(), capacity)
     }
 
+    /// Buffers for one [`forward`](Model::forward) over at most
+    /// `max_positions` positions.
+    fn new_scratch(&self, max_positions: usize) -> Scratch;
+
+    /// Runs the token at `cache.len()`, writes its `vocab_size` logits, and
+    /// advances the cache by one.
+    fn step(&self, token: u32, cache: &mut Cache, s: &mut Scratch, logits: &mut [f32]);
+
     /// Runs `tokens` through the model, continuing after the tokens already in
     /// `cache`, and appends them to the cache.
     ///
     /// Returns the logits of every input position, row-major
     /// `[tokens.len()][vocab_size]`. Nothing is added to the cache on error.
-    fn forward(&self, tokens: &[u32], cache: &mut Cache) -> Result<Vec<f32>>;
-}
-
-/// How an architecture runs a forward pass: it owns its scratch buffers and
-/// steps one token at a time. [`Model::forward`] is then one line,
-/// delegating to [`StepModel::forward_steps`].
-///
-/// This is separate from [`Model`] because callers hold `Arc<dyn Model>`, and
-/// an associated type would stop `Model` being dyn-compatible. Keeping the
-/// driver here means the rules a forward pass must obey — rejecting
-/// out-of-range tokens, reserving cache room before any layer runs, and
-/// running the steps on a rayon worker — are written once.
-pub(crate) trait StepModel: Model {
-    /// The buffers one call to [`Model::forward`] needs. Each architecture
-    /// holds a [`crate::layers::Scratch`] and adds what its own mixers need.
     ///
-    /// `Send` because the steps run inside a `rayon::scope`.
-    type Scratch: Send;
-
-    /// Buffers for attending over at most `max_positions` positions.
-    fn new_scratch(&self, max_positions: usize) -> Self::Scratch;
-
-    /// Runs the token at `cache.len()`, writes its `vocab_size` logits, and
-    /// advances the cache by one.
-    fn step(&self, token: u32, cache: &mut Cache, s: &mut Self::Scratch, logits: &mut [f32]);
-
-    /// The body of [`Model::forward`], shared by every architecture.
-    fn forward_steps(&self, tokens: &[u32], cache: &mut Cache) -> Result<Vec<f32>> {
+    /// Provided: it drives [`step`](Model::step), so the rules a forward pass
+    /// obeys are written once. An architecture implements `step` and
+    /// `new_scratch` and inherits this.
+    fn forward(&self, tokens: &[u32], cache: &mut Cache) -> Result<Vec<f32>> {
         let vocab_size = self.info().vocab_size;
         if let Some(&t) = tokens.iter().find(|&&t| t as usize >= vocab_size) {
             return Err(Error::InvalidToken(t));
@@ -96,6 +81,92 @@ pub(crate) trait StepModel: Model {
             }
         });
         Ok(logits)
+    }
+}
+
+/// The buffers one [`Model::forward`] needs, allocated once per call.
+///
+/// Every architecture uses the first group. The mixer buffers after it stay
+/// empty unless an architecture asks for them with [`Scratch::with_head_gate`]
+/// or [`Scratch::with_short_conv`], so a model allocates only what its own
+/// layers touch.
+///
+/// The fields are the crate's own, which is why `Model` can only be
+/// implemented here; [`load`] is the registry of architectures.
+pub struct Scratch {
+    /// The residual stream.
+    pub(crate) x: Vec<f32>,
+    /// A normalised copy of `x`, the input of a block.
+    pub(crate) xn: Vec<f32>,
+    /// The output of a block, before it is added back into `x`.
+    pub(crate) out: Vec<f32>,
+    /// Queries, `[n_heads][head_dim]`.
+    pub(crate) q: Vec<f32>,
+    /// Keys of this position, `[n_kv_heads][head_dim]`.
+    pub(crate) k: Vec<f32>,
+    /// Values of this position, `[n_kv_heads][head_dim]`.
+    pub(crate) v: Vec<f32>,
+    /// Attention output, `[n_heads][head_dim]`.
+    pub(crate) attn: Vec<f32>,
+    /// One row of scores per query head.
+    pub(crate) scores: Vec<f32>,
+    /// The feed-forward gate branch.
+    pub(crate) gate: Vec<f32>,
+    /// The feed-forward up branch.
+    pub(crate) up: Vec<f32>,
+    /// One output gate per query head; empty unless the architecture gates
+    /// attention heads.
+    pub(crate) head_gate: Vec<f32>,
+    /// A short convolution's input projection, B, C and x; empty unless the
+    /// architecture has convolution layers.
+    pub(crate) bcx: Vec<f32>,
+    /// A short convolution's output, one value per channel; empty unless the
+    /// architecture has convolution layers.
+    pub(crate) conv: Vec<f32>,
+}
+
+impl Scratch {
+    /// Buffers for a model of these widths, attending over at most
+    /// `max_positions` positions.
+    pub fn new(
+        hidden_size: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        intermediate_size: usize,
+        max_positions: usize,
+    ) -> Self {
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        Scratch {
+            x: vec![0.0; hidden_size],
+            xn: vec![0.0; hidden_size],
+            out: vec![0.0; hidden_size],
+            q: vec![0.0; q_dim],
+            k: vec![0.0; kv_dim],
+            v: vec![0.0; kv_dim],
+            attn: vec![0.0; q_dim],
+            // One row of `max_positions` scores per query head.
+            scores: vec![0.0; n_heads * max_positions],
+            gate: vec![0.0; intermediate_size],
+            up: vec![0.0; intermediate_size],
+            head_gate: Vec::new(),
+            bcx: Vec::new(),
+            conv: Vec::new(),
+        }
+    }
+
+    /// Adds room for one attention output gate per query head.
+    pub fn with_head_gate(mut self, n_heads: usize) -> Self {
+        self.head_gate = vec![0.0; n_heads];
+        self
+    }
+
+    /// Adds room for a short convolution over `channels` channels.
+    pub fn with_short_conv(mut self, channels: usize) -> Self {
+        self.bcx = vec![0.0; 3 * channels];
+        self.conv = vec![0.0; channels];
+        self
     }
 }
 
