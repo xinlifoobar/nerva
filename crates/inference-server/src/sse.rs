@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use serde_json::Value;
+use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::AppState;
@@ -19,19 +19,31 @@ use inference::chat::StreamEvent;
 /// slow client should slow generation down rather than pile up text.
 const BUFFER: usize = 16;
 
-/// One server-sent event before it is written out: its name and its JSON
-/// data. Kept as a value so the API adapters can be tested on it.
+/// One server-sent event before it is written out: its name and its data,
+/// already serialized to JSON text. Kept as a value so the API adapters can
+/// be tested on it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SseEvent {
     /// The `event:` field.
     pub name: &'static str,
-    /// The `data:` field, as JSON.
-    pub data: Value,
+    /// The `data:` field: one line of JSON.
+    pub data: String,
 }
 
 impl SseEvent {
-    pub(crate) fn new(name: &'static str, data: Value) -> Self {
+    /// An event named `name` whose data is `data` serialized straight to
+    /// JSON text, with no `serde_json::Value` in between.
+    pub(crate) fn json(name: &'static str, data: &impl Serialize) -> Self {
+        // Every type sent here is a derived struct or enum with string keys
+        // and no maps, which always serializes.
+        let data = serde_json::to_string(data).expect("event data serializes to JSON");
         SseEvent { name, data }
+    }
+
+    /// The data parsed back, for tests.
+    #[cfg(test)]
+    pub(crate) fn parsed(&self) -> serde_json::Value {
+        serde_json::from_str(&self.data).expect("event data is JSON")
     }
 }
 
@@ -75,7 +87,7 @@ where
 /// Sends `events` in order; breaks once the client is gone.
 fn send(tx: &mpsc::Sender<Event>, events: Vec<SseEvent>) -> ControlFlow<()> {
     for SseEvent { name, data } in events {
-        let event = Event::default().event(name).data(data.to_string());
+        let event = Event::default().event(name).data(data);
         if tx.blocking_send(event).is_err() {
             return ControlFlow::Break(());
         }

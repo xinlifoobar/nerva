@@ -499,9 +499,7 @@ async fn handle(state: Arc<AppState>, body: &[u8]) -> Result<Response, ErrorBody
 }
 
 fn stream_event(event: &StreamEventJson) -> SseEvent {
-    // A derived enum of strings and numbers always serializes.
-    let data = serde_json::to_value(event).expect("stream event serializes to JSON");
-    SseEvent::new(event.name(), data)
+    SseEvent::json(event.name(), event)
 }
 
 #[cfg(test)]
@@ -647,7 +645,7 @@ mod tests {
             let wire = StreamEventJson::from(&event);
             let sse = stream_event(&wire);
             assert_eq!(sse.name, expected["type"]);
-            assert_eq!(sse.data, expected);
+            assert_eq!(sse.parsed(), expected);
             assert_eq!(
                 serde_json::from_value::<StreamEventJson>(expected).unwrap(),
                 wire

@@ -14,7 +14,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::AppState;
 use crate::error::GenerateError;
@@ -63,31 +63,88 @@ async fn stream_message(
     let prepared = tokio::task::spawn_blocking(move || s.generator.prepare(&ir))
         .await
         .map_err(|e| ApiError::api(format!("generation task failed: {e}")))??;
-    let start = message_start(&message_id(), &model, prepared.prompt_tokens());
+    let start = message_start(message_id(), model, prepared.prompt_tokens());
     let mut events = EventRenderer::default();
     Ok(sse::respond(state, prepared, vec![start], move |event| {
         events.render(event)
     }))
 }
 
+/// One Messages API stream event, tagged by `type`, which is also the SSE
+/// event name. Its `Error` variant is also the API's error body.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum EventJson {
+    MessageStart {
+        message: MessagesResponse,
+    },
+    ContentBlockStart {
+        index: u32,
+        content_block: TextBlock,
+    },
+    ContentBlockDelta {
+        index: u32,
+        delta: TextBlock,
+    },
+    ContentBlockStop {
+        index: u32,
+    },
+    MessageDelta {
+        delta: StopJson,
+        usage: OutputUsage,
+    },
+    MessageStop,
+    Error {
+        error: ErrorDetail,
+    },
+}
+
+impl EventJson {
+    fn into_sse(self) -> SseEvent {
+        let name = match self {
+            EventJson::MessageStart { .. } => "message_start",
+            EventJson::ContentBlockStart { .. } => "content_block_start",
+            EventJson::ContentBlockDelta { .. } => "content_block_delta",
+            EventJson::ContentBlockStop { .. } => "content_block_stop",
+            EventJson::MessageDelta { .. } => "message_delta",
+            EventJson::MessageStop => "message_stop",
+            EventJson::Error { .. } => "error",
+        };
+        SseEvent::json(name, &self)
+    }
+}
+
+/// `message_delta`'s `delta`.
+#[derive(Debug, Serialize)]
+struct StopJson {
+    stop_reason: &'static str,
+    stop_sequence: Option<String>,
+}
+
+/// `message_delta`'s `usage`: only the output count is final there.
+#[derive(Debug, Serialize)]
+struct OutputUsage {
+    output_tokens: u32,
+}
+
 /// `message_start`: the message with no content yet.
-fn message_start(id: &str, model: &str, input_tokens: u32) -> SseEvent {
-    SseEvent::new(
-        "message_start",
-        json!({
-            "type": "message_start",
-            "message": {
-                "id": id,
-                "type": "message",
-                "role": "assistant",
-                "model": model,
-                "content": [],
-                "stop_reason": null,
-                "stop_sequence": null,
-                "usage": { "input_tokens": input_tokens, "output_tokens": 0 },
+fn message_start(id: String, model: String, input_tokens: u32) -> SseEvent {
+    EventJson::MessageStart {
+        message: MessagesResponse {
+            id,
+            kind: "message",
+            role: "assistant",
+            model,
+            content: vec![],
+            stop_reason: None,
+            stop_sequence: None,
+            usage: UsageJson {
+                input_tokens,
+                output_tokens: 0,
             },
-        }),
-    )
+        },
+    }
+    .into_sse()
 }
 
 /// Turns generation events into Messages API events, after
@@ -107,48 +164,43 @@ impl EventRenderer {
             Ok(StreamEvent::TextDelta(text)) => {
                 if !self.block_open {
                     self.block_open = true;
-                    out.push(SseEvent::new(
-                        "content_block_start",
-                        json!({
-                            "type": "content_block_start",
-                            "index": 0,
-                            "content_block": { "type": "text", "text": "" },
-                        }),
-                    ));
+                    out.push(EventJson::ContentBlockStart {
+                        index: 0,
+                        content_block: TextBlock {
+                            kind: "text",
+                            text: String::new(),
+                        },
+                    });
                 }
-                out.push(SseEvent::new(
-                    "content_block_delta",
-                    json!({
-                        "type": "content_block_delta",
-                        "index": 0,
-                        "delta": { "type": "text_delta", "text": text },
-                    }),
-                ));
+                out.push(EventJson::ContentBlockDelta {
+                    index: 0,
+                    delta: TextBlock {
+                        kind: "text_delta",
+                        text,
+                    },
+                });
             }
             Ok(StreamEvent::Stop { reason, usage }) => {
                 if self.block_open {
-                    out.push(SseEvent::new(
-                        "content_block_stop",
-                        json!({ "type": "content_block_stop", "index": 0 }),
-                    ));
+                    out.push(EventJson::ContentBlockStop { index: 0 });
                 }
                 let (stop_reason, stop_sequence) = stop_reason(reason);
-                out.push(SseEvent::new(
-                    "message_delta",
-                    json!({
-                        "type": "message_delta",
-                        "delta": { "stop_reason": stop_reason, "stop_sequence": stop_sequence },
-                        "usage": { "output_tokens": usage.output_tokens },
-                    }),
-                ));
-                out.push(SseEvent::new(
-                    "message_stop",
-                    json!({ "type": "message_stop" }),
-                ));
+                out.push(EventJson::MessageDelta {
+                    delta: StopJson {
+                        stop_reason,
+                        stop_sequence,
+                    },
+                    usage: OutputUsage {
+                        output_tokens: usage.output_tokens,
+                    },
+                });
+                out.push(EventJson::MessageStop);
             }
-            Err(e) => out.push(SseEvent::new("error", ApiError::from(e).body())),
+            Err(e) => out.push(EventJson::Error {
+                error: ApiError::from(e).detail(),
+            }),
         }
-        out
+        out.into_iter().map(EventJson::into_sse).collect()
     }
 }
 
@@ -327,7 +379,8 @@ struct MessagesResponse {
     role: &'static str,
     model: String,
     content: Vec<TextBlock>,
-    stop_reason: &'static str,
+    /// `None` only in a stream's `message_start`.
+    stop_reason: Option<&'static str>,
     stop_sequence: Option<String>,
     usage: UsageJson,
 }
@@ -364,7 +417,7 @@ impl MessagesResponse {
             role: "assistant",
             model,
             content,
-            stop_reason,
+            stop_reason: Some(stop_reason),
             stop_sequence,
             usage: UsageJson {
                 input_tokens: resp.usage.input_tokens,
@@ -423,13 +476,20 @@ impl ApiError {
     }
 }
 
+/// The inside of an error body: `{"type": ..., "message": ...}`.
+#[derive(Debug, Serialize)]
+struct ErrorDetail {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    message: String,
+}
+
 impl ApiError {
-    /// The JSON body, also sent as the data of a mid-stream `error` event.
-    fn body(&self) -> Value {
-        json!({
-            "type": "error",
-            "error": { "type": self.kind, "message": self.message },
-        })
+    fn detail(self) -> ErrorDetail {
+        ErrorDetail {
+            kind: self.kind,
+            message: self.message,
+        }
     }
 }
 
@@ -445,7 +505,15 @@ impl From<GenerateError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(self.body())).into_response()
+        // The body is the same JSON as a mid-stream `error` event's data.
+        let status = self.status;
+        (
+            status,
+            Json(EventJson::Error {
+                error: self.detail(),
+            }),
+        )
+            .into_response()
     }
 }
 
@@ -453,6 +521,7 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::*;
     use inference::chat::Usage;
+    use serde_json::json;
 
     const MODEL: &str = "Qwen3-0.6B";
 
@@ -583,10 +652,10 @@ mod tests {
 
     #[test]
     fn stream_events_follow_the_messages_api() {
-        let start = message_start("msg_1", MODEL, 24);
+        let start = message_start("msg_1".into(), MODEL.into(), 24);
         assert_eq!(start.name, "message_start");
         assert_eq!(
-            start.data,
+            start.parsed(),
             json!({
                 "type": "message_start",
                 "message": {
@@ -609,7 +678,7 @@ mod tests {
             ["content_block_start", "content_block_delta"]
         );
         assert_eq!(
-            first[0].data,
+            first[0].parsed(),
             json!({
                 "type": "content_block_start",
                 "index": 0,
@@ -617,7 +686,7 @@ mod tests {
             })
         );
         assert_eq!(
-            first[1].data,
+            first[1].parsed(),
             json!({
                 "type": "content_block_delta",
                 "index": 0,
@@ -639,18 +708,18 @@ mod tests {
             ["content_block_stop", "message_delta", "message_stop"]
         );
         assert_eq!(
-            stop[0].data,
+            stop[0].parsed(),
             json!({ "type": "content_block_stop", "index": 0 })
         );
         assert_eq!(
-            stop[1].data,
+            stop[1].parsed(),
             json!({
                 "type": "message_delta",
                 "delta": { "stop_reason": "stop_sequence", "stop_sequence": "\n" },
                 "usage": { "output_tokens": 3 },
             })
         );
-        assert_eq!(stop[2].data, json!({ "type": "message_stop" }));
+        assert_eq!(stop[2].parsed(), json!({ "type": "message_stop" }));
     }
 
     #[test]
@@ -664,8 +733,8 @@ mod tests {
             },
         }));
         assert_eq!(names(&stop), ["message_delta", "message_stop"]);
-        assert_eq!(stop[0].data["delta"]["stop_reason"], "end_turn");
-        assert_eq!(stop[0].data["delta"]["stop_sequence"], Value::Null);
+        assert_eq!(stop[0].parsed()["delta"]["stop_reason"], "end_turn");
+        assert_eq!(stop[0].parsed()["delta"]["stop_sequence"], Value::Null);
     }
 
     #[test]
@@ -673,8 +742,8 @@ mod tests {
         let e = GenerateError::Engine(inference::Error::EmptyPrompt);
         let events = EventRenderer::default().render(Err(e));
         assert_eq!(names(&events), ["error"]);
-        assert_eq!(events[0].data["type"], "error");
-        assert_eq!(events[0].data["error"]["type"], "api_error");
+        assert_eq!(events[0].parsed()["type"], "error");
+        assert_eq!(events[0].parsed()["error"]["type"], "api_error");
     }
 
     #[test]
