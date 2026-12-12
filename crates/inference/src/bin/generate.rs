@@ -24,9 +24,10 @@ options:
   --ctx N           context length in tokens, prompt included (default 2048)
   --threads N       compute threads (default: half the logical CPUs)
 
-Generation also stops at <|im_end|> or <|endoftext|>.";
+Generation also stops at the model's EOS token, <|im_end|> or <|endoftext|>.";
 
-/// Tokens that end a Qwen3 reply or document.
+/// Tokens that end a reply or document, by name. The model's own EOS token
+/// is added to these.
 const STOP_TOKENS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
 
 #[derive(Debug, PartialEq)]
@@ -95,9 +96,12 @@ fn run(a: &Args) -> Result<(), Box<dyn Error>> {
     let mut sampler = Sampler::new(a.temperature, a.top_p, a.seed)?;
     let params = GenerateParams {
         max_tokens: a.max_tokens,
+        // The model's own EOS token as well as the named ones, so a model
+        // whose reply ends with some other token still stops.
         stop_tokens: STOP_TOKENS
             .iter()
             .filter_map(|t| tokenizer.token_id(t))
+            .chain(model.info().eos_token)
             .collect(),
     };
 

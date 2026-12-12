@@ -24,12 +24,28 @@ pub struct ModelInfo {
     pub vocab_size: usize,
     /// Context length the model was trained for.
     pub max_context: usize,
+    /// The end-of-sequence token id the file declares, if any.
+    ///
+    /// `None` for a file without tokenizer metadata, such as the test
+    /// fixtures. Callers stop generating on this token, so a new
+    /// architecture does not need its stop token added to a list.
+    pub eos_token: Option<u32>,
+}
+
+/// The `tokenizer.ggml.eos_token_id` of a model file.
+///
+/// Read here rather than in each architecture: the token is a property of the
+/// model's tokenizer, not of its layers. GGUF writes it as a `u32`.
+fn eos_token(src: &impl ModelSource) -> Option<u32> {
+    src.require::<u64>("tokenizer.ggml.eos_token_id")
+        .ok()
+        .and_then(|id| u32::try_from(id).ok())
 }
 
 /// A loaded model of any architecture, used through `Arc<dyn Model>` so that
 /// callers pick the architecture at run time from the file.
 pub trait Model: Send + Sync {
-    /// Architecture name, vocabulary size and context length.
+    /// Architecture name, vocabulary size, context length and EOS token.
     fn info(&self) -> &ModelInfo;
 
     /// What each layer keeps per sequence.
@@ -65,4 +81,39 @@ pub fn load(src: &impl ModelSource) -> Result<Arc<dyn Model>> {
 /// Loads a model from a GGUF file. See [`load`].
 pub fn load_file(path: impl AsRef<Path>) -> Result<Arc<dyn Model>> {
     load(&GgufFile::open(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::weights::{Tensor, Value};
+
+    /// A source with metadata only; the EOS token is read from metadata.
+    struct Source(HashMap<&'static str, Value>);
+
+    impl ModelSource for Source {
+        fn metadata(&self, key: &str) -> Option<&Value> {
+            self.0.get(key)
+        }
+
+        fn tensor(&self, _name: &str) -> Result<Option<&Tensor>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn eos_token_comes_from_metadata() {
+        let src = Source(HashMap::from([(
+            "tokenizer.ggml.eos_token_id",
+            Value::U32(124900),
+        )]));
+        assert_eq!(eos_token(&src), Some(124900));
+    }
+
+    #[test]
+    fn eos_token_is_none_without_tokenizer_metadata() {
+        assert_eq!(eos_token(&Source(HashMap::new())), None);
+    }
 }

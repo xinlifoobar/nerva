@@ -5,7 +5,8 @@
 //! (`tokenizer.chat_template` in GGUF metadata). It is
 //! rendered with `minijinja`, set up the way `transformers` sets up Jinja:
 //! `trim_blocks` and `lstrip_blocks` on, Python string methods available,
-//! loop controls and `tojson`, and a `raise_exception` function.
+//! loop controls, macros and `tojson`, and a `raise_exception` function.
+//! The `transformers`-only `{% generation %}` block tag is accepted too.
 
 use std::fmt;
 
@@ -50,7 +51,7 @@ impl ChatTemplate {
                 Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
             },
         );
-        env.add_template_owned(NAME, source.into())
+        env.add_template_owned(NAME, without_generation_tags(&source.into()))
             .map_err(template_error)?;
         Ok(ChatTemplate {
             env,
@@ -147,6 +148,34 @@ impl ChatTemplate {
             }
         }
     }
+}
+
+/// Rewrites `{% generation %}` … `{% endgeneration %}` as `{% if true %}` …
+/// `{% endif %}`. `transformers` uses the block to mark the assistant's
+/// tokens for training masks; it does not change the rendered text, and
+/// `minijinja` has no such tag (LFM3's template uses it). Only the keyword
+/// is replaced, so the tag's `-`/`+` whitespace control still applies.
+fn without_generation_tags(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(open) = rest.find("{%") {
+        let Some(len) = rest[open..].find("%}") else {
+            break;
+        };
+        let close = open + len + 2;
+        let tag = &rest[open..close];
+        let keyword =
+            tag[2..tag.len() - 2].trim_matches(|c: char| c == '-' || c == '+' || c.is_whitespace());
+        out.push_str(&rest[..open]);
+        match keyword {
+            "generation" => out.push_str(&tag.replacen("generation", "if true", 1)),
+            "endgeneration" => out.push_str(&tag.replacen("endgeneration", "endif", 1)),
+            _ => out.push_str(tag),
+        }
+        rest = &rest[close..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Keeps `minijinja`'s error type out of this crate's API, as its message.
@@ -268,6 +297,37 @@ mod tests {
         );
         let e = t.render(&[msg(Role::System, "x")]).unwrap_err();
         assert!(e.to_string().contains("no system"), "{e}");
+    }
+
+    #[test]
+    fn generation_tags_and_macros() {
+        // The shape of LFM3's template: a macro, and the assistant turn
+        // wrapped in a whitespace-trimming `generation` block.
+        let src = "{%- macro wrap(r) -%}{{- '<|im_start|>' + r + '\n' -}}{%- endmacro -%}\
+            {%- for m in messages -%}{{- wrap(m.role) -}}\
+            {%- if m.role == 'assistant' -%}\n  {%- generation -%}\n  \
+            {{- m.content + '<|im_end|>' -}}\n  {%- endgeneration -%}\n\
+            {%- else -%}{{- m.content + '<|im_end|>' -}}{%- endif -%}{%- endfor -%}\
+            {%- if add_generation_prompt -%}{{- wrap('assistant') -}}{%- endif -%}";
+        let t = ChatTemplate::new(src, "", "").unwrap();
+        let msgs = [
+            msg(Role::User, "Hi"),
+            msg(Role::Assistant, "Hello"),
+            msg(Role::User, "Bye"),
+        ];
+        assert_eq!(
+            t.render(&msgs).unwrap(),
+            "<|im_start|>user\nHi<|im_end|><|im_start|>assistant\nHello<|im_end|>\
+             <|im_start|>user\nBye<|im_end|><|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn generation_tag_rewrite_keeps_other_tags() {
+        assert_eq!(
+            without_generation_tags("a{% generation %}b{%- endgeneration +%}{% if x %}{{ y }}"),
+            "a{% if true %}b{%- endif +%}{% if x %}{{ y }}"
+        );
     }
 
     #[test]
