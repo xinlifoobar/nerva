@@ -49,10 +49,10 @@ impl Tokenizer {
 
     /// Number of tokens, including added special tokens.
     ///
-    /// This can be smaller than the model's [`Config::vocab_size`]: Qwen3's
+    /// This can be smaller than the model's [`ModelInfo::vocab_size`]: Qwen3's
     /// embedding matrix is padded beyond the tokenizer's vocabulary.
     ///
-    /// [`Config::vocab_size`]: crate::Config::vocab_size
+    /// [`ModelInfo::vocab_size`]: crate::ModelInfo::vocab_size
     pub fn vocab_size(&self) -> usize {
         self.0.get_vocab_size(true)
     }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::http::StatusCode;
-use inference::{ChatTemplate, Message, Model, Role, Tokenizer};
+use inference::{ChatTemplate, Message, Role, Tokenizer};
 use inference_server::{AppState, Generator, router};
 use serde_json::{Value, json};
 
@@ -70,7 +70,7 @@ fn tokenizer() -> Tokenizer {
 }
 
 fn app(context_len: usize) -> Router {
-    let model = Arc::new(Model::load(MODEL).unwrap());
+    let model = inference::load_file(MODEL).unwrap();
     router(Arc::new(AppState {
         model_name: NAME.into(),
         generator: Generator::new(model, Arc::new(tokenizer()), template(), context_len),

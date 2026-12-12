@@ -3,23 +3,23 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use crate::cache::Cache;
 use crate::error::{Error, Result};
-use crate::kv_cache::KvCache;
-use crate::model::Model;
+use crate::models::Model;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
 
 /// Runs a [`Model`] on one sequence at a time: encodes a prompt, then samples
 /// tokens one by one and streams their text.
 ///
-/// The engine owns the KV cache so its allocation is reused across calls.
+/// The engine owns the cache so its allocation is reused across calls.
 /// Each [`generate`](Engine::generate) call starts from an empty cache. Model
 /// and tokenizer are shared through [`Arc`], so an engine has no borrowed
 /// lifetime and can be kept behind a mutex and moved to a worker thread.
 pub struct Engine {
-    model: Arc<Model>,
+    model: Arc<dyn Model>,
     tokenizer: Arc<Tokenizer>,
-    cache: KvCache,
+    cache: Cache,
 }
 
 /// When to stop generating.
@@ -60,8 +60,8 @@ pub struct Generation {
 impl Engine {
     /// Creates an engine whose context (prompt plus output) holds at most
     /// `context_len` tokens.
-    pub fn new(model: Arc<Model>, tokenizer: Arc<Tokenizer>, context_len: usize) -> Self {
-        let cache = KvCache::new(model.config(), context_len);
+    pub fn new(model: Arc<dyn Model>, tokenizer: Arc<Tokenizer>, context_len: usize) -> Self {
+        let cache = model.new_cache(context_len);
         Engine {
             model,
             tokenizer,
@@ -89,7 +89,7 @@ impl Engine {
             return Err(Error::EmptyPrompt);
         }
 
-        let vocab = self.model.config().vocab_size;
+        let vocab = self.model.info().vocab_size;
         // Qwen3's embedding matrix is padded beyond the tokenizer's
         // vocabulary; padding ids have no text, so they are never sampled.
         let sampled_vocab = self.tokenizer.vocab_size().min(vocab);
@@ -206,8 +206,8 @@ mod tests {
         }
     }
 
-    fn setup(context_len: usize) -> (Engine, Arc<Model>, Arc<Tokenizer>) {
-        let model = Arc::new(Model::load(MODEL).unwrap());
+    fn setup(context_len: usize) -> (Engine, Arc<dyn Model>, Arc<Tokenizer>) {
+        let model = crate::load_file(MODEL).unwrap();
         let tok = Arc::new(tokenizer());
         let engine = Engine::new(model.clone(), tok.clone(), context_len);
         (engine, model, tok)
@@ -240,10 +240,10 @@ mod tests {
 
         // Each generated token is the argmax over the tokenizer's vocabulary
         // of a fresh forward pass over everything before it.
-        let vocab = model.config().vocab_size;
+        let vocab = model.info().vocab_size;
         let mut seq = tok.encode("hello").unwrap();
         for &t in &out.tokens {
-            let mut cache = KvCache::new(model.config(), 64);
+            let mut cache = model.new_cache(64);
             let logits = model.forward(&seq, &mut cache).unwrap();
             let last = &logits[logits.len() - vocab..][..TOKENIZER_VOCAB];
             assert_eq!(Sampler::greedy().sample(last), t);

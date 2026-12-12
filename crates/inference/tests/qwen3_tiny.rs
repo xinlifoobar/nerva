@@ -12,16 +12,16 @@ use std::sync::Arc;
 use common::{Reference, assert_logits_match, max_abs_diff};
 use inference::gguf::{GgufFile, Value};
 use inference::weights::SharedBytes;
-use inference::{Error, KvCache, Model, ModelSource, Tensor};
+use inference::{Error, Model, ModelSource, Qwen3, Tensor};
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
-fn load() -> (Model, Reference) {
+fn load() -> (Qwen3, Reference) {
     load_stem("qwen3-tiny")
 }
 
-fn load_stem(stem: &str) -> (Model, Reference) {
-    let model = Model::load(format!("{DIR}/{stem}.gguf")).unwrap();
+fn load_stem(stem: &str) -> (Qwen3, Reference) {
+    let model = Qwen3::load(format!("{DIR}/{stem}.gguf")).unwrap();
     let reference = Reference::load(format!("{DIR}/{stem}.ref.bin"));
     (model, reference)
 }
@@ -30,7 +30,7 @@ fn load_stem(stem: &str) -> (Model, Reference) {
 /// same quantised weights, dequantised to float32.
 fn check_quantised(stem: &str, tol: f32) {
     let (model, r) = load_stem(stem);
-    let mut cache = KvCache::new(model.config(), 64);
+    let mut cache = model.new_cache(64);
     let logits = model.forward(&r.tokens, &mut cache).unwrap();
     assert_logits_match(&logits, &r.logits, r.vocab, tol);
 }
@@ -60,7 +60,7 @@ fn q4_0_logits_match_dequantised_reference() {
 fn check_quantised_llama_cpp(stem: &str, tol: f32) {
     let (model, _) = load_stem(stem);
     let r = Reference::load(format!("{DIR}/{stem}.llama.bin"));
-    let mut cache = KvCache::new(model.config(), 64);
+    let mut cache = model.new_cache(64);
     let logits = model.forward(&r.tokens, &mut cache).unwrap();
     assert_logits_match(&logits, &r.logits, r.vocab, tol);
 }
@@ -98,7 +98,7 @@ fn reads_config() {
 fn logits_match_transformers() {
     let (model, r) = load();
     assert_eq!(r.vocab, model.config().vocab_size);
-    let mut cache = KvCache::new(model.config(), 64);
+    let mut cache = model.new_cache(64);
     let logits = model.forward(&r.tokens, &mut cache).unwrap();
     assert_eq!(cache.len(), r.tokens.len());
     assert_logits_match(&logits, &r.logits, r.vocab, 1e-5);
@@ -107,7 +107,7 @@ fn logits_match_transformers() {
 #[test]
 fn incremental_decode_matches_full_pass() {
     let (model, r) = load();
-    let mut cache = KvCache::new(model.config(), 64);
+    let mut cache = model.new_cache(64);
     let full = model.forward(&r.tokens, &mut cache).unwrap();
 
     cache.clear();
@@ -121,7 +121,7 @@ fn incremental_decode_matches_full_pass() {
 #[test]
 fn rejects_overflow_and_bad_tokens_without_touching_cache() {
     let (model, r) = load();
-    let mut cache = KvCache::new(model.config(), 4);
+    let mut cache = model.new_cache(4);
     assert!(matches!(
         model.forward(&r.tokens, &mut cache),
         Err(Error::ContextOverflow {
@@ -153,8 +153,8 @@ impl ModelSource for MemorySource {
     }
 }
 
-#[test]
-fn memory_source_matches_gguf() {
+/// Copies the tiny fixture into a [`MemorySource`].
+fn memory_source() -> MemorySource {
     let file = GgufFile::open(format!("{DIR}/qwen3-tiny.gguf")).unwrap();
     let metadata = file.header().metadata().iter().cloned().collect();
     let tensors = file
@@ -169,16 +169,48 @@ fn memory_source_matches_gguf() {
             (info.name.clone(), copy)
         })
         .collect();
-    let memory = MemorySource { metadata, tensors };
-    drop(file);
+    MemorySource { metadata, tensors }
+}
 
+#[test]
+fn memory_source_matches_gguf() {
+    let memory = memory_source();
     let (model, r) = load();
-    let from_memory = Model::from_source(&memory).unwrap();
+    let from_memory = Qwen3::from_source(&memory).unwrap();
     assert_eq!(from_memory.config(), model.config());
 
-    let mut cache = KvCache::new(model.config(), 64);
+    let mut cache = model.new_cache(64);
     let expected = model.forward(&r.tokens, &mut cache).unwrap();
     cache.clear();
     let actual = from_memory.forward(&r.tokens, &mut cache).unwrap();
     assert_eq!(max_abs_diff(&expected, &actual), 0.0);
+}
+
+#[test]
+fn load_picks_the_architecture_from_metadata() {
+    let model = inference::load_file(format!("{DIR}/qwen3-tiny.gguf")).unwrap();
+    let info = model.info();
+    assert_eq!(info.architecture, "qwen3");
+    assert_eq!(info.vocab_size, 256);
+
+    let (qwen3, r) = load();
+    assert_eq!(info.max_context, qwen3.config().max_context);
+    let mut cache = model.new_cache(64);
+    let expected = qwen3.forward(&r.tokens, &mut cache).unwrap();
+    cache.clear();
+    let actual = model.forward(&r.tokens, &mut cache).unwrap();
+    assert_eq!(max_abs_diff(&expected, &actual), 0.0);
+}
+
+#[test]
+fn load_rejects_unknown_architecture() {
+    let mut memory = memory_source();
+    memory.metadata.insert(
+        "general.architecture".into(),
+        Value::String("not-a-model".into()),
+    );
+    assert!(matches!(
+        inference::load(&memory),
+        Err(Error::UnsupportedArchitecture(arch)) if arch == "not-a-model"
+    ));
 }

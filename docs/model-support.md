@@ -1,7 +1,8 @@
 # Model support design
 
-> **Status:** design only. `inference` runs Qwen3 dense models; nothing below is
-> implemented yet. A0 (the `Model` trait, with Qwen3 behind it) is next. See
+> **Status:** A0 is done: Qwen3 runs behind the `Model` trait, with a shared
+> `Cache` (only `LayerCacheSpec::Full` so far; `Sliding` and `Conv` come with
+> their first user). A1 (the LFM3 building blocks) is next. See
 > [Milestones](#milestones).
 
 This document describes how the [`inference`](inference.md) crate supports more

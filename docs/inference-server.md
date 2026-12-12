@@ -311,7 +311,7 @@ lists, scoped to what the server needs:
   argmax. Top-p sorts by probability and keeps the smallest prefix whose mass
   reaches `top_p`. Takes an explicit seeded RNG so tests are deterministic.
   A small in-crate PRNG is enough; no `rand` dependency.
-- **`engine`**: one sequence at a time. Prefills the prompt into a `KvCache`,
+- **`engine`**: one sequence at a time. Prefills the prompt into a `Cache`,
   then decodes one token per step until a stop token id, `max_tokens` or the
   cache capacity. Calls a per-token callback, which the server uses to check
   stop sequences now and to stream in S2. Returns the generated ids, the stop
