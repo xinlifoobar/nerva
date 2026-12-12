@@ -95,6 +95,17 @@ pub fn load_file(path: impl AsRef<Path>) -> Result<Arc<dyn Model>>;
   the vocabulary size; `nerva-server`, `generate` and the tests load a model.
   Later capabilities, such as batched prefill or MoE routing traces, each get
   a small trait of their own rather than default methods on `Model`.
+- **`StepModel` is the internal driver, not part of `Model`**: an architecture
+  implements `type Scratch`, `new_scratch` and `step`, and gets the body of
+  `forward` from `StepModel::forward_steps`, so the rules a forward pass obeys
+  — reject tokens past the vocabulary, `cache.reserve` before any layer runs so
+  a failure leaves the cache untouched, run the steps inside one `rayon::scope`
+  — are written once. It stays off `Model` because an associated type would
+  stop `Model` being dyn-compatible, and `Arc<dyn Model>` is the whole point of
+  it. A shared concrete scratch type would keep `Model` dyn-compatible but make
+  the buffers a union over every architecture, the shape of mixin supertraits
+  we are avoiding; instead each architecture holds a `layers::Scratch` and adds
+  only what its own mixers need.
 - **`load` is the registry**: it matches on `general.architecture` (`"qwen3"`,
   `"lfm3"`) and calls that architecture's constructor; any other value is
   `Error::UnsupportedArchitecture`. It is a function, not a trait method,
@@ -108,7 +119,8 @@ pub fn load_file(path: impl AsRef<Path>) -> Result<Arc<dyn Model>>;
 
 | Module | Responsibility |
 |---|---|
-| `models` | The `Model` trait, `ModelInfo`, `load` and `load_file`, metadata readers shared by architectures |
+| `models` | The `Model` trait, `ModelInfo`, `load` and `load_file`, and the crate-internal `StepModel` that drives `forward` |
+| `models::meta` | `Meta`, the metadata reader shared by architectures: key prefixing and the checks every config repeats |
 | `models::qwen3` | `Qwen3Config` and `Qwen3`, today's `config` and `model` modules |
 | `models::lfm3` | `Lfm3Config` and `Lfm3`; a layer's mixer is `enum Mixer { Attention, ShortConv }` |
 | `layers` | Blocks both architectures call: attention (QK norm, NEOX RoPE with frequency factors, optional per-head output gate, optional window), SwiGLU, short conv, norm helpers, per-call scratch buffers |

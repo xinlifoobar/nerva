@@ -4,6 +4,7 @@
 
 use rayon::prelude::*;
 
+use crate::cache::Cache;
 use crate::error::Result;
 use crate::ops::cpu;
 use crate::weights::{ModelSource, Tensor};
@@ -151,6 +152,187 @@ pub(crate) fn short_conv(x: &[f32], state: &mut [f32], weight: &[f32], out: &mut
         if past > 0 {
             s.copy_within(1.., 0);
             s[past - 1] = x;
+        }
+    }
+}
+
+/// `blk.{block}.{name}.weight`, the GGUF name of a per-layer tensor.
+pub(crate) fn blk(block: usize, name: &str) -> String {
+    format!("blk.{block}.{name}.weight")
+}
+
+/// A weight matrix, which must exist and have shape `[rows, cols]`.
+pub(crate) fn matrix(
+    src: &impl ModelSource,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<Matrix> {
+    src.require_tensor(name, &[rows, cols])
+}
+
+/// The embedding matrix and the LM head.
+///
+/// A model that ties its head to its embeddings may ship no `output.weight`;
+/// its head is then the embedding matrix, which costs nothing to share
+/// because a [`Tensor`] only points at the bytes.
+pub(crate) fn lm_head(
+    src: &impl ModelSource,
+    vocab_size: usize,
+    hidden_size: usize,
+) -> Result<(Matrix, Matrix)> {
+    let embd = matrix(src, "token_embd.weight", vocab_size, hidden_size)?;
+    let output = if src.tensor("output.weight")?.is_some() {
+        matrix(src, "output.weight", vocab_size, hidden_size)?
+    } else {
+        embd.clone()
+    };
+    Ok((embd, output))
+}
+
+/// The gated feed-forward block, `down · (silu(gate · x) ⊙ (up · x))`.
+#[derive(Debug)]
+pub(crate) struct Ffn {
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
+}
+
+impl Ffn {
+    /// Loads layer `block`'s `ffn_gate`, `ffn_up` and `ffn_down`.
+    pub(crate) fn load(
+        src: &impl ModelSource,
+        block: usize,
+        hidden_size: usize,
+        intermediate_size: usize,
+    ) -> Result<Self> {
+        Ok(Ffn {
+            gate: matrix(src, &blk(block, "ffn_gate"), intermediate_size, hidden_size)?,
+            up: matrix(src, &blk(block, "ffn_up"), intermediate_size, hidden_size)?,
+            down: matrix(src, &blk(block, "ffn_down"), hidden_size, intermediate_size)?,
+        })
+    }
+
+    /// Runs the block on `x`, into `out`. `gate` and `up` are scratch buffers
+    /// of the intermediate width.
+    pub(crate) fn forward(&self, x: &[f32], gate: &mut [f32], up: &mut [f32], out: &mut [f32]) {
+        matvecs(x, [(&self.gate, &mut *gate), (&self.up, &mut *up)]);
+        swiglu(gate, up);
+        matvec(&self.down, gate, out);
+    }
+}
+
+/// RMSNorm and RoPE over each head of `heads` (`[n_heads][head_dim]`): what
+/// every attention layer does to Q and K before writing K to the cache.
+///
+/// `factors` divides the angle of each pair, for the partial RoPE some
+/// architectures use; `None` rotates every pair. See
+/// [`cpu::rope_neox_factors`].
+pub(crate) fn qk_norm_rope(
+    heads: &mut [f32],
+    head_dim: usize,
+    norm: &[f32],
+    eps: f32,
+    pos: usize,
+    theta: f32,
+    factors: Option<&[f32]>,
+) {
+    for head in heads.chunks_exact_mut(head_dim) {
+        cpu::rms_norm_inplace(head, norm, eps);
+        cpu::rope_neox_factors(head, pos, theta, factors);
+    }
+}
+
+/// Writes the token at `pos` to layer `layer`'s cache, then attends over the
+/// cached positions from `start` to `pos` inclusive.
+///
+/// `start` bounds what the layer reads: `0` for a layer that attends over
+/// everything, the window's first position for a sliding-window layer. Reads
+/// `s.q`, `s.k` and `s.v`; writes `s.attn` through `s.scores`.
+pub(crate) fn attend(
+    cache: &mut Cache,
+    layer: usize,
+    pos: usize,
+    start: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    s: &mut Scratch,
+) {
+    // Destructured so the shared buffers are borrowed one by one: `attention`
+    // reads `q` while it writes `scores` and `attn`.
+    let Scratch {
+        q,
+        k,
+        v,
+        attn,
+        scores,
+        ..
+    } = s;
+    cache.write(layer, pos, k, v);
+    let (keys, values) = cache.layer_range(layer, start, pos + 1);
+    attention(
+        q,
+        keys,
+        values,
+        n_kv_heads,
+        head_dim,
+        pos + 1 - start,
+        scores,
+        attn,
+    );
+}
+
+/// The buffers every architecture's step needs, allocated once per
+/// [`crate::models::Model::forward`]. An architecture holds this and adds
+/// whatever its own mixers need.
+pub(crate) struct Scratch {
+    /// The residual stream.
+    pub(crate) x: Vec<f32>,
+    /// A normalised copy of `x`, the input of a block.
+    pub(crate) xn: Vec<f32>,
+    /// The output of a block, before it is added back into `x`.
+    pub(crate) out: Vec<f32>,
+    /// Queries, `[n_heads][head_dim]`.
+    pub(crate) q: Vec<f32>,
+    /// Keys of this position, `[n_kv_heads][head_dim]`.
+    pub(crate) k: Vec<f32>,
+    /// Values of this position, `[n_kv_heads][head_dim]`.
+    pub(crate) v: Vec<f32>,
+    /// Attention output, `[n_heads][head_dim]`.
+    pub(crate) attn: Vec<f32>,
+    /// One row of scores per query head.
+    pub(crate) scores: Vec<f32>,
+    /// The feed-forward gate branch.
+    pub(crate) gate: Vec<f32>,
+    /// The feed-forward up branch.
+    pub(crate) up: Vec<f32>,
+}
+
+impl Scratch {
+    /// Buffers for a model of these widths, attending over at most
+    /// `max_positions` positions.
+    pub(crate) fn new(
+        hidden_size: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        intermediate_size: usize,
+        max_positions: usize,
+    ) -> Self {
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        Scratch {
+            x: vec![0.0; hidden_size],
+            xn: vec![0.0; hidden_size],
+            out: vec![0.0; hidden_size],
+            q: vec![0.0; q_dim],
+            k: vec![0.0; kv_dim],
+            v: vec![0.0; kv_dim],
+            attn: vec![0.0; q_dim],
+            // One row of `max_positions` scores per query head.
+            scores: vec![0.0; n_heads * max_positions],
+            gate: vec![0.0; intermediate_size],
+            up: vec![0.0; intermediate_size],
         }
     }
 }
