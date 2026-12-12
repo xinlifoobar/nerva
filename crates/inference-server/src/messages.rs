@@ -1,4 +1,4 @@
-//! The Messages API (`POST /v1/messages`), non-streaming and text only.
+//! The Messages API (`POST /v1/messages`), text only, whole or streamed.
 //!
 //! Converts the API's JSON to the IR and back. Everything specific to this
 //! API lives here: field names, value ranges, which fields are allowed, the
@@ -17,39 +17,200 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::AppState;
+use crate::error::GenerateError;
+use crate::sse::{self, SseEvent};
 use inference::chat::{
-    GenerateRequest, GenerateResponse, Message, Role, SamplingParams, StopReason,
+    GenerateRequest, GenerateResponse, Message, Role, SamplingParams, StopReason, StreamEvent,
 };
 
 /// Handles `POST /v1/messages`.
 ///
 /// The body is taken as bytes and parsed here rather than with axum's `Json`
 /// extractor, so that malformed or unsupported requests get a Messages API
-/// error instead of axum's plain-text 4xx.
+/// error instead of axum's plain-text 4xx. With `stream: true` the reply is
+/// a stream of server-sent events; a request that fails before generation
+/// starts still gets a JSON error with its status.
 pub(crate) async fn create_message(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     match handle(state, &body).await {
-        Ok(resp) => Json(resp).into_response(),
+        Ok(resp) => resp,
         Err(e) => e.into_response(),
     }
 }
 
-async fn handle(state: Arc<AppState>, body: &[u8]) -> Result<MessagesResponse, ApiError> {
+async fn handle(state: Arc<AppState>, body: &[u8]) -> Result<Response, ApiError> {
     let req = parse(body)?;
     let model = req.model.clone();
+    let stream = req.stream;
     let ir = to_ir(req, &state.model_name)?;
+    if stream {
+        return stream_message(state, model, ir).await;
+    }
     // Generation is CPU-bound and waits for the engine lock, so it runs on a
     // blocking thread to keep the runtime free to accept connections.
     let resp = tokio::task::spawn_blocking(move || state.generator.generate(&ir))
         .await
-        .map_err(|e| ApiError::api(format!("generation task failed: {e}")))?
-        .map_err(|e| {
-            if e.is_client_error() {
-                ApiError::invalid_request(e.to_string())
-            } else {
-                ApiError::api(e.to_string())
+        .map_err(|e| ApiError::api(format!("generation task failed: {e}")))??;
+    Ok(Json(MessagesResponse::new(model, resp)).into_response())
+}
+
+/// Streams the reply to `ir` as Messages API events.
+async fn stream_message(
+    state: Arc<AppState>,
+    model: String,
+    ir: GenerateRequest,
+) -> Result<Response, ApiError> {
+    let s = Arc::clone(&state);
+    let prepared = tokio::task::spawn_blocking(move || s.generator.prepare(&ir))
+        .await
+        .map_err(|e| ApiError::api(format!("generation task failed: {e}")))??;
+    let start = message_start(message_id(), model, prepared.prompt_tokens());
+    let mut events = EventRenderer::default();
+    Ok(sse::respond(state, prepared, vec![start], move |event| {
+        events.render(event)
+    }))
+}
+
+/// One Messages API stream event, tagged by `type`, which is also the SSE
+/// event name. Its `Error` variant is also the API's error body.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum EventJson {
+    MessageStart {
+        message: MessagesResponse,
+    },
+    ContentBlockStart {
+        index: u32,
+        content_block: TextBlock,
+    },
+    ContentBlockDelta {
+        index: u32,
+        delta: TextBlock,
+    },
+    ContentBlockStop {
+        index: u32,
+    },
+    MessageDelta {
+        delta: StopJson,
+        usage: OutputUsage,
+    },
+    MessageStop,
+    Error {
+        error: ErrorDetail,
+    },
+}
+
+impl EventJson {
+    fn into_sse(self) -> SseEvent {
+        let name = match self {
+            EventJson::MessageStart { .. } => "message_start",
+            EventJson::ContentBlockStart { .. } => "content_block_start",
+            EventJson::ContentBlockDelta { .. } => "content_block_delta",
+            EventJson::ContentBlockStop { .. } => "content_block_stop",
+            EventJson::MessageDelta { .. } => "message_delta",
+            EventJson::MessageStop => "message_stop",
+            EventJson::Error { .. } => "error",
+        };
+        SseEvent::json(name, &self)
+    }
+}
+
+/// `message_delta`'s `delta`.
+#[derive(Debug, Serialize)]
+struct StopJson {
+    stop_reason: &'static str,
+    stop_sequence: Option<String>,
+}
+
+/// `message_delta`'s `usage`: only the output count is final there.
+#[derive(Debug, Serialize)]
+struct OutputUsage {
+    output_tokens: u32,
+}
+
+/// `message_start`: the message with no content yet.
+fn message_start(id: String, model: String, input_tokens: u32) -> SseEvent {
+    EventJson::MessageStart {
+        message: MessagesResponse {
+            id,
+            kind: "message",
+            role: "assistant",
+            model,
+            content: vec![],
+            stop_reason: None,
+            stop_sequence: None,
+            usage: UsageJson {
+                input_tokens,
+                output_tokens: 0,
+            },
+        },
+    }
+    .into_sse()
+}
+
+/// Turns generation events into Messages API events, after
+/// `message_start`.
+///
+/// The one text block is opened by the first text, so a reply with no text
+/// has no block, as in the non-streaming response.
+#[derive(Debug, Default)]
+struct EventRenderer {
+    block_open: bool,
+}
+
+impl EventRenderer {
+    fn render(&mut self, event: Result<StreamEvent, GenerateError>) -> Vec<SseEvent> {
+        let mut out = Vec::new();
+        match event {
+            Ok(StreamEvent::TextDelta(text)) => {
+                if !self.block_open {
+                    self.block_open = true;
+                    out.push(EventJson::ContentBlockStart {
+                        index: 0,
+                        content_block: TextBlock {
+                            kind: "text",
+                            text: String::new(),
+                        },
+                    });
+                }
+                out.push(EventJson::ContentBlockDelta {
+                    index: 0,
+                    delta: TextBlock {
+                        kind: "text_delta",
+                        text,
+                    },
+                });
             }
-        })?;
-    Ok(MessagesResponse::new(model, resp))
+            Ok(StreamEvent::Stop { reason, usage }) => {
+                if self.block_open {
+                    out.push(EventJson::ContentBlockStop { index: 0 });
+                }
+                let (stop_reason, stop_sequence) = stop_reason(reason);
+                out.push(EventJson::MessageDelta {
+                    delta: StopJson {
+                        stop_reason,
+                        stop_sequence,
+                    },
+                    usage: OutputUsage {
+                        output_tokens: usage.output_tokens,
+                    },
+                });
+                out.push(EventJson::MessageStop);
+            }
+            Err(e) => out.push(EventJson::Error {
+                error: ApiError::from(e).detail(),
+            }),
+        }
+        out.into_iter().map(EventJson::into_sse).collect()
+    }
+}
+
+/// The Messages API's `stop_reason` and `stop_sequence`.
+fn stop_reason(reason: StopReason) -> (&'static str, Option<String>) {
+    match reason {
+        StopReason::EndTurn => ("end_turn", None),
+        StopReason::MaxTokens => ("max_tokens", None),
+        StopReason::StopSequence(s) => ("stop_sequence", Some(s)),
+    }
 }
 
 /// A request body. Unknown fields, including ones the API has but this
@@ -142,11 +303,6 @@ fn to_ir(req: MessagesRequest, model_name: &str) -> Result<GenerateRequest, ApiE
             req.model
         )));
     }
-    if req.stream {
-        return Err(ApiError::invalid_request(
-            "stream: true is not supported yet",
-        ));
-    }
     let max_tokens = u32::try_from(req.max_tokens)
         .ok()
         .filter(|&n| n >= 1)
@@ -223,7 +379,8 @@ struct MessagesResponse {
     role: &'static str,
     model: String,
     content: Vec<TextBlock>,
-    stop_reason: &'static str,
+    /// `None` only in a stream's `message_start`.
+    stop_reason: Option<&'static str>,
     stop_sequence: Option<String>,
     usage: UsageJson,
 }
@@ -243,11 +400,7 @@ struct UsageJson {
 
 impl MessagesResponse {
     fn new(model: String, resp: GenerateResponse) -> Self {
-        let (stop_reason, stop_sequence) = match resp.stop_reason {
-            StopReason::EndTurn => ("end_turn", None),
-            StopReason::MaxTokens => ("max_tokens", None),
-            StopReason::StopSequence(s) => ("stop_sequence", Some(s)),
-        };
+        let (stop_reason, stop_sequence) = stop_reason(resp.stop_reason);
         // The API returns no block rather than an empty one, for example when
         // a prefilled reply ends at once.
         let content = if resp.message.content.is_empty() {
@@ -264,7 +417,7 @@ impl MessagesResponse {
             role: "assistant",
             model,
             content,
-            stop_reason,
+            stop_reason: Some(stop_reason),
             stop_sequence,
             usage: UsageJson {
                 input_tokens: resp.usage.input_tokens,
@@ -323,13 +476,44 @@ impl ApiError {
     }
 }
 
+/// The inside of an error body: `{"type": ..., "message": ...}`.
+#[derive(Debug, Serialize)]
+struct ErrorDetail {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn detail(self) -> ErrorDetail {
+        ErrorDetail {
+            kind: self.kind,
+            message: self.message,
+        }
+    }
+}
+
+impl From<GenerateError> for ApiError {
+    fn from(e: GenerateError) -> Self {
+        if e.is_client_error() {
+            ApiError::invalid_request(e.to_string())
+        } else {
+            ApiError::api(e.to_string())
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = serde_json::json!({
-            "type": "error",
-            "error": { "type": self.kind, "message": self.message },
-        });
-        (self.status, Json(body)).into_response()
+        // The body is the same JSON as a mid-stream `error` event's data.
+        let status = self.status;
+        (
+            status,
+            Json(EventJson::Error {
+                error: self.detail(),
+            }),
+        )
+            .into_response()
     }
 }
 
@@ -458,13 +642,108 @@ mod tests {
     }
 
     #[test]
-    fn streaming_is_rejected() {
-        assert_error(
-            with("stream", json!(true)),
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "stream",
+    fn streaming_is_accepted() {
+        assert!(ir(with("stream", json!(true))).is_ok());
+    }
+
+    fn names(events: &[SseEvent]) -> Vec<&'static str> {
+        events.iter().map(|e| e.name).collect()
+    }
+
+    #[test]
+    fn stream_events_follow_the_messages_api() {
+        let start = message_start("msg_1".into(), MODEL.into(), 24);
+        assert_eq!(start.name, "message_start");
+        assert_eq!(
+            start.parsed(),
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": MODEL,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": { "input_tokens": 24, "output_tokens": 0 },
+                },
+            })
         );
+
+        let mut r = EventRenderer::default();
+        let first = r.render(Ok(StreamEvent::TextDelta("2, ".into())));
+        assert_eq!(
+            names(&first),
+            ["content_block_start", "content_block_delta"]
+        );
+        assert_eq!(
+            first[0].parsed(),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "text", "text": "" },
+            })
+        );
+        assert_eq!(
+            first[1].parsed(),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": "2, " },
+            })
+        );
+        let second = r.render(Ok(StreamEvent::TextDelta("3".into())));
+        assert_eq!(names(&second), ["content_block_delta"]);
+
+        let stop = r.render(Ok(StreamEvent::Stop {
+            reason: StopReason::StopSequence("\n".into()),
+            usage: Usage {
+                input_tokens: 24,
+                output_tokens: 3,
+            },
+        }));
+        assert_eq!(
+            names(&stop),
+            ["content_block_stop", "message_delta", "message_stop"]
+        );
+        assert_eq!(
+            stop[0].parsed(),
+            json!({ "type": "content_block_stop", "index": 0 })
+        );
+        assert_eq!(
+            stop[1].parsed(),
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "stop_sequence", "stop_sequence": "\n" },
+                "usage": { "output_tokens": 3 },
+            })
+        );
+        assert_eq!(stop[2].parsed(), json!({ "type": "message_stop" }));
+    }
+
+    #[test]
+    fn empty_streamed_reply_has_no_block() {
+        let mut r = EventRenderer::default();
+        let stop = r.render(Ok(StreamEvent::Stop {
+            reason: StopReason::EndTurn,
+            usage: Usage {
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+        }));
+        assert_eq!(names(&stop), ["message_delta", "message_stop"]);
+        assert_eq!(stop[0].parsed()["delta"]["stop_reason"], "end_turn");
+        assert_eq!(stop[0].parsed()["delta"]["stop_sequence"], Value::Null);
+    }
+
+    #[test]
+    fn mid_stream_failure_is_an_error_event() {
+        let e = GenerateError::Engine(inference::Error::EmptyPrompt);
+        let events = EventRenderer::default().render(Err(e));
+        assert_eq!(names(&events), ["error"]);
+        assert_eq!(events[0].parsed()["type"], "error");
+        assert_eq!(events[0].parsed()["error"]["type"], "api_error");
     }
 
     #[test]

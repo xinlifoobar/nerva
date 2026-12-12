@@ -1,10 +1,11 @@
 # Inference server design
 
-> **Status:** S0, S1 and S1.5 are implemented: the `inference` crate
+> **Status:** S0, S1, S1.5 and S2 are implemented: the `inference` crate
 > generates text, and `inference-server` serves `POST /v1/messages` and the
-> IR endpoint `POST /nerva/v1/generate` without streaming. `harness-core`
-> calls models through the IR endpoint. Streaming (S2) and Chat Completions
-> (S3) are next. See [Milestones](#milestones).
+> IR endpoint `POST /nerva/v1/generate`, whole or streamed as server-sent
+> events. `harness-core` calls models through the IR endpoint and streams
+> replies to the `nerva` CLI. Chat Completions (S3) is next. See
+> [Milestones](#milestones).
 
 This document describes `inference-server`: an HTTP service that exposes the
 local [`inference`](inference.md) engine through two widely used LLM APIs, the
@@ -174,8 +175,8 @@ pub struct Usage {
 }
 ```
 
-Streaming (S2) adds one more type. Both APIs' event streams are rendered from
-it:
+Streaming (S2) adds one more type. Every API's event stream is rendered from
+it (see [Streaming](#streaming)):
 
 ```rust
 pub enum StreamEvent {
@@ -212,7 +213,7 @@ the command line, defaulting to the GGUF file stem), and is echoed back in the
 response.
 
 **Unsupported fields are errors, not ignored.** In v1, `tools`, `tool_choice`,
-`top_k`, `thinking`, `metadata`, `stream: true`, image or document content
+`top_k`, `thinking`, `metadata`, image or document content
 blocks, and any unknown field return `400 invalid_request_error` naming the
 field. A client that sends `top_k` and silently gets a different distribution
 is worse off than one that gets an error.
@@ -240,8 +241,10 @@ Request:
 }
 ```
 
-`sampling` (and each of its fields) and `stop` are optional and default to the
-IR defaults (`temperature` 1, `top_p` 1, no stop sequences). Unknown fields are
+`sampling` (and each of its fields), `stop` and `stream` are optional and
+default to the IR defaults (`temperature` 1, `top_p` 1, no stop sequences) and
+`stream: false`. `"stream": true` asks for [events](#streaming) instead of the
+response below. Unknown fields are
 a 400, as in the Messages API.
 
 Response (`200`):
@@ -337,6 +340,67 @@ Validation rules:
 - Content is a string or a list of `text` blocks. Other block types are
   rejected.
 
+## Streaming
+
+With `"stream": true` either endpoint answers `200` with
+`content-type: text/event-stream`. Each event has an `event:` name and one
+`data:` line of JSON whose `type` repeats the name.
+
+A request that fails before generation starts (bad JSON, wrong model, an
+API or IR rule, the template refusing the conversation, too long for the
+context) still gets the endpoint's JSON error and status, not a stream:
+`Generator::prepare` does all those checks before the stream opens, and
+`Generator::run` then generates. If the engine fails after the stream
+started, the stream ends with an `error` event in the endpoint's error shape.
+
+Generation runs on a blocking thread that sends events to the response
+through a small bounded channel. Text is sent as soon as it is complete
+UTF-8, except text that could be the start of a stop sequence: it is held
+back until it is known not to be, so no part of a stop sequence is ever
+sent. Joining the deltas gives exactly the non-streamed reply; the
+non-streaming path is the same `run` with the events collected.
+
+Messages API events, as in the real API:
+
+```text
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_…","type":"message","role":"assistant","model":"Qwen3-0.6B","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":24,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"2, 3"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":8}}
+
+event: message_stop
+data: {"type":"message_stop"}
+```
+
+The text block is opened by the first text, so a reply with no text has no
+block, as in the non-streaming response. A failure mid-stream is
+`event: error` with `{"type":"error","error":{"type":"api_error",...}}`.
+No `ping` events are sent.
+
+IR endpoint events (`inference_server::ir::StreamEventJson`):
+
+```text
+event: text_delta
+data: {"type":"text_delta","text":"2, 3"}
+
+event: stop
+data: {"type":"stop","stop_reason":{"type":"end_turn"},"usage":{"input_tokens":24,"output_tokens":8}}
+```
+
+or, on a failure mid-stream,
+`event: error` / `{"type":"error","error":{"type":"internal","message":"..."}}`.
+`harness_core::provider::ServerProvider::generate_stream` reads this stream.
+
 ## Chat template
 
 The model expects its own prompt format, which it ships as a Jinja template
@@ -406,8 +470,10 @@ The server loads one `Model` at startup and shares it. The engine serves one
 sequence at a time, so requests are serialized with a mutex and each
 generation runs in `tokio::task::spawn_blocking`, keeping the async runtime
 free to accept connections and return errors. A queued request simply waits.
-A request whose client disconnects is finished anyway in v1; cancellation is
-added with streaming.
+A streamed request is cancelled when its client disconnects: the response
+body, and with it the channel's receiver, is dropped, the generating thread's
+next send fails, and the engine stops. A non-streamed request is finished
+anyway.
 
 ## Dependencies
 
@@ -418,6 +484,7 @@ added with streaming.
 | `axum` | `inference-server` | HTTP routing and JSON extraction; small and built on `tokio`/`hyper` |
 | `serde`, `serde_json` | `inference-server` | API request and response types |
 | `reqwest` | `harness-core` | HTTP client for the IR endpoint. No default features: no TLS (the server is local), only JSON bodies; async on `tokio` like the server |
+| `futures-util` | `inference-server` | `stream::unfold` turns the event channel into the `Stream` axum's `Sse` response takes; already in the tree through axum |
 | `minijinja`, `minijinja-contrib` | `inference` | Render the model's Jinja chat template; `contrib` adds the Python string methods Hugging Face templates call |
 
 All are added to `[workspace.dependencies]` in the PR that first uses them.
@@ -443,6 +510,11 @@ CI):
 - **Harness provider** (in `harness-core`): `ServerProvider` against a real
   server on loopback with the tiny fixture model: a greedy reply, 404 and 400
   errors, and an unreachable server.
+- **Streaming**: on the fixture model, the Messages event sequence is exactly
+  the API's and its deltas join to the non-streamed reply; a stop sequence is
+  never streamed; errors before the stream are JSON; the IR stream matches
+  the IR response; breaking out of `run` sends no `Stop`; `generate_stream`
+  matches `generate` over loopback.
 - **End to end**: with a real Qwen3-0.6B, behind `#[ignore]`, sends a request
   through the router and checks the response shape, `stop_reason` and `usage`.
 
@@ -455,6 +527,6 @@ Each milestone lands as a series of small PRs.
 | **S0: generation in `inference`** | `inference` | `tokenizer` (wrap `tokenizers`, load `tokenizer.json`); `sampler` (greedy, temperature, top-p, seeded RNG); `engine` (prefill + decode loop, `max_tokens`, stop token ids, per-token callback) | Sampler is deterministic with a seed, temperature 0 = argmax, tiny `top_p` = argmax; the engine runs on the tiny fixture model in CI; an ignored test generates text with a real Qwen3-0.6B |
 | **S1: Messages API, non-streaming** | `inference-server` (new) | Crate and `nerva-server` binary; IR types; the model's Jinja chat template (non-thinking); `POST /v1/messages` with `model`, `system`, `messages`, `max_tokens`, `temperature`, `top_p`, `stop_sequences`; Messages error format; unsupported fields return 400 | Adapter, IR and template tests pass; `curl` against a local Qwen3-0.6B returns a valid Messages response with the right `stop_reason` and `usage`; AGENTS.md and architecture.md updated for the new crate |
 | **S1.5: IR endpoint** | `inference-server`, `harness-core` | `POST /nerva/v1/generate` with the IR as JSON (`ir` module: wire types, IR validation); `harness_core::provider::ServerProvider`, an HTTP client for it; `harness-core -> inference-server` replaces the planned `harness-core -> inference` edge | IR round-trip and validation tests pass; the endpoint and the Messages API give the same reply at temperature 0; `ServerProvider` generates against a server on the fixture model |
-| **S2: Messages streaming** | `inference-server` | `stream: true` over SSE (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`); incremental detokenization from the engine callback; cancel on client disconnect; the IR endpoint streams `StreamEvent`s the same way, for `harness-core` | Streamed text concatenates to the non-streamed result at temperature 0; the event sequence matches the Messages API |
+| **S2: Messages streaming** | `inference-server`, `harness-core`, `cli` | `stream: true` over SSE (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`); incremental detokenization from the engine callback; cancel on client disconnect; the IR endpoint streams `StreamEvent`s the same way, for `harness-core`; `ServerProvider::generate_stream` and `Session::send_streaming`; the `nerva` REPL prints replies as they stream | Streamed text concatenates to the non-streamed result at temperature 0; the event sequence matches the Messages API |
 | **S3: Chat Completions** | `inference-server` | `POST /v1/chat/completions` adapter onto the same IR, non-streaming and streaming (`chat.completion.chunk`). | The same conversation through both endpoints yields identical tokens at temperature 0; field mapping tests pass |
 | **Later** | — | Tool use, thinking blocks, image content, `top_k`, multiple loaded models, authentication | Scheduled when there is a need |

@@ -88,6 +88,21 @@ pub enum StopReason {
     StopSequence(String),
 }
 
+/// One step of a streamed reply. Concatenating the [`StreamEvent::TextDelta`]
+/// texts gives the [`GenerateResponse`] content of the same generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    /// Newly generated text. Only complete UTF-8 is emitted.
+    TextDelta(String),
+    /// Generation ended. Always the last event.
+    Stop {
+        /// Why generation ended.
+        reason: StopReason,
+        /// Token counts.
+        usage: Usage,
+    },
+}
+
 /// Token counts of one generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Usage {

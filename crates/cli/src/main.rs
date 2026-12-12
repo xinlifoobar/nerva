@@ -1,8 +1,8 @@
 //! `nerva`: chat with a model served by a running `nerva-server`.
 //!
 //! A plain line REPL over [`harness_core::session::Sessions`]: each line is
-//! either a `/command` or a user turn, and the reply is printed whole once
-//! the server has generated it. A full-screen TUI and streaming come later.
+//! either a `/command` or a user turn, and the reply is printed as the
+//! server streams it. A full-screen TUI comes later.
 
 mod args;
 mod repl;
@@ -18,7 +18,7 @@ use harness_core::provider::{ProviderError, ServerProvider, StopReason};
 use harness_core::session::{Reply, SessionId, Sessions};
 
 use args::{Args, Cli};
-use repl::{Command, Input};
+use repl::{Command, Input, TrimStream};
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -83,12 +83,34 @@ fn run(args: &Args) -> io::Result<()> {
                     // only ever set to an id the store just returned.
                     unreachable!("current session {current} missing");
                 };
-                let spinner = Spinner::start();
+                let mut spinner = Some(Spinner::start());
+                let mut out = TrimStream::default();
                 let started = Instant::now();
-                let result = rt.block_on(session.send(text));
-                spinner.stop();
+                let result = rt.block_on(session.send_streaming(text, |piece| {
+                    let Some(text) = out.push(piece) else {
+                        return;
+                    };
+                    if let Some(s) = spinner.take() {
+                        s.stop();
+                        print!("{}", style.prompt("nerva> "));
+                    }
+                    print!("{text}");
+                    // A failed flush only delays the text; it shows with
+                    // the next one or the newline after the reply.
+                    let _ = io::stdout().flush();
+                }));
+                if let Some(s) = spinner.take() {
+                    s.stop();
+                    if result.is_ok() {
+                        // The reply had no text.
+                        print!("{}", style.prompt("nerva> "));
+                    }
+                }
+                if result.is_ok() || out.started() {
+                    println!();
+                }
                 match result {
-                    Ok(reply) => print_reply(&style, &reply, started.elapsed()),
+                    Ok(reply) => print_footer(&style, &reply, started.elapsed()),
                     Err(e) => print_error(&style, &e, args),
                 }
             }
@@ -145,8 +167,8 @@ fn command(
     Flow::Continue
 }
 
-fn print_reply(style: &Style, reply: &Reply, took: Duration) {
-    println!("{}{}", style.prompt("nerva> "), reply.text.trim());
+/// The line after a reply: token counts, time, and whether it was cut off.
+fn print_footer(style: &Style, reply: &Reply, took: Duration) {
     let mut footer = format!(
         "[in {} / out {} tokens, {:.1}s]",
         reply.usage.input_tokens,
@@ -212,7 +234,8 @@ impl Style {
     }
 }
 
-/// "thinking…" with elapsed seconds on stderr while a reply is generated.
+/// "thinking…" with elapsed seconds on stderr until a reply's first text
+/// arrives.
 /// Nothing is drawn when stderr is not a terminal.
 struct Spinner {
     done: Arc<AtomicBool>,

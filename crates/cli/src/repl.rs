@@ -76,9 +76,72 @@ pub fn parse_line(line: &str) -> Input<'_> {
     })
 }
 
+/// Trims a reply that arrives in pieces, as `str::trim` would trim it
+/// whole: whitespace before the first text is dropped, and whitespace is
+/// held back until more text follows it, so trailing whitespace is never
+/// printed.
+#[derive(Debug, Default)]
+pub struct TrimStream {
+    started: bool,
+    pending: String,
+}
+
+impl TrimStream {
+    /// Adds a piece; returns what can be printed now, if anything.
+    pub fn push(&mut self, piece: &str) -> Option<String> {
+        let piece = if self.started {
+            piece
+        } else {
+            piece.trim_start()
+        };
+        let text = piece.trim_end();
+        if text.is_empty() {
+            if self.started {
+                self.pending.push_str(piece);
+            }
+            return None;
+        }
+        self.started = true;
+        let mut out = std::mem::take(&mut self.pending);
+        out.push_str(text);
+        self.pending.push_str(&piece[text.len()..]);
+        Some(out)
+    }
+
+    /// Whether any text has been returned yet.
+    pub fn started(&self) -> bool {
+        self.started
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn trim_all(pieces: &[&str]) -> String {
+        let mut t = TrimStream::default();
+        pieces.iter().filter_map(|p| t.push(p)).collect()
+    }
+
+    #[test]
+    fn trim_stream_matches_trim() {
+        let cases: [&[&str]; 6] = [
+            &["Hello", ", ", "world", "!"],
+            &["\n\n", "  Hi", " there", "\n"],
+            &["a", " ", " ", "b", "\n\n"],
+            &["  ", "\n"],
+            &[],
+            &["x y \t", "z"],
+        ];
+        for pieces in cases {
+            assert_eq!(trim_all(pieces), pieces.concat().trim(), "{pieces:?}");
+        }
+        let mut t = TrimStream::default();
+        assert_eq!(t.push("  "), None);
+        assert!(!t.started());
+        assert_eq!(t.push(" a "), Some("a".into()));
+        assert!(t.started());
+    }
 
     #[test]
     fn messages_and_blank_lines() {
