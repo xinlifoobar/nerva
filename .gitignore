@@ -16,6 +16,9 @@ __pycache__/
 .env
 .env.*
 
+# Personal Claude Code settings
+.claude/settings.local.json
+
 # Model weights and local data (never commit)
 /models/
 *.safetensors

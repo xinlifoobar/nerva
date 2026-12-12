@@ -14,7 +14,7 @@
 $ErrorActionPreference = 'Stop'
 
 $userHome = $env:USERPROFILE
-foreach ($d in 'nerva-data', '.cache\huggingface', '.claude', '.ssh\nerva-dev', '.nerva-dev\host', '.nerva-dev\agent') {
+foreach ($d in 'nerva-data', '.cache\huggingface', '.claude', '.ssh\nerva-dev', '.nerva-dev\host') {
     New-Item -ItemType Directory -Force -Path (Join-Path $userHome $d) | Out-Null
 }
 

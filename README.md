@@ -63,9 +63,10 @@ nerva/
 ├── docs/                   # architecture.md, inference.md, inference-server.md, model-support.md
 ├── scripts/                # Python dev tooling, e.g. reference logits for tests
 ├── .devcontainer/          # GPU dev container (see .devcontainer/README.md)
-├── .github/                # CI workflow and PR template
+├── .github/                # CI workflows, Dependabot config and PR template
 ├── AGENTS.md               # guide for coding agents
-└── CONTRIBUTING.md
+├── CONTRIBUTING.md
+└── SECURITY.md             # how to report a vulnerability
 ```
 
 ## Quick start
