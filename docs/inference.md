@@ -36,8 +36,9 @@ Non-goals for the first version:
 - Continuous batching, paged attention, speculative decoding.
 - Multi-GPU or distributed inference.
 - Training or fine-tuning.
-- Supporting many model architectures. We support the Qwen3 family only and add
-  others when there is a reason to.
+- Supporting many model architectures at once. We add architectures one at a
+  time, each with a reason: Qwen3 first, then LFM3. How the crate is organised
+  for that is in [model-support.md](model-support.md).
 
 ## Background: why MoE changes the problem
 
