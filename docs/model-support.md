@@ -4,7 +4,7 @@
 > trait, with a shared `Cache` (`Full`, `Sliding` and `Conv` layers). The tiny
 > LFM3 model matches `transformers` and llama.cpp in CI. A1 and A2 landed as
 > one PR. A3 (the real LFM3-1.7B: chat-template tag, EOS ids, serving) is
-> next. See [Milestones](#milestones).
+> next; its chat-template part is done, and `nerva-server` serves LFM3-1.7B. See [Milestones](#milestones).
 
 This document describes how the [`inference`](inference.md) crate supports more
 than one model architecture. The first architecture after Qwen3 is **LFM3**
@@ -169,8 +169,9 @@ pub enum LayerCacheSpec {
 
 - **The `generation` tag**: LFM3's template wraps the assistant turn in
   `{%- generation -%}…{%- endgeneration -%}`, a `transformers` extension that
-  `minijinja` rejects. `ChatTemplate` removes these tags before it compiles the
-  template.
+  `minijinja` rejects. `ChatTemplate` rewrites them as `{%- if true -%}…{%- endif -%}`
+  before it compiles the template, which keeps their whitespace control. The
+  template also defines macros, so `minijinja`'s `macros` feature is on.
 - **Thinking**: the template already honours `enable_thinking=false`, which we
   pass today.
 - **Tool calls**: LFM3 writes them as XML (`<tool_call><function=NAME>

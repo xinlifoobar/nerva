@@ -32,8 +32,9 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 half = "2.7"
 memmap2 = "0.9"
 # Renders the chat template stored with a model (Hugging Face Jinja). Only
-# what those templates use: builtin filters, `tojson` and loop controls.
-minijinja = { version = "3", default-features = false, features = ["builtins", "json", "loop_controls"] }
+# what those templates use: builtin filters, `tojson`, loop controls and
+# macros.
+minijinja = { version = "3", default-features = false, features = ["builtins", "json", "loop_controls", "macros"] }
 # Python string methods (`strip`, `split`, `startswith`, ...) that Hugging
 # Face templates call and plain Jinja lacks.
 minijinja-contrib = { version = "3", features = ["pycompat"] }

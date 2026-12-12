@@ -268,8 +268,9 @@ written for Hugging Face `transformers`. `inference::ChatTemplate` reads it from
 the metadata key `tokenizer.chat_template` (`nerva-server --chat-template`
 gives a file instead) and renders it with `minijinja`, set up
 the way `transformers` sets up Jinja: `trim_blocks` and `lstrip_blocks`, Python
-string methods (`strip`, `split`, `startswith`, ...), loop controls, `tojson`
-and `raise_exception`. The template gets `messages` (`role` and `content`),
+string methods (`strip`, `split`, `startswith`, ...), loop controls, macros,
+`tojson` and `raise_exception`. The `transformers`-only `{% generation %}` block
+(LFM3 uses it) renders its body unchanged. The template gets `messages` (`role` and `content`),
 `add_generation_prompt`, `bos_token`, `eos_token` (texts of the GGUF's BOS and
 EOS ids) and `enable_thinking=false`, so Qwen3 answers in plain text. For
 Qwen3 the prompt is:
