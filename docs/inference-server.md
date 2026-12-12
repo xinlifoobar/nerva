@@ -268,8 +268,9 @@ written for Hugging Face `transformers`. `inference::ChatTemplate` reads it from
 the metadata key `tokenizer.chat_template` (`nerva-server --chat-template`
 gives a file instead) and renders it with `minijinja`, set up
 the way `transformers` sets up Jinja: `trim_blocks` and `lstrip_blocks`, Python
-string methods (`strip`, `split`, `startswith`, ...), loop controls, `tojson`
-and `raise_exception`. The template gets `messages` (`role` and `content`),
+string methods (`strip`, `split`, `startswith`, ...), loop controls, macros,
+`tojson` and `raise_exception`. The `transformers`-only `{% generation %}` block
+(LFM3 uses it) renders its body unchanged. The template gets `messages` (`role` and `content`),
 `add_generation_prompt`, `bos_token`, `eos_token` (texts of the GGUF's BOS and
 EOS ids) and `enable_thinking=false`, so Qwen3 answers in plain text. For
 Qwen3 the prompt is:
@@ -296,8 +297,11 @@ Name three primes.<|im_end|>
   `--chat-template` is given. The
   template is compiled at startup, so syntax errors show then too; an error
   the template raises for a conversation is a 400.
-- Generation stops at `<|im_end|>` or `<|endoftext|>` (`StopReason::EndTurn`).
-  Their ids come from the tokenizer, not hard-coded numbers.
+- Generation stops at the EOS token the model file declares
+  (`ModelInfo::eos_token`), and at `<|im_end|>` or `<|endoftext|>`
+  (`StopReason::EndTurn`). The named tokens' ids come from the tokenizer, not
+  hard-coded numbers; a model whose reply ends with some other token stops on
+  its own EOS id.
 
 ## Inference-side work
 

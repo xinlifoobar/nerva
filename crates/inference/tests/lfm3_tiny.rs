@@ -188,6 +188,8 @@ fn load_picks_the_architecture_from_metadata() {
     let info = model.info();
     assert_eq!(info.architecture, "lfm3");
     assert_eq!(info.vocab_size, 256);
+    // The fixture carries no tokenizer metadata, so it declares no EOS.
+    assert_eq!(info.eos_token, None);
 
     let (lfm3, r) = load();
     assert_eq!(info.max_context, lfm3.config().max_context);

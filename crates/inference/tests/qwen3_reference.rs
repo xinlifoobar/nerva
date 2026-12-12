@@ -22,6 +22,10 @@ fn load(stem: &str) -> (Vec<f32>, Reference) {
     let model = inference::load_file(format!("{dir}/{stem}.gguf")).unwrap();
     let r = Reference::load(format!("{dir}/{stem}.ref.bin"));
     assert_eq!(r.vocab, model.info().vocab_size);
+    // Qwen3 ends a reply with `<|im_end|>`, and the file declares it, so
+    // `nerva-server` and `generate` stop on it without a hard-coded id.
+    let tokenizer = Tokenizer::from_file(format!("{dir}/tokenizer.json")).unwrap();
+    assert_eq!(model.info().eos_token, tokenizer.token_id("<|im_end|>"));
     let mut cache = model.new_cache(r.tokens.len());
     let logits = model.forward(&r.tokens, &mut cache).unwrap();
     (logits, r)
