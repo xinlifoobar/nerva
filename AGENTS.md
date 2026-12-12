@@ -92,12 +92,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Run a single crate with `-p <crate>`, for example `cargo test -p harness-core`.
-The CLI runs with `cargo run -p cli`. The GGUF inspector runs with
+The CLI runs with `cargo run -p cli -- --help`. The GGUF inspector runs with
 `cargo run -p inference --bin gguf-dump -- <file.gguf> [kv|tensors|hex <tensor>|blocks <tensor>]`,
 and text generation with
 `cargo run --release -p inference --bin generate -- <file.gguf> <tokenizer.json> <prompt>`,
 and the Messages API server with
-`cargo run --release -p inference-server -- <file.gguf> [--tokenizer FILE] [--chat-template FILE] [--name NAME] [--ctx N] [--addr ADDR] [--threads N]`.
+`cargo run --release -p inference-server -- <file.gguf> [--tokenizer FILE] [--chat-template FILE] [--name NAME] [--ctx N] [--addr ADDR] [--threads N]`,
+and the chat REPL against that server with
+`cargo run -p cli -- --model NAME [--server URL] [--system TEXT] [--max-tokens N] [--temperature F]`.
 
 ## Python
 

@@ -76,7 +76,7 @@ Requirements: [rustup](https://rustup.rs). The toolchain version in
 ```bash
 git clone https://github.com/xinlifoobar/nerva.git
 cd nerva
-cargo run -p cli        # prints "nerva 0.0.0"
+cargo run -p cli -- --help
 ```
 
 Inspect a GGUF model file (metadata, tensor table, hex dump of a tensor, and
@@ -112,6 +112,14 @@ curl -s localhost:8080/v1/messages -H 'content-type: application/json' -d '{"mod
 curl -s localhost:8080/nerva/v1/generate -H 'content-type: application/json' -d '{"model": "Qwen3-0.6B", "max_tokens": 128, "messages": [{"role": "user", "content": "Name three primes."}]}'
 ```
 
+Chat with it in the terminal. `--model` is the server's `--name`; each reply
+appears once it is generated. `/help` lists the commands (`/new`, `/sessions`,
+`/switch ID`, `/clear`, `/quit`). Sessions are kept in memory only:
+
+```bash
+cargo run -p cli -- --model Qwen3-0.6B --system "Be brief."
+```
+
 ## Build and check
 
 These are the same checks CI runs. All four must pass before a change is merged.
@@ -132,9 +140,9 @@ real-model tests; see [CONTRIBUTING.md](CONTRIBUTING.md#python-scripts).
 ## Roadmap
 
 1. **Bootstrap** (done): workspace, tooling, docs, CI.
-2. **Sandbox and harness foundations** (in progress): command execution with timeouts in `agent-sandbox`; events, sessions and a minimal ReAct loop in `harness-core`. The model provider is done: `harness-core` calls models through `inference-server`'s IR endpoint.
+2. **Sandbox and harness foundations** (in progress): command execution with timeouts in `agent-sandbox`; events, sessions and a minimal ReAct loop in `harness-core`. The model provider and in-memory sessions keyed by id are done: `harness-core` calls models through `inference-server`'s IR endpoint.
 3. **Plugins**: plugin API, tool registration and a first set of official tools in `harness-plugin`.
-4. **CLI/TUI**: interactive REPL with streaming output and tool-call/plan views in `cli`.
+4. **CLI/TUI** (in progress): interactive REPL with streaming output and tool-call/plan views in `cli`. A plain line REPL for multi-turn chat is done.
 5. **Inference, dense models** (in progress): model loading, tokenizer, attention, KV cache and sampling in `inference`. GGUF loading, a CPU forward pass that matches `transformers`, and the tokenizer are done.
 6. **Inference, MoE and scheduling**: expert execution and request scheduling.
 7. **Inference server** (in progress): Messages and Chat Completions HTTP APIs, plus the IR endpoint the harness uses, over one shared IR, in the `inference-server` crate. Non-streaming Messages API and IR endpoint are done. See [docs/inference-server.md](docs/inference-server.md).
