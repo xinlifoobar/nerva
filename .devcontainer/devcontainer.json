@@ -53,8 +53,6 @@
   //   %USERPROFILE%\.ssh\nerva-dev        -> ~/.nerva-ssh, read-only (SSH keys only)
   //   %USERPROFILE%\.nerva-dev\host       -> ~/.nerva-host, read-only (copies of the
   //                                          host's .gitconfig, gh config and gh token)
-  //   %USERPROFILE%\.nerva-dev\agent      -> ~/.nerva-agent (GitHub App key and token
-  //                                          script for the PR bot; see README)
   // init-host.ps1 runs on the Windows host, creates them, refreshes the git/gh
   // copies and sets up `ssh nerva-dev`.
   // Build output and the cargo registry live in named volumes because bind mounts
@@ -66,7 +64,6 @@
   "mounts": [
     "source=${localEnv:USERPROFILE}/.ssh/nerva-dev,target=/home/vscode/.nerva-ssh,type=bind,readonly",
     "source=${localEnv:USERPROFILE}/.nerva-dev/host,target=/home/vscode/.nerva-host,type=bind,readonly",
-    "source=${localEnv:USERPROFILE}/.nerva-dev/agent,target=/home/vscode/.nerva-agent,type=bind",
     "source=${localEnv:USERPROFILE}/nerva-data,target=/data,type=bind",
     "source=${localEnv:USERPROFILE}/.cache/huggingface,target=/home/vscode/.cache/huggingface,type=bind",
     "source=${localEnv:USERPROFILE}/.claude,target=/home/vscode/.claude,type=bind",
