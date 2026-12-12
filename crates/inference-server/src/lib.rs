@@ -13,14 +13,14 @@
 //! use std::sync::Arc;
 //!
 //! use inference::gguf::GgufFile;
-//! use inference::{ChatTemplate, Model, Tokenizer};
+//! use inference::{ChatTemplate, Tokenizer};
 //! use inference_server::{AppState, Generator, router};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let gguf = GgufFile::open("Qwen3-0.6B.gguf")?;
 //! let tokenizer = Arc::new(Tokenizer::from_file("tokenizer.json")?);
 //! let template = ChatTemplate::from_source(&gguf, &tokenizer, None)?;
-//! let model = Arc::new(Model::from_source(&gguf)?);
+//! let model = inference::load(&gguf)?;
 //! let state = Arc::new(AppState {
 //!     model_name: "Qwen3-0.6B".into(),
 //!     generator: Generator::new(model, tokenizer, template, 4096),

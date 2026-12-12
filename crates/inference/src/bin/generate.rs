@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use inference::{Engine, GenerateParams, Model, Sampler, Tokenizer};
+use inference::{Engine, GenerateParams, Sampler, Tokenizer};
 
 const USAGE: &str = "\
 usage: generate <model.gguf> <tokenizer.json> <prompt> [options]
@@ -90,7 +90,7 @@ fn run(a: &Args) -> Result<(), Box<dyn Error>> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(a.threads.unwrap_or_else(default_threads))
         .build_global()?;
-    let model = Arc::new(Model::load(&a.model)?);
+    let model = inference::load_file(&a.model)?;
     let tokenizer = Arc::new(Tokenizer::from_file(&a.tokenizer)?);
     let mut sampler = Sampler::new(a.temperature, a.top_p, a.seed)?;
     let params = GenerateParams {

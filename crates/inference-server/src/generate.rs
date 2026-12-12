@@ -32,7 +32,7 @@ impl Generator {
     /// tokens are looked up in the tokenizer by name, so no ids are
     /// hard-coded.
     pub fn new(
-        model: Arc<Model>,
+        model: Arc<dyn Model>,
         tokenizer: Arc<Tokenizer>,
         template: ChatTemplate,
         context_len: usize,
