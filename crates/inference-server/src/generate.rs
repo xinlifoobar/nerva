@@ -9,7 +9,8 @@ use inference::{ChatTemplate, Engine, GenerateParams, Model, Sampler, Tokenizer}
 use crate::error::GenerateError;
 use inference::chat::{GenerateRequest, GenerateResponse, Message, Role, StopReason, Usage};
 
-/// Tokens that end a Qwen3 reply or document.
+/// Tokens that end a reply or document, by name. The model's own EOS token
+/// is added to these; see [`Generator::new`].
 const STOP_TOKENS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
 
 /// Generates replies with one loaded model, one request at a time.
@@ -28,18 +29,25 @@ pub struct Generator {
 
 impl Generator {
     /// Creates a generator whose context (prompt plus reply) holds at most
-    /// `context_len` tokens, and which writes prompts with `template`. Stop
-    /// tokens are looked up in the tokenizer by name, so no ids are
-    /// hard-coded.
+    /// `context_len` tokens, and which writes prompts with `template`.
+    ///
+    /// Generation stops on the EOS token the model file declares, and on
+    /// [`STOP_TOKENS`] looked up in the tokenizer by name, so no ids are
+    /// hard-coded and a model whose reply ends with some other token still
+    /// stops.
     pub fn new(
         model: Arc<dyn Model>,
         tokenizer: Arc<Tokenizer>,
         template: ChatTemplate,
         context_len: usize,
     ) -> Self {
+        // `Option` iterates over its value, so this appends the EOS token
+        // when the file declares one. A repeated id is harmless: the engine
+        // only tests membership.
         let stop_tokens = STOP_TOKENS
             .iter()
             .filter_map(|t| tokenizer.token_id(t))
+            .chain(model.info().eos_token)
             .collect();
         Generator {
             engine: Mutex::new(Engine::new(model, tokenizer.clone(), context_len)),

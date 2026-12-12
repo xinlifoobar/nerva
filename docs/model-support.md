@@ -3,8 +3,9 @@
 > **Status:** A0, A1 and A2 are done: Qwen3 and LFM3 run behind the `Model`
 > trait, with a shared `Cache` (`Full`, `Sliding` and `Conv` layers). The tiny
 > LFM3 model matches `transformers` and llama.cpp in CI. A1 and A2 landed as
-> one PR. A3 (the real LFM3-1.7B: chat-template tag, EOS ids, serving) is
-> next; its chat-template part is done, and `nerva-server` serves LFM3-1.7B. See [Milestones](#milestones).
+> one PR. A3 is done except its ignored tests on the real model:
+> `nerva-server` serves LFM3-1.7B, rendering its chat template and stopping on
+> the EOS id the file declares. See [Milestones](#milestones).
 
 This document describes how the [`inference`](inference.md) crate supports more
 than one model architecture. The first architecture after Qwen3 is **LFM3**
@@ -157,10 +158,13 @@ pub enum LayerCacheSpec {
 
 `ModelInfo` is plain data, read from GGUF when the model loads.
 
-- **EOS ids** come from `tokenizer.ggml.eos_token_id`. `nerva-server` and
-  `generate` stop on these as well as on the named tokens they stop on today
-  (`<|im_end|>`, `<|endoftext|>`), so a new model does not need its stop token
-  added to a list.
+- **The EOS id** comes from `tokenizer.ggml.eos_token_id`, as
+  `ModelInfo::eos_token`; it is `Option`, since the test fixtures carry no
+  tokenizer metadata. `nerva-server` and `generate` stop on it as well as on
+  the named tokens they stop on today (`<|im_end|>`, `<|endoftext|>`), so a new
+  model does not need its stop token added to a list. Read once in
+  `models::mod`, not per architecture: the token belongs to the tokenizer, not
+  to the layers.
 - **Sampling defaults** from `general.sampling.*` are recorded. LFM3 ships
   `temp 0.1`, `top_k 50` and `penalty_repeat 1.1`. The sampler has no top-k or
   repetition penalty yet; adding them is a separate change.

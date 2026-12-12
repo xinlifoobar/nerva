@@ -268,6 +268,7 @@ impl Lfm3 {
             architecture: "lfm3".into(),
             vocab_size: c.vocab_size,
             max_context: c.max_context,
+            eos_token: super::eos_token(src),
         };
         let cache_specs = c
             .layer_kinds

@@ -172,6 +172,7 @@ impl Qwen3 {
             architecture: "qwen3".into(),
             vocab_size: c.vocab_size,
             max_context: c.max_context,
+            eos_token: super::eos_token(src),
         };
         let spec = LayerCacheSpec::Full {
             kv_heads: c.n_kv_heads,

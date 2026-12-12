@@ -297,8 +297,11 @@ Name three primes.<|im_end|>
   `--chat-template` is given. The
   template is compiled at startup, so syntax errors show then too; an error
   the template raises for a conversation is a 400.
-- Generation stops at `<|im_end|>` or `<|endoftext|>` (`StopReason::EndTurn`).
-  Their ids come from the tokenizer, not hard-coded numbers.
+- Generation stops at the EOS token the model file declares
+  (`ModelInfo::eos_token`), and at `<|im_end|>` or `<|endoftext|>`
+  (`StopReason::EndTurn`). The named tokens' ids come from the tokenizer, not
+  hard-coded numbers; a model whose reply ends with some other token stops on
+  its own EOS id.
 
 ## Inference-side work
 
