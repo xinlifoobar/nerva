@@ -1,4 +1,4 @@
-//! `nerva-server`: serve a Qwen3 GGUF model over the Messages API.
+//! `nerva-server`: serve a GGUF model over the Messages API and the IR endpoint.
 
 use std::error::Error;
 use std::net::SocketAddr;
@@ -24,7 +24,8 @@ options:
   --addr ADDR           address to listen on (default 127.0.0.1:8080)
   --threads N           compute threads (default: half the logical CPUs)
 
-Serves POST /v1/messages (Messages API, non-streaming, text only).";
+Serves POST /v1/messages (Messages API) and POST /nerva/v1/generate (the
+IR as JSON, used by harness-core), both non-streaming and text only.";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -113,10 +114,11 @@ async fn run(a: Args) -> Result<(), Box<dyn Error>> {
         generator: Generator::new(model, tokenizer, template, a.ctx),
     });
     let listener = tokio::net::TcpListener::bind(a.addr).await?;
+    let addr = listener.local_addr()?;
     eprintln!(
-        "serving `{}` on http://{}/v1/messages",
+        "serving `{}` on http://{addr}/v1/messages and http://{addr}{}",
         state.model_name,
-        listener.local_addr()?
+        inference_server::ir::PATH,
     );
     axum::serve(listener, router(state)).await?;
     Ok(())

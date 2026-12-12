@@ -1,13 +1,17 @@
 //! HTTP server for the Nerva inference engine.
 //!
-//! Serves one loaded model through the Messages API (`POST /v1/messages`),
-//! non-streaming and text only. The request is translated to the engine's
-//! API-independent chat types ([`inference::chat`]), rendered with the
-//! model's own Jinja chat template ([`inference::ChatTemplate`]) and run by
-//! a [`Generator`]; the API adapter only converts JSON to and from those
-//! types, so more APIs can share the generation path. See
-//! `docs/inference-server.md` for the design and the milestones still to
-//! come (streaming, Chat Completions).
+//! Serves one loaded model, non-streaming and text only, through two
+//! endpoints over one internal representation (IR, [`inference::chat`]):
+//!
+//! - `POST /v1/messages`, the Messages API, for outside clients;
+//! - `POST /nerva/v1/generate`, the IR itself as JSON ([`ir`]), for Nerva's
+//!   own clients. `harness-core` reaches local models through it.
+//!
+//! Each adapter only converts JSON to and from the IR; the conversation is
+//! then rendered with the model's own Jinja chat template
+//! ([`inference::ChatTemplate`]) and run by a [`Generator`], so every API
+//! shares the generation path. See `docs/inference-server.md` for the design
+//! and the milestones still to come (streaming, Chat Completions).
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -38,6 +42,7 @@ use axum::routing::post;
 
 pub mod error;
 pub mod generate;
+pub mod ir;
 mod messages;
 
 pub use error::GenerateError;
@@ -55,5 +60,6 @@ pub struct AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/messages", post(messages::create_message))
+        .route(ir::PATH, post(ir::generate))
         .with_state(state)
 }

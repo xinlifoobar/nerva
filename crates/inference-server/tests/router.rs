@@ -11,7 +11,8 @@ use inference::{ChatTemplate, Message, Role, Tokenizer};
 use inference_server::{AppState, Generator, router};
 use serde_json::{Value, json};
 
-use common::post_messages;
+use common::{post_json, post_messages};
+use inference_server::ir;
 
 const MODEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -182,4 +183,100 @@ async fn malformed_json_gets_a_messages_error() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(resp["type"], "error");
     assert_eq!(resp["error"]["type"], "invalid_request_error");
+}
+
+fn ir_request(max_tokens: u32) -> Value {
+    json!({
+        "model": NAME,
+        "max_tokens": max_tokens,
+        "sampling": { "temperature": 0 },
+        "messages": [{ "role": "user", "content": "Hi" }],
+    })
+}
+
+#[tokio::test]
+async fn ir_endpoint_generates() {
+    let (status, resp) = post_json(app(256), ir::PATH, ir_request(8).to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let resp: ir::IrResponse = serde_json::from_value(resp).unwrap();
+    assert_eq!(resp.model, NAME);
+    assert_eq!(resp.message.role, ir::RoleJson::Assistant);
+    assert_eq!(resp.usage.input_tokens, prompt_tokens());
+    match resp.stop_reason {
+        ir::StopReasonJson::MaxTokens => assert_eq!(resp.usage.output_tokens, 8),
+        ir::StopReasonJson::EndTurn => assert!(resp.usage.output_tokens < 8),
+        other => panic!("unexpected stop_reason {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ir_and_messages_endpoints_agree() {
+    let app = app(256);
+    let (_, ir) = post_json(app.clone(), ir::PATH, ir_request(8).to_string()).await;
+    let (_, messages) = post_messages(app, request(8).to_string()).await;
+    assert_eq!(ir["message"]["content"].as_str().unwrap(), text(&messages));
+    assert_eq!(ir["usage"], messages["usage"]);
+}
+
+#[tokio::test]
+async fn ir_stop_sequence_is_reported() {
+    let app = app(256);
+    let (_, full) = post_json(app.clone(), ir::PATH, ir_request(16).to_string()).await;
+    let stop: String = full["message"]["content"]
+        .as_str()
+        .unwrap()
+        .chars()
+        .take(2)
+        .collect();
+    assert_eq!(stop.chars().count(), 2, "greedy reply too short: {full}");
+
+    let mut req = ir_request(16);
+    req["stop"] = json!([stop]);
+    let (status, resp) = post_json(app, ir::PATH, req.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(
+        resp["stop_reason"],
+        json!({ "type": "stop_sequence", "sequence": stop })
+    );
+    assert_eq!(resp["message"]["content"], "");
+}
+
+#[tokio::test]
+async fn ir_errors() {
+    let mut wrong_model = ir_request(4);
+    wrong_model["model"] = json!("other");
+    let mut bad_top_p = ir_request(4);
+    bad_top_p["sampling"]["top_p"] = json!(0);
+    let mut unknown = ir_request(4);
+    unknown["top_k"] = json!(5);
+
+    let cases = [
+        (wrong_model.to_string(), StatusCode::NOT_FOUND, "not_found"),
+        (
+            bad_top_p.to_string(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            unknown.to_string(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            "{ nope".to_string(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+    ];
+    for (body, status, kind) in cases {
+        let (got, resp) = post_json(app(256), ir::PATH, body.clone()).await;
+        assert_eq!(got, status, "{body}: {resp}");
+        assert_eq!(resp["error"]["type"], kind, "{body}: {resp}");
+    }
+
+    // Too long for the context is the client's fault too.
+    let ctx = prompt_tokens() as usize + 3;
+    let (status, resp) = post_json(app(ctx), ir::PATH, ir_request(4).to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["error"]["type"], "invalid_request");
 }
