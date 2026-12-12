@@ -1,9 +1,10 @@
 # Model support design
 
-> **Status:** A0 is done: Qwen3 runs behind the `Model` trait, with a shared
-> `Cache` (only `LayerCacheSpec::Full` so far; `Sliding` and `Conv` come with
-> their first user). A1 (the LFM3 building blocks) is next. See
-> [Milestones](#milestones).
+> **Status:** A0, A1 and A2 are done: Qwen3 and LFM3 run behind the `Model`
+> trait, with a shared `Cache` (`Full`, `Sliding` and `Conv` layers). The tiny
+> LFM3 model matches `transformers` and llama.cpp in CI. A1 and A2 landed as
+> one PR. A3 (the real LFM3-1.7B: chat-template tag, EOS ids, serving) is
+> next. See [Milestones](#milestones).
 
 This document describes how the [`inference`](inference.md) crate supports more
 than one model architecture. The first architecture after Qwen3 is **LFM3**
@@ -222,7 +223,10 @@ Partial RoPE is stored as a tensor, not as metadata. llama.cpp divides each
 rotation angle by `rope_freqs[i]`, so a factor of 1e30 means "do not rotate".
 We read the tensor the same way instead of hard-coding the 50% split.
 
-### What the current code lacks
+### What the code lacked before A1
+
+A1 and A2 closed these gaps, except the chat template (A3) and the published
+GGUFs (K-quants, a later milestone).
 
 - **Metadata**: `weights` converts only scalar values; LFM3 needs integer and
   bool arrays.

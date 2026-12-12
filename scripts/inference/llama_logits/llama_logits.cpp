@@ -16,6 +16,7 @@
 // plain softmax path, not flash attention. All tokens go through one batch, as
 // in the engine's `Model::forward`.
 
+#include "gguf.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -53,6 +54,23 @@ Reference read_tokens(const char * path) {
     return r;
 }
 
+// The file's `general.architecture`, which prefixes its model keys.
+std::string architecture(const char * path) {
+    gguf_init_params params{};
+    params.no_alloc = true;
+    gguf_context * g = gguf_init_from_file(path, params);
+    if (g == nullptr) {
+        throw std::runtime_error(std::string("cannot read ") + path);
+    }
+    const int64_t key = gguf_find_key(g, "general.architecture");
+    std::string arch = key < 0 ? "" : gguf_get_val_str(g, key);
+    gguf_free(g);
+    if (arch.empty()) {
+        throw std::runtime_error(std::string("no general.architecture in ") + path);
+    }
+    return arch;
+}
+
 llama_model_kv_override override_str(const char * key, const char * value) {
     llama_model_kv_override o{};
     o.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
@@ -76,9 +94,10 @@ int run(const char * model_path, const char * tokens_path, const char * out_path
     llama_backend_init();
 
     // An empty key ends the list.
+    const std::string vocab_key = architecture(model_path) + ".vocab_size";
     const llama_model_kv_override overrides[] = {
         override_str("tokenizer.ggml.model", "none"),
-        override_int("qwen3.vocab_size", r.vocab),
+        override_int(vocab_key.c_str(), r.vocab),
         llama_model_kv_override{},
     };
     llama_model_params mparams = llama_model_default_params();
