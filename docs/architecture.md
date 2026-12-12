@@ -20,8 +20,10 @@ are decided in the PRs that build each part.
 
 The agent runtime. Expected to cover:
 
-- **Providers**: a way to call a model, backed by the local `inference` engine first
-  and optionally by remote APIs.
+- **Providers**: a way to call a model. Local models are reached through
+  `inference-server`: the harness sends an IR request to its
+  `POST /nerva/v1/generate` endpoint over HTTP (`provider::ServerProvider`).
+  Remote APIs can be added later as other providers.
 - **Events**: the stream of what happens during a run (model output, tool calls,
   results, errors), consumed by front ends such as `cli`.
 - **ReAct loop and planning**: the reason, act, observe cycle, and plan creation and tracking.
@@ -40,8 +42,10 @@ tools that ship with Nerva. It builds on `harness-core` and does not change its 
 A Rust LLM inference engine for local models, both dense and Mixture-of-Experts.
 Expected to cover model loading, tokenization, chat templates, attention, KV
 cache, MoE expert execution, sampling and request scheduling. It knows nothing
-about agents, tools or sessions: it turns a conversation into a prompt with the
-model's own template, and token input into token output.
+about agents, tools, sessions, HTTP or API formats: it turns a conversation into
+a prompt with the model's own template, and token input into token output. The
+API-independent chat types (the IR: `inference::chat`) live here because the
+chat template renders them.
 See [inference.md](inference.md) for the design of the first version, and
 [model-support.md](model-support.md) for how it supports more than one model
 architecture.
@@ -49,9 +53,13 @@ architecture.
 ### `inference-server`
 
 An HTTP server (binary `nerva-server`) that exposes `inference` through the
-Messages API, and later the Chat Completions API, both translated to one
-internal representation. It depends only on `inference` and holds no agent
-logic. See [inference-server.md](inference-server.md) for the design.
+Messages API, later the Chat Completions API, and an IR endpoint
+(`POST /nerva/v1/generate`) whose JSON is the internal representation itself.
+All of them are translated to one IR and share one generation path. The IR's
+JSON wire types (`inference_server::ir`) live here, so the server and
+`harness-core` parse and write the same format. It depends only on `inference`
+and holds no agent logic. See [inference-server.md](inference-server.md) for the
+design.
 
 ### `cli`
 
@@ -69,42 +77,53 @@ is given.
 ## Dependency direction
 
 ```text
-                 ┌──────────────────┐   ┌──────────────────┐
-                 │       cli        │   │ inference-server │  (binary: nerva-server)
-                 └───┬──────────┬───┘   └────────┬─────────┘
-   (binary: nerva)   │          │                │
-                     ▼          │                │
-           ┌──────────────────┐ │                │
-           │  harness-plugin  │ │                │
-           └────────┬─────────┘ │                │
-                    ▼           ▼                │
-                 ┌──────────────────┐            │
-                 │   harness-core   │            │
-                 └───┬──────────┬───┘            │
-                     ▼          ▼                │
-           ┌───────────┐  ┌───────────────┐      │
-           │ inference │  │ agent-sandbox │      │
-           └─────▲─────┘  └───────────────┘      │
-                 └───────────────────────────────┘
+           ┌──────────────────┐
+           │       cli        │  (binary: nerva)
+           └───┬──────────┬───┘
+               ▼          │
+     ┌──────────────────┐ │
+     │  harness-plugin  │ │
+     └────────┬─────────┘ │
+              ▼           ▼
+           ┌──────────────────┐
+           │   harness-core   │
+           └───┬──────────┬───┘
+               ▼          ▼
+ ┌──────────────────┐  ┌───────────────┐
+ │ inference-server │  │ agent-sandbox │
+ └────────┬─────────┘  └───────────────┘
+          │  (binary: nerva-server)
+          ▼
+     ┌───────────┐
+     │ inference │
+     └───────────┘
 ```
 
 Rules:
 
 1. Dependencies only point downward. No cycles.
 2. `inference` and `agent-sandbox` are leaves: they depend on no other Nerva crate.
-3. `cli` depends only on the harness crates. It reaches inference and the sandbox
+3. `cli` depends only on the harness crates. It reaches models and the sandbox
    through `harness-core`.
-4. `inference-server` depends only on `inference`, and nothing depends on it.
-5. Shared types live in the lowest crate that needs them. No catch-all "common" crate
+4. `harness-core` reaches models only through `inference-server`. At run time it
+   is an HTTP client of a running `nerva-server` (`POST /nerva/v1/generate`); at
+   build time it depends on the `inference-server` crate only for the IR and its
+   JSON wire types, never on `inference` directly.
+5. `inference-server` depends only on `inference`. It knows nothing about agents.
+6. Shared types live in the lowest crate that needs them. No catch-all "common" crate
    is created ahead of time.
 
 These edges are the intended direction. They get added to the `Cargo.toml` files
-only when code actually needs them.
+only when code actually needs them; `harness-core -> inference-server` and
+`inference-server -> inference` are wired up today.
 
 ## Current state
 
-`inference` loads Qwen3 dense and LFM3 models from GGUF and generates text with them on
-the CPU (see [inference.md](inference.md#milestones)). `inference-server` serves
-it over the non-streaming Messages API (milestone S1 in
-[inference-server.md](inference-server.md#milestones)). The other crates are still bootstrap
-only: a minimal entry point (`lib.rs` with crate docs, or `main.rs` for `cli`). See the [README roadmap](../README.md#roadmap) for the planned order of work.
+`inference` loads Qwen3 dense and LFM3 models from GGUF and generates text with
+them on the CPU (see [inference.md](inference.md#milestones)). `inference-server`
+serves it over the non-streaming Messages API and the IR endpoint (milestones S1
+and S1.5 in [inference-server.md](inference-server.md#milestones)).
+`harness-core` has one piece, `provider::ServerProvider`, which calls a model
+through the IR endpoint. The other crates are still bootstrap only: a minimal
+entry point (`lib.rs` with crate docs, or `main.rs` for `cli`). See the
+[README roadmap](../README.md#roadmap) for the planned order of work.

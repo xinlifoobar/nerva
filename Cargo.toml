@@ -23,6 +23,7 @@ publish = false
 harness-core = { path = "crates/harness-core" }
 harness-plugin = { path = "crates/harness-plugin" }
 inference = { path = "crates/inference" }
+inference-server = { path = "crates/inference-server" }
 agent-sandbox = { path = "crates/agent-sandbox" }
 
 # Third-party.
@@ -38,6 +39,10 @@ minijinja = { version = "3", default-features = false, features = ["builtins", "
 # Python string methods (`strip`, `split`, `startswith`, ...) that Hugging
 # Face templates call and plain Jinja lacks.
 minijinja-contrib = { version = "3", features = ["pycompat"] }
+# HTTP client harness-core uses to call inference-server's IR endpoint. Async
+# on tokio, like the server; no TLS, since the server is local, and only JSON
+# bodies.
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 # Work-stealing thread pool: matvec rows and attention heads run across cores.
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }

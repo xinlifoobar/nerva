@@ -1,0 +1,549 @@
+//! The IR endpoint (`POST /nerva/v1/generate`): the internal representation
+//! itself as JSON.
+//!
+//! The Messages API and later Chat Completions are for outside clients and
+//! carry their own field names and rules. This endpoint is for Nerva's own
+//! clients, chiefly `harness-core`: it takes a [`GenerateRequest`] and returns
+//! a [`GenerateResponse`] with nothing added or renamed, so a caller sees
+//! exactly what the generation path sees. The JSON types here are public and
+//! (de)serialize both ways, so the server and its clients share one wire
+//! format and cannot drift.
+//!
+//! The IR types live in [`inference::chat`] and are re-exported here, so a
+//! client needs only this crate. `inference` stays free of serde: the JSON
+//! form is an API format, and API formats live in this crate.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+
+pub use inference::chat::{
+    GenerateRequest, GenerateResponse, Message, Role, SamplingParams, StopReason, Usage,
+};
+
+use crate::AppState;
+
+/// The path the endpoint is served at.
+pub const PATH: &str = "/nerva/v1/generate";
+
+/// A request body: the model to use and a [`GenerateRequest`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IrRequest {
+    /// Must match the name of the loaded model.
+    pub model: String,
+    /// [`GenerateRequest::messages`].
+    pub messages: Vec<MessageJson>,
+    /// [`GenerateRequest::max_tokens`].
+    pub max_tokens: u32,
+    /// [`GenerateRequest::sampling`]. Omitted means [`SamplingParams::default`].
+    #[serde(default)]
+    pub sampling: SamplingJson,
+    /// [`GenerateRequest::stop`]. Omitted means none.
+    #[serde(default)]
+    pub stop: Vec<String>,
+}
+
+impl IrRequest {
+    /// The body that asks `model` for `req`.
+    pub fn new(model: impl Into<String>, req: &GenerateRequest) -> Self {
+        IrRequest {
+            model: model.into(),
+            messages: req.messages.iter().map(MessageJson::from).collect(),
+            max_tokens: req.max_tokens,
+            sampling: req.sampling.into(),
+            stop: req.stop.clone(),
+        }
+    }
+
+    /// The IR request, without the model name.
+    pub fn to_ir(&self) -> GenerateRequest {
+        GenerateRequest {
+            messages: self.messages.iter().map(Message::from).collect(),
+            max_tokens: self.max_tokens,
+            sampling: self.sampling.into(),
+            stop: self.stop.clone(),
+        }
+    }
+}
+
+/// A [`Message`] as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageJson {
+    /// Who wrote the message.
+    pub role: RoleJson,
+    /// The text.
+    pub content: String,
+}
+
+impl From<&Message> for MessageJson {
+    fn from(m: &Message) -> Self {
+        MessageJson {
+            role: m.role.into(),
+            content: m.content.clone(),
+        }
+    }
+}
+
+impl From<&MessageJson> for Message {
+    fn from(m: &MessageJson) -> Self {
+        Message {
+            role: m.role.into(),
+            content: m.content.clone(),
+        }
+    }
+}
+
+/// A [`Role`] as JSON: `"system"`, `"user"` or `"assistant"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoleJson {
+    /// [`Role::System`].
+    System,
+    /// [`Role::User`].
+    User,
+    /// [`Role::Assistant`].
+    Assistant,
+}
+
+impl From<Role> for RoleJson {
+    fn from(r: Role) -> Self {
+        match r {
+            Role::System => RoleJson::System,
+            Role::User => RoleJson::User,
+            Role::Assistant => RoleJson::Assistant,
+        }
+    }
+}
+
+impl From<RoleJson> for Role {
+    fn from(r: RoleJson) -> Self {
+        match r {
+            RoleJson::System => Role::System,
+            RoleJson::User => Role::User,
+            RoleJson::Assistant => Role::Assistant,
+        }
+    }
+}
+
+/// [`SamplingParams`] as JSON. A missing field takes the IR default.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SamplingJson {
+    /// [`SamplingParams::temperature`].
+    #[serde(default = "default_temperature")]
+    pub temperature: f32,
+    /// [`SamplingParams::top_p`].
+    #[serde(default = "default_top_p")]
+    pub top_p: f32,
+}
+
+fn default_temperature() -> f32 {
+    SamplingParams::default().temperature
+}
+
+fn default_top_p() -> f32 {
+    SamplingParams::default().top_p
+}
+
+impl Default for SamplingJson {
+    fn default() -> Self {
+        SamplingParams::default().into()
+    }
+}
+
+impl From<SamplingParams> for SamplingJson {
+    fn from(s: SamplingParams) -> Self {
+        SamplingJson {
+            temperature: s.temperature,
+            top_p: s.top_p,
+        }
+    }
+}
+
+impl From<SamplingJson> for SamplingParams {
+    fn from(s: SamplingJson) -> Self {
+        SamplingParams {
+            temperature: s.temperature,
+            top_p: s.top_p,
+        }
+    }
+}
+
+/// A response body: the model that answered and a [`GenerateResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IrResponse {
+    /// The loaded model's name, as in the request.
+    pub model: String,
+    /// [`GenerateResponse::message`].
+    pub message: MessageJson,
+    /// [`GenerateResponse::stop_reason`].
+    pub stop_reason: StopReasonJson,
+    /// [`GenerateResponse::usage`].
+    pub usage: UsageJson,
+}
+
+impl IrResponse {
+    /// The body for `resp` from `model`.
+    pub fn new(model: impl Into<String>, resp: &GenerateResponse) -> Self {
+        IrResponse {
+            model: model.into(),
+            message: (&resp.message).into(),
+            stop_reason: (&resp.stop_reason).into(),
+            usage: resp.usage.into(),
+        }
+    }
+
+    /// The IR response, without the model name.
+    pub fn to_ir(&self) -> GenerateResponse {
+        GenerateResponse {
+            message: (&self.message).into(),
+            stop_reason: (&self.stop_reason).into(),
+            usage: self.usage.into(),
+        }
+    }
+}
+
+/// A [`StopReason`] as JSON, tagged by `type`:
+/// `{"type": "end_turn"}`, `{"type": "max_tokens"}` or
+/// `{"type": "stop_sequence", "sequence": "..."}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StopReasonJson {
+    /// [`StopReason::EndTurn`].
+    EndTurn,
+    /// [`StopReason::MaxTokens`].
+    MaxTokens,
+    /// [`StopReason::StopSequence`].
+    StopSequence {
+        /// The entry of the request's `stop` that matched.
+        sequence: String,
+    },
+}
+
+impl From<&StopReason> for StopReasonJson {
+    fn from(s: &StopReason) -> Self {
+        match s {
+            StopReason::EndTurn => StopReasonJson::EndTurn,
+            StopReason::MaxTokens => StopReasonJson::MaxTokens,
+            StopReason::StopSequence(sequence) => StopReasonJson::StopSequence {
+                sequence: sequence.clone(),
+            },
+        }
+    }
+}
+
+impl From<&StopReasonJson> for StopReason {
+    fn from(s: &StopReasonJson) -> Self {
+        match s {
+            StopReasonJson::EndTurn => StopReason::EndTurn,
+            StopReasonJson::MaxTokens => StopReason::MaxTokens,
+            StopReasonJson::StopSequence { sequence } => StopReason::StopSequence(sequence.clone()),
+        }
+    }
+}
+
+/// [`Usage`] as JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageJson {
+    /// [`Usage::input_tokens`].
+    pub input_tokens: u32,
+    /// [`Usage::output_tokens`].
+    pub output_tokens: u32,
+}
+
+impl From<Usage> for UsageJson {
+    fn from(u: Usage) -> Self {
+        UsageJson {
+            input_tokens: u.input_tokens,
+            output_tokens: u.output_tokens,
+        }
+    }
+}
+
+impl From<UsageJson> for Usage {
+    fn from(u: UsageJson) -> Self {
+        Usage {
+            input_tokens: u.input_tokens,
+            output_tokens: u.output_tokens,
+        }
+    }
+}
+
+/// An error body: `{"error": {"type": ..., "message": ...}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorBody {
+    /// What went wrong.
+    pub error: ErrorDetail,
+}
+
+/// The contents of an [`ErrorBody`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorDetail {
+    /// The kind of error, which also fixes the HTTP status.
+    #[serde(rename = "type")]
+    pub kind: ErrorKind,
+    /// A human-readable description.
+    pub message: String,
+}
+
+/// The kind of an [`ErrorDetail`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    /// 400: the request is malformed, breaks an IR rule or does not fit in
+    /// the context.
+    InvalidRequest,
+    /// 404: `model` is not the loaded model.
+    NotFound,
+    /// 500: generation failed.
+    Internal,
+}
+
+impl ErrorKind {
+    /// The HTTP status this kind is sent with.
+    pub fn status(self) -> StatusCode {
+        match self {
+            ErrorKind::InvalidRequest => StatusCode::BAD_REQUEST,
+            ErrorKind::NotFound => StatusCode::NOT_FOUND,
+            ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl ErrorBody {
+    fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        ErrorBody {
+            error: ErrorDetail {
+                kind,
+                message: message.into(),
+            },
+        }
+    }
+}
+
+impl IntoResponse for ErrorBody {
+    fn into_response(self) -> Response {
+        (self.error.kind.status(), Json(self)).into_response()
+    }
+}
+
+/// Checks the IR's own value rules, the loosest any API needs (see
+/// [`inference::chat`]). Rules of a particular API, such as the Messages
+/// API's user/assistant alternation, are not applied here.
+pub fn validate(req: &GenerateRequest) -> Result<(), String> {
+    if req.messages.is_empty() {
+        return Err("messages must not be empty".into());
+    }
+    if let Some(i) = req
+        .messages
+        .iter()
+        .skip(1)
+        .position(|m| m.role == Role::System)
+    {
+        return Err(format!(
+            "messages[{}]: a system message may only come first",
+            i + 1
+        ));
+    }
+    if req.max_tokens == 0 {
+        return Err("max_tokens must be at least 1".into());
+    }
+    let SamplingParams { temperature, top_p } = req.sampling;
+    if !(temperature.is_finite() && temperature >= 0.0) {
+        return Err("sampling.temperature must be finite and >= 0".into());
+    }
+    if !(top_p > 0.0 && top_p <= 1.0) {
+        return Err("sampling.top_p must be in (0, 1]".into());
+    }
+    if req.stop.iter().any(String::is_empty) {
+        return Err("stop must not contain empty strings".into());
+    }
+    Ok(())
+}
+
+/// Handles `POST /nerva/v1/generate`.
+///
+/// Like the Messages handler, the body is parsed here rather than by axum's
+/// `Json` extractor, so every failure gets an [`ErrorBody`].
+pub(crate) async fn generate(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    match handle(state, &body).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn handle(state: Arc<AppState>, body: &[u8]) -> Result<IrResponse, ErrorBody> {
+    let req: IrRequest = serde_json::from_slice(body)
+        .map_err(|e| ErrorBody::new(ErrorKind::InvalidRequest, e.to_string()))?;
+    if req.model != state.model_name {
+        return Err(ErrorBody::new(
+            ErrorKind::NotFound,
+            format!(
+                "model `{}` not found; this server serves `{}`",
+                req.model, state.model_name
+            ),
+        ));
+    }
+    let ir = req.to_ir();
+    validate(&ir).map_err(|m| ErrorBody::new(ErrorKind::InvalidRequest, m))?;
+    let resp = tokio::task::spawn_blocking(move || state.generator.generate(&ir))
+        .await
+        .map_err(|e| ErrorBody::new(ErrorKind::Internal, format!("generation task failed: {e}")))?
+        .map_err(|e| {
+            let kind = if e.is_client_error() {
+                ErrorKind::InvalidRequest
+            } else {
+                ErrorKind::Internal
+            };
+            ErrorBody::new(kind, e.to_string())
+        })?;
+    Ok(IrResponse::new(req.model, &resp))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn request() -> GenerateRequest {
+        GenerateRequest {
+            messages: vec![
+                Message {
+                    role: Role::System,
+                    content: "Be brief.".into(),
+                },
+                Message {
+                    role: Role::User,
+                    content: "Hi".into(),
+                },
+            ],
+            max_tokens: 8,
+            sampling: SamplingParams {
+                temperature: 0.5,
+                top_p: 0.75,
+            },
+            stop: vec!["\n".into()],
+        }
+    }
+
+    #[test]
+    fn request_json_round_trips() {
+        let body = IrRequest::new("m", &request());
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(
+            json,
+            json!({
+                "model": "m",
+                "messages": [
+                    { "role": "system", "content": "Be brief." },
+                    { "role": "user", "content": "Hi" },
+                ],
+                "max_tokens": 8,
+                "sampling": { "temperature": 0.5, "top_p": 0.75 },
+                "stop": ["\n"],
+            })
+        );
+        let back: IrRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back.to_ir(), request());
+    }
+
+    #[test]
+    fn omitted_fields_take_ir_defaults() {
+        let body: IrRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "Hi" }],
+            "max_tokens": 1,
+            "sampling": { "temperature": 0 },
+        }))
+        .unwrap();
+        let ir = body.to_ir();
+        assert_eq!(ir.sampling.temperature, 0.0);
+        assert_eq!(ir.sampling.top_p, SamplingParams::default().top_p);
+        assert!(ir.stop.is_empty());
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let err = serde_json::from_value::<IrRequest>(json!({
+            "model": "m", "messages": [], "max_tokens": 1, "top_k": 5,
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("top_k"), "{err}");
+    }
+
+    #[test]
+    fn response_json_round_trips() {
+        let resp = GenerateResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: "Hello".into(),
+            },
+            stop_reason: StopReason::StopSequence("\n".into()),
+            usage: Usage {
+                input_tokens: 3,
+                output_tokens: 2,
+            },
+        };
+        let json = serde_json::to_value(IrResponse::new("m", &resp)).unwrap();
+        assert_eq!(
+            json,
+            json!({
+                "model": "m",
+                "message": { "role": "assistant", "content": "Hello" },
+                "stop_reason": { "type": "stop_sequence", "sequence": "\n" },
+                "usage": { "input_tokens": 3, "output_tokens": 2 },
+            })
+        );
+        let back: IrResponse = serde_json::from_value(json).unwrap();
+        assert_eq!(back.to_ir(), resp);
+    }
+
+    #[test]
+    fn error_body_shape() {
+        let json = serde_json::to_value(ErrorBody::new(ErrorKind::NotFound, "nope")).unwrap();
+        assert_eq!(
+            json,
+            json!({ "error": { "type": "not_found", "message": "nope" } })
+        );
+    }
+
+    #[test]
+    fn validation_rules() {
+        assert_eq!(validate(&request()), Ok(()));
+
+        type Break = fn(&mut GenerateRequest);
+        let broken: [(Break, &str); 6] = [
+            (|r| r.messages.clear(), "messages must not be empty"),
+            (|r| r.messages.swap(0, 1), "messages[1]"),
+            (|r| r.max_tokens = 0, "max_tokens"),
+            (|r| r.sampling.temperature = -1.0, "temperature"),
+            (|r| r.sampling.top_p = 0.0, "top_p"),
+            (|r| r.stop.push(String::new()), "stop"),
+        ];
+        for (breaks, expected) in broken {
+            let mut req = request();
+            breaks(&mut req);
+            let err = validate(&req).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn non_finite_temperature_is_rejected() {
+        let mut req = request();
+        req.sampling.temperature = f32::NAN;
+        assert!(validate(&req).is_err());
+    }
+}
