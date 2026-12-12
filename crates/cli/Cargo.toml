@@ -13,6 +13,9 @@ name = "nerva"
 path = "src/main.rs"
 
 [dependencies]
+harness-core.workspace = true
+# Runs harness-core's async calls; the REPL itself is plain blocking stdin.
+tokio.workspace = true
 
 [lints]
 workspace = true

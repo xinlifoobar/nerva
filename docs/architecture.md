@@ -123,7 +123,10 @@ only when code actually needs them; `harness-core -> inference-server` and
 them on the CPU (see [inference.md](inference.md#milestones)). `inference-server`
 serves it over the non-streaming Messages API and the IR endpoint (milestones S1
 and S1.5 in [inference-server.md](inference-server.md#milestones)).
-`harness-core` has one piece, `provider::ServerProvider`, which calls a model
-through the IR endpoint. The other crates are still bootstrap only: a minimal
-entry point (`lib.rs` with crate docs, or `main.rs` for `cli`). See the
+`harness-core` has `provider::ServerProvider`, which calls a model through the
+IR endpoint, and `session::Sessions`, in-memory conversations keyed by
+`SessionId` and owned by the front end (no global state). `cli` is a plain line
+REPL over those sessions: multi-turn chat, non-streaming, with `/new`,
+`/switch` and `/clear`. `harness-plugin` and `agent-sandbox` are still
+bootstrap only (`lib.rs` with crate docs). See the
 [README roadmap](../README.md#roadmap) for the planned order of work.
