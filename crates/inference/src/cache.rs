@@ -154,11 +154,6 @@ impl Cache {
         }
     }
 
-    /// Keys and values of positions `0..n` in `layer`.
-    pub(crate) fn layer(&self, layer: usize, n: usize) -> (&[f32], &[f32]) {
-        self.layer_range(layer, 0, n)
-    }
-
     /// Keys and values of positions `start..end` in `layer`.
     ///
     /// # Panics
@@ -230,8 +225,8 @@ mod tests {
         c.write(0, 0, &[1.0; 6], &[2.0; 6]);
         c.write(1, 0, &[3.0; 6], &[4.0; 6]);
         c.advance(1);
-        assert_eq!(c.layer(0, 1), (&[1.0; 6][..], &[2.0; 6][..]));
-        assert_eq!(c.layer(1, 1), (&[3.0; 6][..], &[4.0; 6][..]));
+        assert_eq!(c.layer_range(0, 0, 1), (&[1.0; 6][..], &[2.0; 6][..]));
+        assert_eq!(c.layer_range(1, 0, 1), (&[3.0; 6][..], &[4.0; 6][..]));
 
         c.clear();
         assert!(c.is_empty());

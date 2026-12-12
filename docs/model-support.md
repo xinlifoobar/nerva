@@ -83,9 +83,14 @@ pub trait Model: Send + Sync {
     fn new_cache(&self, capacity: usize) -> Cache {
         Cache::new(self.cache_specs(), capacity)
     }
+    /// Buffers for one `forward` over at most `max_positions` positions.
+    fn new_scratch(&self, max_positions: usize) -> Scratch;
+    /// The token at `cache.len()`: its logits, and the cache advanced by one.
+    fn step(&self, token: u32, cache: &mut Cache, s: &mut Scratch, logits: &mut [f32]);
     /// Logits of every position of `tokens`, continuing after the tokens
     /// already in `cache`. Nothing is added to the cache on error.
-    fn forward(&self, tokens: &[u32], cache: &mut Cache) -> Result<Vec<f32>>;
+    /// Provided: it drives `step`.
+    fn forward(&self, tokens: &[u32], cache: &mut Cache) -> Result<Vec<f32>> { /* ... */ }
 }
 
 pub fn load(src: &impl ModelSource) -> Result<Arc<dyn Model>>;
@@ -96,6 +101,20 @@ pub fn load_file(path: impl AsRef<Path>) -> Result<Arc<dyn Model>>;
   the vocabulary size; `nerva-server`, `generate` and the tests load a model.
   Later capabilities, such as batched prefill or MoE routing traces, each get
   a small trait of their own rather than default methods on `Model`.
+- **`forward` is provided, not reimplemented**: an architecture writes
+  `new_scratch` and `step`; `forward` drives them, so the rules a forward pass
+  obeys — reject tokens past the vocabulary, `cache.reserve` before any layer
+  runs so a failure leaves the cache untouched, run the steps inside one
+  `rayon::scope` — are written once and a new architecture inherits them.
+- **`Scratch` is one concrete type, so `Model` stays dyn-compatible**: an
+  associated scratch type would stop `Model` being usable as `Arc<dyn Model>`,
+  which is the whole point of it. The cost is that `Scratch` names the buffers
+  of every architecture; `new` allocates only the ones every architecture uses,
+  and the mixer buffers are opt-in through `with_head_gate` and
+  `with_short_conv`, so Qwen3 allocates nothing for LFM3's convolutions. When a
+  third architecture needs a buffer of its own it is added the same way. Its
+  fields are the crate's own, so `Model` is implementable only here — which
+  matches `load` being the registry of architectures.
 - **`load` is the registry**: it matches on `general.architecture` (`"qwen3"`,
   `"lfm3"`) and calls that architecture's constructor; any other value is
   `Error::UnsupportedArchitecture`. It is a function, not a trait method,
@@ -109,10 +128,11 @@ pub fn load_file(path: impl AsRef<Path>) -> Result<Arc<dyn Model>>;
 
 | Module | Responsibility |
 |---|---|
-| `models` | The `Model` trait, `ModelInfo`, `load` and `load_file`, metadata readers shared by architectures |
+| `models` | The `Model` trait with its provided `forward`, `ModelInfo`, `Scratch`, `load` and `load_file` |
+| `models::meta` | `Meta`, the metadata reader shared by architectures: key prefixing and the checks every config repeats |
 | `models::qwen3` | `Qwen3Config` and `Qwen3`, today's `config` and `model` modules |
 | `models::lfm3` | `Lfm3Config` and `Lfm3`; a layer's mixer is `enum Mixer { Attention, ShortConv }` |
-| `layers` | Blocks both architectures call: attention (QK norm, NEOX RoPE with frequency factors, optional per-head output gate, optional window), SwiGLU, short conv, norm helpers, per-call scratch buffers |
+| `layers` | Blocks both architectures call: attention (QK norm, NEOX RoPE with frequency factors, optional per-head output gate, optional window), SwiGLU, short conv, norm helpers |
 | `cache` | `Cache` and `LayerCacheSpec`. Replaces `kv_cache` |
 
 Each architecture owns its config and its layer loop, as in llama.cpp's

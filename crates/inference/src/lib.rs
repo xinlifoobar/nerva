@@ -54,7 +54,7 @@ pub use engine::{Engine, GenerateParams, Generation, StopReason};
 pub use error::{Error, Result};
 pub use models::lfm3::{LayerKind, Lfm3, Lfm3Config};
 pub use models::qwen3::{Qwen3, Qwen3Config};
-pub use models::{Model, ModelInfo, load, load_file};
+pub use models::{Model, ModelInfo, Scratch, load, load_file};
 pub use sampler::Sampler;
 pub use tokenizer::Tokenizer;
 pub use weights::{ModelSource, Tensor, TensorType};
