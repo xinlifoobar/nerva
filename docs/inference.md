@@ -248,9 +248,10 @@ converter and writes `transformers` float32 logits next to it. Setup and the
 pinned llama.cpp commit are in
 [CONTRIBUTING.md](../CONTRIBUTING.md#python-scripts).
 
-- `tiny` mode creates the 2-layer random model under
-  `crates/inference/tests/fixtures`, which `tests/qwen3_tiny.rs` checks in CI.
-  The tiny model has no tokenizer, so the script switches off the converter's
+- `tiny` mode creates a 2-layer random Qwen3 model and a 4-layer random
+  LFM3 model (one layer of each kind, plus a second convolution) under
+  `crates/inference/tests/fixtures`, which `tests/qwen3_tiny.rs` and
+  `tests/lfm3_tiny.rs` check in CI. The tiny models have no tokenizer, so the script switches off the converter's
   vocabulary step; tensors and hyperparameters use the real conversion path.
   It also writes `Q8_0` and `Q4_0` copies, quantised with llama.cpp's gguf-py
   like `llama-quantize --pure`, with `transformers` logits for the dequantised
@@ -296,13 +297,14 @@ and a test builds a model from an in-memory source to keep it that way.
 | `gguf` | GGUF parsing: metadata and tensor index in file order, every ggml type. `GgufFile` memory-maps the file and implements `ModelSource` with zero-copy tensors. Each index entry holds its `Tensor`, built at parse time for the types the engine can compute; `tensor` lends it or reports the unsupported type |
 | `models` | The `Model` trait (`Arc<dyn Model>`), `ModelInfo`, and `load`/`load_file`, which pick the architecture from `general.architecture`. See [model-support.md](model-support.md) |
 | `models::qwen3` | `Qwen3Config` (hyperparameters, read from any `ModelSource`) and `Qwen3`, the Qwen3 dense forward pass |
-| `layers` | Blocks architectures share: attention over the cache, SwiGLU, weight helpers |
+| `models::lfm3` | `Lfm3Config` and `Lfm3`, the LFM3 forward pass: short-convolution, full-attention and sliding-window layers, each layer's mixer an enum |
+| `layers` | Blocks architectures share: attention over the cache, SwiGLU, short convolution, per-head output gate, embedding lookup, weight helpers |
 | `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
 | `chat` | API-independent chat types: `Message`, `Role`, `GenerateRequest`, `GenerateResponse`, `StopReason`, `Usage`. The IR of [inference-server.md](inference-server.md#ir) |
 | `chat_template` | `ChatTemplate`: render a conversation into a prompt with the model's Jinja template (`tokenizer.chat_template`). See [inference-server.md](inference-server.md#chat-template) |
-| `ops::cpu` | matmul (including quantised), RMSNorm, RoPE, softmax, SiLU. Scalar reference kernels, plus SIMD dot products in `ops::cpu::simd` that are tested against them |
+| `ops::cpu` | matmul (including quantised), RMSNorm, RoPE (with optional per-pair frequency factors), softmax, SiLU, sigmoid. Scalar reference kernels, plus SIMD dot products in `ops::cpu::simd` that are tested against them |
 | `ops::cuda` | GPU kernels, behind the `cuda` feature (from M3) |
-| `cache` | `Cache`: per-layer state for one sequence, allocated from each model's `LayerCacheSpec`s. Contiguous KV buffers, no paging |
+| `cache` | `Cache`: per-layer state for one sequence, allocated from each model's `LayerCacheSpec`s (`Full`, `Sliding`, `Conv`). Contiguous KV buffers, no paging |
 | `moe` | Router, top-k selection, expert placement and caching (from M2) |
 | `sampler` | Greedy first, then temperature and top-p |
 | `engine` | Single-sequence generate loop with streaming output |

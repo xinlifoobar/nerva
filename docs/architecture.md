@@ -103,7 +103,7 @@ only when code actually needs them.
 
 ## Current state
 
-`inference` loads Qwen3 dense models from GGUF and generates text with them on
+`inference` loads Qwen3 dense and LFM3 models from GGUF and generates text with them on
 the CPU (see [inference.md](inference.md#milestones)). `inference-server` serves
 it over the non-streaming Messages API (milestone S1 in
 [inference-server.md](inference-server.md#milestones)). The other crates are still bootstrap

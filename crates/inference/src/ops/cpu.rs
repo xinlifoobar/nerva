@@ -273,12 +273,27 @@ pub fn rms_norm_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
 /// element `i` is paired with element `i + d/2`, rotated by
 /// `pos * theta^(-2i/d)`. This is the layout Qwen3 uses.
 pub fn rope_neox(head: &mut [f32], pos: usize, theta: f32) {
+    rope_neox_factors(head, pos, theta, None);
+}
+
+/// [`rope_neox`] with an optional frequency factor per pair: the angle of
+/// pair `i` is divided by `factors[i]`, as llama.cpp's `rope_freqs` tensor
+/// does. A huge factor (LFM3 stores 1e30) leaves that pair unrotated, which
+/// is how partial RoPE is written in GGUF.
+pub fn rope_neox_factors(head: &mut [f32], pos: usize, theta: f32, factors: Option<&[f32]>) {
     let half = head.len() / 2;
+    debug_assert!(factors.is_none_or(|f| f.len() == half));
     let d = head.len() as f64;
     for i in 0..half {
         // f64 for the angle keeps it accurate at long positions.
         let inv_freq = f64::from(theta).powf(-2.0 * i as f64 / d);
-        let (sin, cos) = (pos as f64 * inv_freq).sin_cos();
+        let mut angle = pos as f64 * inv_freq;
+        // Only divide when there are factors, so plain RoPE stays bit for bit
+        // what it was.
+        if let Some(f) = factors {
+            angle /= f64::from(f[i]);
+        }
+        let (sin, cos) = angle.sin_cos();
         let (sin, cos) = (sin as f32, cos as f32);
         let (a, b) = (head[i], head[i + half]);
         head[i] = a * cos - b * sin;
@@ -297,6 +312,11 @@ pub fn softmax(x: &mut [f32]) {
     for v in x.iter_mut() {
         *v /= sum;
     }
+}
+
+/// Logistic sigmoid, `1 / (1 + e^-x)`.
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
 }
 
 /// SiLU activation, `x * sigmoid(x)`.
@@ -483,6 +503,32 @@ mod tests {
     }
 
     #[test]
+    fn rope_factors_scale_angles() {
+        let h = [0.3f32, -1.0, 0.7, 2.0, 0.5, -0.2];
+        // Factors of one change nothing.
+        let mut plain = h;
+        rope_neox(&mut plain, 5, 10_000.0);
+        let mut ones = h;
+        rope_neox_factors(&mut ones, 5, 10_000.0, Some(&[1.0; 3]));
+        assert_eq!(plain, ones);
+
+        // A factor of 2 halves the angle: same as half the position, as long
+        // as positions are scaled for every pair.
+        let mut half_pos = h;
+        rope_neox(&mut half_pos, 2, 10_000.0);
+        let mut twos = h;
+        rope_neox_factors(&mut twos, 4, 10_000.0, Some(&[2.0; 3]));
+        assert!(close(&half_pos, &twos, 1e-6));
+
+        // 1e30 leaves a pair as it is; the others still rotate.
+        let mut partial = h;
+        rope_neox_factors(&mut partial, 5, 10_000.0, Some(&[1.0, 1e30, 1e30]));
+        assert_eq!((partial[1], partial[4]), (h[1], h[4]));
+        assert_eq!((partial[2], partial[5]), (h[2], h[5]));
+        assert_eq!((partial[0], partial[3]), (plain[0], plain[3]));
+    }
+
+    #[test]
     fn softmax_sums_to_one_and_is_stable() {
         let mut x = [1000.0f32, 1001.0, 1002.0];
         softmax(&mut x);
@@ -575,6 +621,13 @@ mod tests {
             ],
         );
         assert_eq!((a, b), (fa, fb));
+    }
+
+    #[test]
+    fn sigmoid_values() {
+        assert_eq!(sigmoid(0.0), 0.5);
+        assert!((sigmoid(2.0) - 0.880_797).abs() < 1e-6);
+        assert!((sigmoid(-2.0) - 0.119_203).abs() < 1e-6);
     }
 
     #[test]

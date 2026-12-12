@@ -6,7 +6,7 @@ Nerva is a long-term project to build a personal AI agent that runs on your own
 machine. Local models are the main source of inference, agent tools run in a
 sandbox, and the whole stack lives in one Rust workspace.
 
-> **Status: early.** The `inference` crate loads Qwen3 dense models from GGUF and
+> **Status: early.** The `inference` crate loads Qwen3 dense and LFM3 models from GGUF and
 > generates text with them on the CPU (see [docs/inference.md](docs/inference.md)).
 > `inference-server` serves it over the Messages API, non-streaming
 > ([docs/inference-server.md](docs/inference-server.md)). The other crates

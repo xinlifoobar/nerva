@@ -1,6 +1,7 @@
 //! Model architectures behind one [`Model`] trait, and [`load`], which picks
 //! the architecture from the model's metadata.
 
+pub mod lfm3;
 pub mod qwen3;
 
 use std::path::Path;
@@ -11,6 +12,7 @@ use crate::error::{Error, Result};
 use crate::gguf::GgufFile;
 use crate::weights::ModelSource;
 
+use lfm3::Lfm3;
 use qwen3::Qwen3;
 
 /// What callers need to know about a loaded model, whatever its architecture.
@@ -55,6 +57,7 @@ pub fn load(src: &impl ModelSource) -> Result<Arc<dyn Model>> {
     let arch: &str = src.require("general.architecture")?;
     match arch {
         "qwen3" => Ok(Arc::new(Qwen3::from_source(src)?)),
+        "lfm3" => Ok(Arc::new(Lfm3::from_source(src)?)),
         _ => Err(Error::UnsupportedArchitecture(arch.into())),
     }
 }
