@@ -8,7 +8,12 @@ use tower::ServiceExt;
 
 /// Sends `body` to `POST /v1/messages` and returns the status and JSON body.
 pub async fn post_messages(app: Router, body: impl Into<Body>) -> (StatusCode, Value) {
-    let req = Request::post("/v1/messages")
+    post_json(app, "/v1/messages", body).await
+}
+
+/// Sends `body` to `POST path` and returns the status and JSON body.
+pub async fn post_json(app: Router, path: &str, body: impl Into<Body>) -> (StatusCode, Value) {
+    let req = Request::post(path)
         .header("content-type", "application/json")
         .body(body.into())
         .unwrap();

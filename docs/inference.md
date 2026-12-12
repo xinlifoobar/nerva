@@ -301,7 +301,7 @@ and a test builds a model from an in-memory source to keep it that way.
 | `models::lfm3` | `Lfm3Config` and `Lfm3`, the LFM3 forward pass: short-convolution, full-attention and sliding-window layers, each layer's mixer an enum |
 | `layers` | Blocks architectures share: `attend` (write the position, then attention over the cached range), `qk_norm_rope`, the `Ffn` SwiGLU block, short convolution, per-head output gate, embedding lookup, and weight helpers (`blk` names, `matrix`, `vector`, `lm_head` with its tied-head fallback) |
 | `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
-| `chat` | API-independent chat types: `Message`, `Role`, `GenerateRequest`, `GenerateResponse`, `StopReason`, `Usage`. The IR of [inference-server.md](inference-server.md#ir) |
+| `chat` | API-independent chat types: `Message`, `Role`, `GenerateRequest`, `GenerateResponse`, `StopReason`, `Usage`. The IR of [inference-server.md](inference-server.md#ir); its JSON form and the endpoint `harness-core` calls are in `inference-server` |
 | `chat_template` | `ChatTemplate`: render a conversation into a prompt with the model's Jinja template (`tokenizer.chat_template`). See [inference-server.md](inference-server.md#chat-template) |
 | `ops::cpu` | matmul (including quantised), RMSNorm, RoPE (with optional per-pair frequency factors), softmax, SiLU, sigmoid. Scalar reference kernels, plus SIMD dot products in `ops::cpu::simd` that are tested against them |
 | `ops::cuda` | GPU kernels, behind the `cuda` feature (from M3) |

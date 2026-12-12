@@ -21,6 +21,18 @@ pub enum GenerateError {
     Engine(inference::Error),
 }
 
+impl GenerateError {
+    /// Whether the request itself is at fault (it does not fit in the context
+    /// or the template refused it), as opposed to the engine failing. API
+    /// adapters report the first as a 4xx and the second as a 5xx.
+    pub fn is_client_error(&self) -> bool {
+        match self {
+            GenerateError::ContextTooLong { .. } | GenerateError::Template(_) => true,
+            GenerateError::Engine(_) => false,
+        }
+    }
+}
+
 impl fmt::Display for GenerateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

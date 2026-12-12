@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::AppState;
-use crate::error::GenerateError;
 use inference::chat::{
     GenerateRequest, GenerateResponse, Message, Role, SamplingParams, StopReason,
 };
@@ -43,11 +42,12 @@ async fn handle(state: Arc<AppState>, body: &[u8]) -> Result<MessagesResponse, A
     let resp = tokio::task::spawn_blocking(move || state.generator.generate(&ir))
         .await
         .map_err(|e| ApiError::api(format!("generation task failed: {e}")))?
-        .map_err(|e| match e {
-            GenerateError::ContextTooLong { .. } | GenerateError::Template(_) => {
+        .map_err(|e| {
+            if e.is_client_error() {
                 ApiError::invalid_request(e.to_string())
+            } else {
+                ApiError::api(e.to_string())
             }
-            GenerateError::Engine(_) => ApiError::api(e.to_string()),
         })?;
     Ok(MessagesResponse::new(model, resp))
 }
