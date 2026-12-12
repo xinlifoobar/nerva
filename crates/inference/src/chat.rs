@@ -3,8 +3,9 @@
 //! This is the internal representation (IR) that callers of a chat model
 //! share, independent of any API: `inference-server` translates each HTTP
 //! API's JSON into a [`GenerateRequest`] and renders a [`GenerateResponse`]
-//! back, and the harness can use the same types for local and remote
-//! models. Value rules here are the loosest any API needs
+//! back. Its IR endpoint sends these types as JSON as they are, and that is
+//! how `harness-core` reaches models; this crate stays free of serde and
+//! HTTP. Value rules here are the loosest any API needs
 //! (`temperature >= 0`, `0 < top_p <= 1`, `max_tokens >= 1`); each API
 //! applies its own, tighter ranges.
 //!

@@ -14,10 +14,10 @@ Cargo workspace. It is in an early stage: most crates have no code yet. Read
 
 | Crate | Path | Owns |
 |---|---|---|
-| `harness-core` | `crates/harness-core` | Agent runtime: providers, events, ReAct loop, planning, session store, tool runtime, context management |
+| `harness-core` | `crates/harness-core` | Agent runtime: providers (models via `inference-server`), events, ReAct loop, planning, session store, tool runtime, context management |
 | `harness-plugin` | `crates/harness-plugin` | Plugin API, tool registration and discovery, plugin lifecycle, official plugins |
 | `inference` | `crates/inference` | Local LLM inference: model loading, tokenizer, chat template, attention, KV cache, dense/MoE execution, sampling, scheduling |
-| `inference-server` | `crates/inference-server` | `nerva-server` binary: HTTP APIs (Messages) over a shared IR, request validation |
+| `inference-server` | `crates/inference-server` | `nerva-server` binary: HTTP APIs (Messages, and the IR endpoint harness-core calls) over a shared IR, request validation |
 | `cli` | `crates/cli` | `nerva` binary: REPL/TUI, streaming output, session management, tool-call and plan visualization |
 | `agent-sandbox` | `crates/agent-sandbox` | Command execution, process lifecycle, filesystem isolation, timeouts, resource limits |
 
@@ -26,12 +26,12 @@ Cargo workspace. It is in an early stage: most crates have no code yet. Read
 Allowed dependency direction (arrows point at dependencies):
 
 ```text
-cli            -> harness-plugin, harness-core
-harness-plugin -> harness-core
-harness-core   -> inference, agent-sandbox
+cli              -> harness-plugin, harness-core
+harness-plugin   -> harness-core
+harness-core     -> inference-server, agent-sandbox
 inference-server -> inference
-inference      -> (no internal crates)
-agent-sandbox  -> (no internal crates)
+inference        -> (no internal crates)
+agent-sandbox    -> (no internal crates)
 ```
 
 - Never create a dependency cycle or point an arrow the other way.
@@ -40,8 +40,11 @@ agent-sandbox  -> (no internal crates)
 - UI code (terminal rendering, input handling) lives only in `cli`.
 - Process spawning and OS isolation live only in `agent-sandbox`. Other crates go through it.
 - Model math, weights handling and the model's prompt format (tokenizer, chat
-  template) live only in `inference`. API formats and HTTP live only in
-  `inference-server`; nothing depends on it.
+  template) live only in `inference`. API formats and HTTP serving live only in
+  `inference-server`.
+- `harness-core` reaches models only through `inference-server`: it sends IR
+  requests to the server's `POST /nerva/v1/generate` endpoint over HTTP, using
+  the JSON types in `inference_server::ir`. It never calls `inference` directly.
 - Do not add a new crate, or move responsibilities between crates, unless the task
   explicitly asks for it. If you think a boundary is wrong, say so instead of changing it.
 

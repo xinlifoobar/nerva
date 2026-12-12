@@ -1,6 +1,6 @@
 [package]
 name = "harness-core"
-description = "Core agent harness for Nerva."
+description = "Core agent harness for Nerva. Reaches models through inference-server."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

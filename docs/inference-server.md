@@ -1,16 +1,20 @@
 # Inference server design
 
-> **Status:** S0 and S1 are implemented: the `inference` crate generates text,
-> and `inference-server` serves `POST /v1/messages` without streaming.
-> Streaming (S2) and Chat Completions (S3) are next. See
-> [Milestones](#milestones).
+> **Status:** S0, S1 and S1.5 are implemented: the `inference` crate
+> generates text, and `inference-server` serves `POST /v1/messages` and the
+> IR endpoint `POST /nerva/v1/generate` without streaming. `harness-core`
+> calls models through the IR endpoint. Streaming (S2) and Chat Completions
+> (S3) are next. See [Milestones](#milestones).
 
 This document describes `inference-server`: an HTTP service that exposes the
 local [`inference`](inference.md) engine through two widely used LLM APIs, the
 Anthropic-style **Messages API** (`POST /v1/messages`) and the OpenAI-style
-**Chat Completions API** (`POST /v1/chat/completions`). Both APIs are
-translated to and from one internal representation (IR), so the generation
-path is written once and each API is a thin adapter.
+**Chat Completions API** (`POST /v1/chat/completions`), and through a
+Nerva-native **IR endpoint** (`POST /nerva/v1/generate`) for Nerva's own
+clients, chiefly `harness-core`. All of them are translated to and from one
+internal representation (IR), so the generation path is written once and each
+API is a thin adapter; the IR endpoint is the thinnest, since its JSON is the
+IR itself.
 
 ## Goals and non-goals
 
@@ -34,32 +38,44 @@ Non-goals for the first version:
 
 ## Crate placement
 
-The server is a new crate, `crates/inference-server`, with a library and a
-binary named `nerva-server`. It depends only on `inference`, and no other
-Nerva crate depends on it.
+The server is the crate `crates/inference-server`, with a library and a
+binary named `nerva-server`. It depends only on `inference`. `harness-core`
+depends on it, and reaches models only through it (see
+[architecture.md](architecture.md#dependency-direction)).
 
 ```text
-   ┌──────────────────┐        ┌──────────────────┐
-   │       cli        │        │ inference-server │  (binary: nerva-server)
-   └───┬──────────┬───┘        └────────┬─────────┘
-       ▼          │                     │
- harness-plugin   │                     │
-       ▼          ▼                     │
-   ┌──────────────────┐                 │
-   │   harness-core   │                 │
-   └───┬──────────┬───┘                 │
-       ▼          ▼                     ▼
- agent-sandbox  ┌────────────────────────────┐
-                │         inference          │
-                └────────────────────────────┘
+   ┌──────────────────┐
+   │       cli        │
+   └───┬──────────┬───┘
+       ▼          │
+ harness-plugin   │
+       ▼          ▼
+   ┌──────────────────┐   HTTP: POST /nerva/v1/generate
+   │   harness-core   │ ─────────────────────────────┐
+   └───┬──────────┬───┘                              │
+       ▼          ▼                                  ▼
+ agent-sandbox  ┌──────────────────┐  (binary: nerva-server)
+                │ inference-server │ ◄── Messages API clients
+                └────────┬─────────┘
+                         ▼
+                ┌──────────────────┐
+                │    inference     │
+                └──────────────────┘
 ```
+
+At build time `harness-core` uses the crate only for the IR and its JSON wire
+types (`inference_server::ir`); at run time it is an HTTP client of a
+running `nerva-server`. Going through the server rather than linking the
+engine keeps one way to reach a model, lets the model run in its own process
+(and later on another machine, or behind a router of several servers), and
+means the harness is tested against exactly what other clients see.
 
 Why a separate crate:
 
 - **Not inside `inference`.** `inference` is a leaf engine that takes tokens
   and returns tokens. An HTTP stack (`tokio`, `axum`, `serde`) and API
-  formats would make it heavier for every user of the engine, including
-  `harness-core`.
+  formats would make it heavier for every user of the engine, such as the
+  `generate` tool.
 - **Not inside `harness-core` or `cli`.** Serving raw model inference is not
   agent logic: there are no tools, sessions or plans. The server must also run
   without the harness. `cli` reaches inference only through `harness-core`
@@ -71,14 +87,15 @@ How work is split between the two crates:
 |---|---|---|
 | Tokenizer, sampler, generate loop, stop token ids | `inference` | Already planned there (`tokenizer`, `sampler`, `engine` in [inference.md](inference.md#module-layout)). Token in, token out |
 | Chat template | `inference` (`chat_template`) | The prompt format is part of the model, like its tokenizer, and stored in the same file |
-| IR: `Message`, `Role`, `GenerateRequest`, `GenerateResponse`, `StopReason`, `Usage` | `inference` (`chat`) | Not tied to any API. `harness-core` uses the same types for local and remote models, and it depends on `inference` already, so no extra crate is needed |
+| IR: `Message`, `Role`, `GenerateRequest`, `GenerateResponse`, `StopReason`, `Usage` | `inference` (`chat`) | Not tied to any API, and the chat template renders `Message`. `inference-server` re-exports them from `ir`, so `harness-core` needs no direct `inference` dependency |
+| IR JSON wire types, IR validation | `inference-server` (`ir`) | A JSON format is an API format. Keeping it here keeps `inference` free of serde; `harness-core` uses the same types to write requests and read responses, so the two sides cannot drift |
 | API adapters, HTTP, stop-sequence matching, the request lock | `inference-server` | They are about serving one API request: field names, value ranges, status codes |
 
 ## Request flow
 
 ```text
 HTTP JSON
-  │  adapter: messages (S1) | chat (S3)   parse + validate
+  │  adapter: ir (S1.5) | messages (S1) | chat (S3)   parse + validate
   ▼
 IR GenerateRequest
   │  chat template (the model's Jinja template)
@@ -95,8 +112,8 @@ HTTP JSON
 ```
 
 Adapters only convert. Validation that is specific to one API (field names,
-value ranges, which fields are allowed) happens in its adapter. Everything after
-the IR is shared.
+value ranges, which fields are allowed) happens in its adapter; the IR adapter
+applies only the IR's own rules. Everything after the IR is shared.
 
 ## IR
 
@@ -199,6 +216,65 @@ response.
 blocks, and any unknown field return `400 invalid_request_error` naming the
 field. A client that sends `top_k` and silently gets a different distribution
 is worse off than one that gets an error.
+
+## IR endpoint contract
+
+`POST /nerva/v1/generate` takes a `GenerateRequest` plus the model name and
+returns a `GenerateResponse` plus the model name, with the IR's field names.
+It is Nerva's own API: `harness-core` uses it through
+`harness_core::provider::ServerProvider`, and the JSON types are
+`inference_server::ir::{IrRequest, IrResponse, ErrorBody}`.
+
+Request:
+
+```json
+{
+  "model": "Qwen3-0.6B",
+  "messages": [
+    { "role": "system", "content": "You are concise." },
+    { "role": "user", "content": "Name three primes." }
+  ],
+  "max_tokens": 256,
+  "sampling": { "temperature": 0.7, "top_p": 0.9 },
+  "stop": ["\n\n"]
+}
+```
+
+`sampling` (and each of its fields) and `stop` are optional and default to the
+IR defaults (`temperature` 1, `top_p` 1, no stop sequences). Unknown fields are
+a 400, as in the Messages API.
+
+Response (`200`):
+
+```json
+{
+  "model": "Qwen3-0.6B",
+  "message": { "role": "assistant", "content": "2, 3 and 5." },
+  "stop_reason": { "type": "end_turn" },
+  "usage": { "input_tokens": 24, "output_tokens": 8 }
+}
+```
+
+`stop_reason` is `{"type": "end_turn"}`, `{"type": "max_tokens"}` or
+`{"type": "stop_sequence", "sequence": "..."}`.
+
+Errors:
+
+```json
+{ "error": { "type": "invalid_request", "message": "sampling.top_p must be in (0, 1]" } }
+```
+
+| Status | `error.type` | When |
+|---|---|---|
+| 400 | `invalid_request` | Malformed JSON, unknown field, an IR rule broken, the chat template refuses the conversation, prompt plus `max_tokens` exceeds the context length |
+| 404 | `not_found` | `model` does not match the loaded model |
+| 500 | `internal` | Engine error during generation |
+
+The IR rules are the loosest any API needs: `messages` non-empty, at most one
+`system` message and only first, `max_tokens >= 1`, `temperature` finite and
+`>= 0`, `0 < top_p <= 1`, no empty stop strings. A final `assistant` message is
+a prefill, as in the Messages API. Rules of one API, such as the Messages API's
+user/assistant alternation and `temperature <= 1`, are not applied.
 
 ## Messages API v1 contract
 
@@ -337,6 +413,7 @@ added with streaming.
 | `tokio` | `inference-server` | Async runtime for the HTTP server |
 | `axum` | `inference-server` | HTTP routing and JSON extraction; small and built on `tokio`/`hyper` |
 | `serde`, `serde_json` | `inference-server` | API request and response types |
+| `reqwest` | `harness-core` | HTTP client for the IR endpoint. No default features: no TLS (the server is local), only JSON bodies; async on `tokio` like the server |
 | `minijinja`, `minijinja-contrib` | `inference` | Render the model's Jinja chat template; `contrib` adds the Python string methods Hugging Face templates call |
 
 All are added to `[workspace.dependencies]` in the PR that first uses them.
@@ -346,6 +423,7 @@ All are added to `[workspace.dependencies]` in the PR that first uses them.
 Following the repository rules (deterministic, no network, no real weights in
 CI):
 
+- **IR wire format**: JSON ↔ IR round trips; IR validation rules.
 - **Adapters**: JSON → IR for valid requests; every validation rule and
   unsupported field produces the right error; IR → JSON matches the API's
   response shape.
@@ -358,6 +436,9 @@ CI):
   picked.
 - **Engine**: runs on the tiny fixture model in `crates/inference/tests/fixtures`
   and stops at `max_tokens` and at a given stop id.
+- **Harness provider** (in `harness-core`): `ServerProvider` against a real
+  server on loopback with the tiny fixture model: a greedy reply, 404 and 400
+  errors, and an unreachable server.
 - **End to end**: with a real Qwen3-0.6B, behind `#[ignore]`, sends a request
   through the router and checks the response shape, `stop_reason` and `usage`.
 
@@ -369,6 +450,7 @@ Each milestone lands as a series of small PRs.
 |---|---|---|---|
 | **S0: generation in `inference`** | `inference` | `tokenizer` (wrap `tokenizers`, load `tokenizer.json`); `sampler` (greedy, temperature, top-p, seeded RNG); `engine` (prefill + decode loop, `max_tokens`, stop token ids, per-token callback) | Sampler is deterministic with a seed, temperature 0 = argmax, tiny `top_p` = argmax; the engine runs on the tiny fixture model in CI; an ignored test generates text with a real Qwen3-0.6B |
 | **S1: Messages API, non-streaming** | `inference-server` (new) | Crate and `nerva-server` binary; IR types; the model's Jinja chat template (non-thinking); `POST /v1/messages` with `model`, `system`, `messages`, `max_tokens`, `temperature`, `top_p`, `stop_sequences`; Messages error format; unsupported fields return 400 | Adapter, IR and template tests pass; `curl` against a local Qwen3-0.6B returns a valid Messages response with the right `stop_reason` and `usage`; AGENTS.md and architecture.md updated for the new crate |
-| **S2: Messages streaming** | `inference-server` | `stream: true` over SSE (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`); incremental detokenization from the engine callback; cancel on client disconnect | Streamed text concatenates to the non-streamed result at temperature 0; the event sequence matches the Messages API |
-| **S3: Chat Completions** | `inference-server` | `POST /v1/chat/completions` adapter onto the same IR, non-streaming and streaming (`chat.completion.chunk`) | The same conversation through both endpoints yields identical tokens at temperature 0; field mapping tests pass |
+| **S1.5: IR endpoint** | `inference-server`, `harness-core` | `POST /nerva/v1/generate` with the IR as JSON (`ir` module: wire types, IR validation); `harness_core::provider::ServerProvider`, an HTTP client for it; `harness-core -> inference-server` replaces the planned `harness-core -> inference` edge | IR round-trip and validation tests pass; the endpoint and the Messages API give the same reply at temperature 0; `ServerProvider` generates against a server on the fixture model |
+| **S2: Messages streaming** | `inference-server` | `stream: true` over SSE (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`); incremental detokenization from the engine callback; cancel on client disconnect; the IR endpoint streams `StreamEvent`s the same way, for `harness-core` | Streamed text concatenates to the non-streamed result at temperature 0; the event sequence matches the Messages API |
+| **S3: Chat Completions** | `inference-server` | `POST /v1/chat/completions` adapter onto the same IR, non-streaming and streaming (`chat.completion.chunk`). | The same conversation through both endpoints yields identical tokens at temperature 0; field mapping tests pass |
 | **Later** | — | Tool use, thinking blocks, image content, `top_k`, multiple loaded models, authentication | Scheduled when there is a need |

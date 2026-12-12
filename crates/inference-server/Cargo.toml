@@ -1,6 +1,6 @@
 [package]
 name = "inference-server"
-description = "HTTP server exposing the Nerva inference engine through the Messages API."
+description = "HTTP server exposing the Nerva inference engine through the Messages API and an IR endpoint."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

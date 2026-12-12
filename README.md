@@ -8,9 +8,11 @@ sandbox, and the whole stack lives in one Rust workspace.
 
 > **Status: early.** The `inference` crate loads Qwen3 dense and LFM3 models from GGUF and
 > generates text with them on the CPU (see [docs/inference.md](docs/inference.md)).
-> `inference-server` serves it over the Messages API, non-streaming
-> ([docs/inference-server.md](docs/inference-server.md)). The other crates
-> are still empty.
+> `inference-server` serves it over the Messages API and over an endpoint that
+> takes and returns the internal representation (IR) as JSON, both
+> non-streaming ([docs/inference-server.md](docs/inference-server.md)).
+> `harness-core` calls models through that IR endpoint. The other crates are
+> still empty.
 
 ## Principles
 
@@ -24,24 +26,25 @@ sandbox, and the whole stack lives in one Rust workspace.
 
 | Crate | Path | Kind | Long-term responsibility |
 |---|---|---|---|
-| `harness-core` | `crates/harness-core` | lib | Agent runtime: providers, events, ReAct loop, planning, session store, tool runtime, context management |
+| `harness-core` | `crates/harness-core` | lib | Agent runtime: providers (models via `inference-server`), events, ReAct loop, planning, session store, tool runtime, context management |
 | `harness-plugin` | `crates/harness-plugin` | lib | Official plugins: plugin API, tool registration and discovery, plugin lifecycle |
 | `inference` | `crates/inference` | lib | Local LLM inference engine: model loading, tokenizer, chat template, attention, KV cache, dense/MoE execution, sampling, scheduling |
-| `inference-server` | `crates/inference-server` | lib + bin (`nerva-server`) | HTTP server for `inference`: Messages API (Chat Completions later) over a shared IR |
+| `inference-server` | `crates/inference-server` | lib + bin (`nerva-server`) | HTTP server for `inference`: Messages API (Chat Completions later) and the IR endpoint `harness-core` uses, over one shared IR |
 | `cli` | `crates/cli` | bin (`nerva`) | CLI/TUI client: interactive REPL, streaming output, session management, tool-call and plan visualization |
 | `agent-sandbox` | `crates/agent-sandbox` | lib | Tool and code execution runtime: command execution, process lifecycle, filesystem isolation, timeouts, resource limits |
 
-Intended dependency direction (not wired up yet):
+Dependency direction (`harness-core ──► inference-server ──► inference` is wired up;
+the other edges are added when code needs them):
 
 ```text
-cli ──► harness-plugin ──► harness-core ──► inference
+cli ──► harness-plugin ──► harness-core ──► inference-server ──► inference
  │                              ▲      └──► agent-sandbox
  └──────────────────────────────┘
 ```
 
 `inference` and `agent-sandbox` are leaf crates. They never depend on the harness crates.
-`inference-server` depends only on `inference`, and nothing depends on it.
-See [docs/architecture.md](docs/architecture.md) for details.
+`inference-server` depends only on `inference`. `harness-core` reaches models only
+through it, over HTTP. See [docs/architecture.md](docs/architecture.md) for details.
 
 ## Repository layout
 
@@ -57,7 +60,7 @@ nerva/
 │   ├── inference-server/
 │   ├── cli/
 │   └── agent-sandbox/
-├── docs/                   # architecture.md, inference.md, inference-server.md
+├── docs/                   # architecture.md, inference.md, inference-server.md, model-support.md
 ├── scripts/                # Python dev tooling, e.g. reference logits for tests
 ├── .devcontainer/          # GPU dev container (see .devcontainer/README.md)
 ├── .github/                # CI workflow and PR template
@@ -92,8 +95,8 @@ Generate text from a Qwen3 GGUF model, given the model's `tokenizer.json`
 cargo run --release -p inference --bin generate -- model.gguf tokenizer.json "The capital of France is"
 ```
 
-Serve a Qwen3 model over the Messages API (`POST /v1/messages`, non-streaming,
-text only) and call it. The model's `tokenizer.json` is read from next to the
+Serve a model over the Messages API (`POST /v1/messages`) and the IR endpoint
+(`POST /nerva/v1/generate`), both non-streaming and text only, and call it. The model's `tokenizer.json` is read from next to the
 GGUF file and the chat template from its metadata; `--tokenizer` and
 `--chat-template` point elsewhere, and `--help` lists all options:
 
@@ -103,6 +106,10 @@ cargo run --release -p inference-server -- model.gguf --name Qwen3-0.6B
 
 ```bash
 curl -s localhost:8080/v1/messages -H 'content-type: application/json' -d '{"model": "Qwen3-0.6B", "max_tokens": 128, "messages": [{"role": "user", "content": "Name three primes."}]}'
+```
+
+```bash
+curl -s localhost:8080/nerva/v1/generate -H 'content-type: application/json' -d '{"model": "Qwen3-0.6B", "max_tokens": 128, "messages": [{"role": "user", "content": "Name three primes."}]}'
 ```
 
 ## Build and check
@@ -125,12 +132,12 @@ real-model tests; see [CONTRIBUTING.md](CONTRIBUTING.md#python-scripts).
 ## Roadmap
 
 1. **Bootstrap** (done): workspace, tooling, docs, CI.
-2. **Sandbox and harness foundations**: command execution with timeouts in `agent-sandbox`; events, sessions and a minimal ReAct loop in `harness-core`.
+2. **Sandbox and harness foundations** (in progress): command execution with timeouts in `agent-sandbox`; events, sessions and a minimal ReAct loop in `harness-core`. The model provider is done: `harness-core` calls models through `inference-server`'s IR endpoint.
 3. **Plugins**: plugin API, tool registration and a first set of official tools in `harness-plugin`.
 4. **CLI/TUI**: interactive REPL with streaming output and tool-call/plan views in `cli`.
 5. **Inference, dense models** (in progress): model loading, tokenizer, attention, KV cache and sampling in `inference`. GGUF loading, a CPU forward pass that matches `transformers`, and the tokenizer are done.
 6. **Inference, MoE and scheduling**: expert execution and request scheduling.
-7. **Inference server** (in progress): Messages and Chat Completions HTTP APIs over a shared IR, in the `inference-server` crate. Non-streaming Messages API is done. See [docs/inference-server.md](docs/inference-server.md).
+7. **Inference server** (in progress): Messages and Chat Completions HTTP APIs, plus the IR endpoint the harness uses, over one shared IR, in the `inference-server` crate. Non-streaming Messages API and IR endpoint are done. See [docs/inference-server.md](docs/inference-server.md).
 
 The order may change as the project develops. Each step lands in small, reviewable PRs.
 

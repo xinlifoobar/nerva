@@ -248,8 +248,9 @@ One `nerva-server` process serves one model; `--name` sets the name it answers
 to. llama.cpp and vLLM also run one model per instance, and mistral.rs's
 multi-model mode is one engine per model. Serving several models at once is a
 router that starts, stops and forwards to such instances. It sits above
-`inference`, as a router mode of `inference-server` or as a `harness-core`
-provider.
+`inference`, as a router mode of `inference-server` or in `harness-core`,
+which already reaches every model through an `inference-server` endpoint
+(`ServerProvider`) and can hold one per model.
 
 ## Testing
 
