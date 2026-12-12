@@ -17,10 +17,12 @@ concurrency:
 
 jobs:
   review:
-    # Fork PRs get no secrets, so the review would only fail there.
+    # Fork PRs get no secrets, so the review would only fail there. Dependabot
+    # PRs only bump versions and run without Actions secrets, so skip them too.
     if: >-
       github.event.pull_request.draft == false &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
