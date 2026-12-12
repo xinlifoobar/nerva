@@ -1,0 +1,84 @@
+//! Server-sent events: runs a prepared generation on a blocking thread and
+//! streams it to the client, for every API that streams.
+
+use std::convert::Infallible;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::AppState;
+use crate::error::GenerateError;
+use crate::generate::Prepared;
+use inference::chat::StreamEvent;
+
+/// Events buffered between the generating thread and the client. Small: a
+/// slow client should slow generation down rather than pile up text.
+const BUFFER: usize = 16;
+
+/// One server-sent event before it is written out: its name and its JSON
+/// data. Kept as a value so the API adapters can be tested on it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SseEvent {
+    /// The `event:` field.
+    pub name: &'static str,
+    /// The `data:` field, as JSON.
+    pub data: Value,
+}
+
+impl SseEvent {
+    pub(crate) fn new(name: &'static str, data: Value) -> Self {
+        SseEvent { name, data }
+    }
+}
+
+/// Streams `prepared` as server-sent events: `first`, then whatever `render`
+/// makes of each [`StreamEvent`] and, if the engine fails after the stream
+/// started, of the error.
+///
+/// Generation runs on a blocking thread and sends events through a bounded
+/// channel. When the client disconnects, axum drops the response body and
+/// with it the receiver; the next send fails and generation is cancelled.
+pub(crate) fn respond<R>(
+    state: Arc<AppState>,
+    prepared: Prepared,
+    first: Vec<SseEvent>,
+    mut render: R,
+) -> Response
+where
+    R: FnMut(Result<StreamEvent, GenerateError>) -> Vec<SseEvent> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel(BUFFER);
+    tokio::task::spawn_blocking(move || {
+        if send(&tx, first).is_break() {
+            return;
+        }
+        let result = state
+            .generator
+            .run(prepared, |event| send(&tx, render(Ok(event))));
+        if let Err(e) = result {
+            // The stream ends here either way.
+            let _ = send(&tx, render(Err(e)));
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|event| (Ok::<_, Infallible>(event), rx))
+    });
+    Sse::new(stream).into_response()
+}
+
+/// Sends `events` in order; breaks once the client is gone.
+fn send(tx: &mpsc::Sender<Event>, events: Vec<SseEvent>) -> ControlFlow<()> {
+    for SseEvent { name, data } in events {
+        let event = Event::default().event(name).data(data.to_string());
+        if tx.blocking_send(event).is_err() {
+            return ControlFlow::Break(());
+        }
+    }
+    ControlFlow::Continue(())
+}

@@ -1,7 +1,8 @@
 //! HTTP server for the Nerva inference engine.
 //!
-//! Serves one loaded model, non-streaming and text only, through two
-//! endpoints over one internal representation (IR, [`inference::chat`]):
+//! Serves one loaded model, text only, whole or streamed as server-sent
+//! events, through two endpoints over one internal representation (IR,
+//! [`inference::chat`]):
 //!
 //! - `POST /v1/messages`, the Messages API, for outside clients;
 //! - `POST /nerva/v1/generate`, the IR itself as JSON ([`ir`]), for Nerva's
@@ -11,7 +12,7 @@
 //! then rendered with the model's own Jinja chat template
 //! ([`inference::ChatTemplate`]) and run by a [`Generator`], so every API
 //! shares the generation path. See `docs/inference-server.md` for the design
-//! and the milestones still to come (streaming, Chat Completions).
+//! and the milestones still to come (Chat Completions).
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -44,9 +45,10 @@ pub mod error;
 pub mod generate;
 pub mod ir;
 mod messages;
+mod sse;
 
 pub use error::GenerateError;
-pub use generate::Generator;
+pub use generate::{Generator, Prepared};
 
 /// What every request handler shares.
 pub struct AppState {

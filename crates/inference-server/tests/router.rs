@@ -11,8 +11,11 @@ use inference::{ChatTemplate, Message, Role, Tokenizer};
 use inference_server::{AppState, Generator, router};
 use serde_json::{Value, json};
 
+use axum::body::Body;
+use axum::http::Request;
 use common::{post_json, post_messages};
 use inference_server::ir;
+use tower::ServiceExt;
 
 const MODEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -70,11 +73,15 @@ fn tokenizer() -> Tokenizer {
     Tokenizer::from_bytes(json.to_string().as_bytes()).unwrap()
 }
 
-fn app(context_len: usize) -> Router {
+fn generator(context_len: usize) -> Generator {
     let model = inference::load_file(MODEL).unwrap();
+    Generator::new(model, Arc::new(tokenizer()), template(), context_len)
+}
+
+fn app(context_len: usize) -> Router {
     router(Arc::new(AppState {
         model_name: NAME.into(),
-        generator: Generator::new(model, Arc::new(tokenizer()), template(), context_len),
+        generator: generator(context_len),
     }))
 }
 
@@ -279,4 +286,212 @@ async fn ir_errors() {
     let (status, resp) = post_json(app(ctx), ir::PATH, ir_request(4).to_string()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
     assert_eq!(resp["error"]["type"], "invalid_request");
+}
+
+/// Sends `body` to `POST path` and returns the status and, for a stream, its
+/// server-sent events as (name, JSON data) pairs. A non-stream response comes
+/// back as one event named `json`.
+pub async fn post_sse(
+    app: Router,
+    path: &str,
+    body: impl Into<Body>,
+) -> (StatusCode, Vec<(String, Value)>) {
+    let req = Request::post(path)
+        .header("content-type", "application/json")
+        .body(body.into())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let is_stream = resp
+        .headers()
+        .get("content-type")
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    if !is_stream {
+        return (
+            status,
+            vec![("json".into(), serde_json::from_slice(&bytes).unwrap())],
+        );
+    }
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    let events = text
+        .split("\n\n")
+        .filter(|block| !block.trim().is_empty())
+        .map(|block| {
+            let mut name = String::new();
+            let mut data = String::new();
+            for line in block.lines() {
+                if let Some(v) = line.strip_prefix("event:") {
+                    name = v.trim_start().to_string();
+                } else if let Some(v) = line.strip_prefix("data:") {
+                    data.push_str(v.strip_prefix(' ').unwrap_or(v));
+                }
+            }
+            (name, serde_json::from_str(&data).unwrap())
+        })
+        .collect();
+    (status, events)
+}
+
+fn names(events: &[(String, Value)]) -> Vec<&str> {
+    events.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+/// The text of a Messages stream's `content_block_delta` events, joined.
+fn streamed_text(events: &[(String, Value)]) -> String {
+    events
+        .iter()
+        .filter(|(name, _)| name == "content_block_delta")
+        .map(|(_, data)| data["delta"]["text"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn streamed_message_matches_the_whole_one() {
+    let app = app(256);
+    let (_, whole) = post_messages(app.clone(), request(16).to_string()).await;
+    let mut req = request(16);
+    req["stream"] = json!(true);
+    let (status, events) = post_sse(app, "/v1/messages", req.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{events:?}");
+
+    // message_start, content_block_start, content_block_delta+,
+    // content_block_stop, message_delta, message_stop.
+    let names = names(&events);
+    let deltas = names.len() - 5;
+    assert!(deltas >= 1, "{names:?}");
+    let mut expected = vec!["message_start", "content_block_start"];
+    expected.extend(std::iter::repeat_n("content_block_delta", deltas));
+    expected.extend(["content_block_stop", "message_delta", "message_stop"]);
+    assert_eq!(names, expected);
+
+    assert_eq!(streamed_text(&events), text(&whole));
+    let start = &events[0].1["message"];
+    assert!(start["id"].as_str().unwrap().starts_with("msg_"));
+    assert_eq!(start["model"], NAME);
+    assert_eq!(
+        start["usage"]["input_tokens"],
+        whole["usage"]["input_tokens"]
+    );
+    let delta = &events[events.len() - 2].1;
+    assert_eq!(delta["delta"]["stop_reason"], whole["stop_reason"]);
+    assert_eq!(
+        delta["usage"]["output_tokens"],
+        whole["usage"]["output_tokens"]
+    );
+}
+
+#[tokio::test]
+async fn streamed_stop_sequence_is_never_sent() {
+    let app = app(256);
+    let (_, whole) = post_messages(app.clone(), request(16).to_string()).await;
+    // A stop sequence in the middle of the greedy reply: the characters
+    // before it are streamed, it and everything after it are not.
+    let reply: Vec<char> = text(&whole).chars().collect();
+    assert!(reply.len() >= 5, "greedy reply too short: {whole}");
+    let stop: String = reply[3..5].iter().collect();
+    let before = text(&whole)
+        .split(stop.as_str())
+        .next()
+        .unwrap()
+        .to_string();
+
+    let mut req = request(16);
+    req["stream"] = json!(true);
+    req["stop_sequences"] = json!([stop]);
+    let (status, events) = post_sse(app, "/v1/messages", req.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{events:?}");
+    assert_eq!(streamed_text(&events), before);
+    let delta = &events[events.len() - 2].1;
+    assert_eq!(delta["delta"]["stop_reason"], "stop_sequence");
+    assert_eq!(delta["delta"]["stop_sequence"], stop);
+}
+
+#[tokio::test]
+async fn stream_request_errors_are_plain_json() {
+    let mut req = request(4);
+    req["stream"] = json!(true);
+    req["model"] = json!("other");
+    let (status, events) = post_sse(app(256), "/v1/messages", req.to_string()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(events[0].0, "json");
+    assert_eq!(events[0].1["error"]["type"], "not_found_error");
+
+    // Too long for the context is found before the stream starts too.
+    let ctx = prompt_tokens() as usize + 3;
+    let mut req = request(4);
+    req["stream"] = json!(true);
+    let (status, events) = post_sse(app(ctx), "/v1/messages", req.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(events[0].1["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn ir_stream_matches_the_whole_reply() {
+    let app = app(256);
+    let (_, whole) = post_json(app.clone(), ir::PATH, ir_request(16).to_string()).await;
+    let mut req = ir_request(16);
+    req["stream"] = json!(true);
+    let (status, events) = post_sse(app, ir::PATH, req.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{events:?}");
+
+    let events: Vec<ir::StreamEventJson> = events
+        .into_iter()
+        .map(|(name, data)| {
+            let event: ir::StreamEventJson = serde_json::from_value(data).unwrap();
+            assert_eq!(name, event.name());
+            event
+        })
+        .collect();
+    let (last, deltas) = events.split_last().unwrap();
+    let text: String = deltas
+        .iter()
+        .map(|e| match e {
+            ir::StreamEventJson::TextDelta { text } => text.as_str(),
+            other => panic!("expected a text delta, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(text, whole["message"]["content"].as_str().unwrap());
+    match last {
+        ir::StreamEventJson::Stop { stop_reason, usage } => {
+            assert_eq!(
+                serde_json::to_value(stop_reason).unwrap(),
+                whole["stop_reason"]
+            );
+            assert_eq!(serde_json::to_value(usage).unwrap(), whole["usage"]);
+        }
+        other => panic!("expected stop, got {other:?}"),
+    }
+}
+
+#[test]
+fn breaking_emit_cancels_generation() {
+    let generator = generator(256);
+    let req = inference::chat::GenerateRequest {
+        messages: vec![Message {
+            role: Role::User,
+            content: "Hi".into(),
+        }],
+        max_tokens: 16,
+        sampling: inference::chat::SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+        },
+        stop: vec![],
+    };
+    let mut events = Vec::new();
+    generator
+        .run(generator.prepare(&req).unwrap(), |event| {
+            events.push(event);
+            std::ops::ControlFlow::Break(())
+        })
+        .unwrap();
+    // One delta, then nothing: no Stop event after a cancellation.
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(
+        events[0],
+        inference::chat::StreamEvent::TextDelta(_)
+    ));
 }

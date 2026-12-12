@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use inference::{ChatTemplate, Engine, GenerateParams, Model, Sampler, Tokenizer};
 
 use crate::error::GenerateError;
-use inference::chat::{GenerateRequest, GenerateResponse, Message, Role, StopReason, Usage};
+use inference::chat::{
+    GenerateRequest, GenerateResponse, Message, Role, StopReason, StreamEvent, Usage,
+};
 
 /// Tokens that end a reply or document, by name. The model's own EOS token
 /// is added to these; see [`Generator::new`].
@@ -63,6 +65,38 @@ impl Generator {
     /// is generating and while this one runs, so call it off the async
     /// runtime.
     pub fn generate(&self, req: &GenerateRequest) -> Result<GenerateResponse, GenerateError> {
+        let prepared = self.prepare(req)?;
+        let mut content = String::new();
+        let mut end = None;
+        self.run(prepared, |event| {
+            match event {
+                StreamEvent::TextDelta(text) => content.push_str(&text),
+                StreamEvent::Stop { reason, usage } => end = Some((reason, usage)),
+            }
+            ControlFlow::Continue(())
+        })?;
+        // `run` always ends with a `Stop` event unless `emit` breaks, and
+        // this `emit` never does.
+        let Some((stop_reason, usage)) = end else {
+            unreachable!("generation ended without a Stop event");
+        };
+        Ok(GenerateResponse {
+            message: Message {
+                role: Role::Assistant,
+                content,
+            },
+            stop_reason,
+            usage,
+        })
+    }
+
+    /// Checks `req` against the model and builds everything generation needs,
+    /// without touching the engine.
+    ///
+    /// Kept apart from [`run`](Self::run) so that a streaming response can
+    /// still turn a bad request into an HTTP error before its event stream
+    /// starts.
+    pub fn prepare(&self, req: &GenerateRequest) -> Result<Prepared, GenerateError> {
         let prompt = self
             .template
             .render(&req.messages)
@@ -80,14 +114,44 @@ impl Generator {
         }
 
         let seed = self.next_seed.fetch_add(1, Ordering::Relaxed);
-        let mut sampler = Sampler::new(req.sampling.temperature, req.sampling.top_p, seed)?;
-        let params = GenerateParams {
-            max_tokens,
-            stop_tokens: self.stop_tokens.clone(),
-        };
+        let sampler = Sampler::new(req.sampling.temperature, req.sampling.top_p, seed)?;
+        Ok(Prepared {
+            prompt,
+            prompt_tokens,
+            params: GenerateParams {
+                max_tokens,
+                stop_tokens: self.stop_tokens.clone(),
+            },
+            sampler,
+            stop: req.stop.clone(),
+        })
+    }
 
+    /// Generates the reply `prepared` describes, passing it to `emit` as
+    /// [`StreamEvent::TextDelta`]s and a final [`StreamEvent::Stop`].
+    ///
+    /// Text that could be the start of a stop sequence is held back until it
+    /// is known not to be, so no part of a stop sequence is ever emitted. If
+    /// `emit` returns [`ControlFlow::Break`], for example because the client
+    /// went away, generation is cancelled and no `Stop` is sent. Blocks like
+    /// [`generate`](Self::generate).
+    pub fn run(
+        &self,
+        prepared: Prepared,
+        mut emit: impl FnMut(StreamEvent) -> ControlFlow<()>,
+    ) -> Result<(), GenerateError> {
+        let Prepared {
+            prompt,
+            params,
+            mut sampler,
+            stop,
+            ..
+        } = prepared;
         let mut text = String::new();
+        // `text[..sent]` has been emitted.
+        let mut sent = 0;
         let mut matched: Option<(usize, &str)> = None;
+        let mut cancelled = false;
         // A panic in an earlier request poisons the lock, but the engine
         // starts every generation from an empty cache, so its state is
         // still usable.
@@ -95,7 +159,19 @@ impl Generator {
         let out = engine.generate(&prompt, &params, &mut sampler, |piece| {
             let searched = text.len();
             text.push_str(piece);
-            matched = find_stop(&text, searched, &req.stop);
+            matched = find_stop(&text, searched, &stop);
+            let limit = match matched {
+                Some((at, _)) => at,
+                None => emit_limit(&text, &stop),
+            };
+            if limit > sent {
+                let delta = text[sent..limit].to_string();
+                sent = limit;
+                if emit(StreamEvent::TextDelta(delta)).is_break() {
+                    cancelled = true;
+                    return ControlFlow::Break(());
+                }
+            }
             if matched.is_some() {
                 ControlFlow::Break(())
             } else {
@@ -103,41 +179,81 @@ impl Generator {
             }
         })?;
         drop(engine);
+        if cancelled {
+            return Ok(());
+        }
 
         // A stop sequence can also match in the text flushed after the
         // engine stopped for another reason; the text is cut either way.
-        let stop_reason = match matched {
-            Some((at, stop)) => {
-                text.truncate(at);
-                StopReason::StopSequence(stop.to_string())
-            }
-            None => match out.stop {
-                inference::StopReason::StopToken(_) => StopReason::EndTurn,
-                // The context check above leaves room for max_tokens, so a
-                // full context only happens at max_tokens too.
-                inference::StopReason::MaxTokens | inference::StopReason::ContextFull => {
-                    StopReason::MaxTokens
-                }
-                // Only a stop-sequence match breaks out of the callback.
-                inference::StopReason::Cancelled => StopReason::EndTurn,
-            },
+        let (end, reason) = match matched {
+            Some((at, stop)) => (at, StopReason::StopSequence(stop.to_string())),
+            None => (
+                text.len(),
+                match out.stop {
+                    inference::StopReason::StopToken(_) => StopReason::EndTurn,
+                    // The context check in `prepare` leaves room for
+                    // max_tokens, so a full context only happens at
+                    // max_tokens too.
+                    inference::StopReason::MaxTokens | inference::StopReason::ContextFull => {
+                        StopReason::MaxTokens
+                    }
+                    // The callback breaks only on a stop-sequence match,
+                    // handled above, or on cancellation, which returned.
+                    inference::StopReason::Cancelled => StopReason::EndTurn,
+                },
+            ),
         };
-        Ok(GenerateResponse {
-            message: Message {
-                role: Role::Assistant,
-                content: text,
-            },
-            stop_reason,
+        // Text held back because it might have started a stop sequence.
+        if end > sent && emit(StreamEvent::TextDelta(text[sent..end].to_string())).is_break() {
+            return Ok(());
+        }
+        // The stream is over either way, so a Break here changes nothing.
+        let _ = emit(StreamEvent::Stop {
+            reason,
             usage: Usage {
                 input_tokens: count(out.prompt_tokens),
                 output_tokens: count(out.tokens.len()),
             },
-        })
+        });
+        Ok(())
+    }
+}
+
+/// A request checked by [`Generator::prepare`], ready for
+/// [`Generator::run`].
+#[derive(Debug)]
+pub struct Prepared {
+    prompt: String,
+    prompt_tokens: usize,
+    params: GenerateParams,
+    sampler: Sampler,
+    stop: Vec<String>,
+}
+
+impl Prepared {
+    /// Tokens in the rendered prompt: the reply's `input_tokens`.
+    pub fn prompt_tokens(&self) -> u32 {
+        count(self.prompt_tokens)
     }
 }
 
 fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// How much of `text` can be emitted: all of it, except the longest suffix
+/// that is the start of one of `stops` and could still grow into a match.
+fn emit_limit(text: &str, stops: &[String]) -> usize {
+    let longest = stops.iter().map(String::len).max().unwrap_or(0);
+    // Only a proper prefix can still grow; a whole stop sequence would
+    // already have matched.
+    let max_suffix = longest.saturating_sub(1).min(text.len());
+    (1..=max_suffix)
+        .rev()
+        .map(|k| text.len() - k)
+        .filter(|&at| text.is_char_boundary(at))
+        .find(|&at| stops.iter().any(|s| s.starts_with(&text[at..])))
+        .unwrap_or(text.len())
 }
 
 /// The earliest match of any of `stops` in `text`, as its byte offset and
@@ -192,6 +308,28 @@ mod tests {
     fn already_searched_text_is_skipped() {
         let s = stops(&["a"]);
         assert_eq!(find_stop("a bc", 2, &s), None);
+    }
+
+    #[test]
+    fn emit_limit_holds_back_only_possible_stop_starts() {
+        assert_eq!(emit_limit("hello", &[]), 5);
+        let s = stops(&["END", "\n\n"]);
+        assert_eq!(emit_limit("hello", &s), 5);
+        assert_eq!(emit_limit("helloE", &s), 5);
+        assert_eq!(emit_limit("helloEN", &s), 5);
+        assert_eq!(emit_limit("helloNE", &s), 6);
+        assert_eq!(emit_limit("helloEX", &s), 7);
+        assert_eq!(emit_limit("hi\n", &s), 2);
+        assert_eq!(emit_limit("", &s), 0);
+    }
+
+    #[test]
+    fn emit_limit_respects_char_boundaries() {
+        // "éa" starts with the two bytes of `é`; text ending in `é` holds
+        // it back whole, never half of it.
+        let s = stops(&["éa"]);
+        assert_eq!(emit_limit("xé", &s), 1);
+        assert_eq!(emit_limit("xéb", &s), 4);
     }
 
     #[test]

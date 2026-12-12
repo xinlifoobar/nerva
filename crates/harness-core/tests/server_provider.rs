@@ -79,3 +79,28 @@ async fn unreachable_server_is_an_http_error() {
         Err(ProviderError::Http(_))
     ));
 }
+
+#[tokio::test]
+async fn streams_the_same_reply() {
+    let provider = ServerProvider::new(&serve().await, NAME);
+    let whole = provider.generate(&request(16)).await.unwrap();
+    let mut pieces = Vec::new();
+    let streamed = provider
+        .generate_stream(&request(16), |t| pieces.push(t.to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(streamed, whole);
+    assert!(!pieces.is_empty());
+    assert_eq!(pieces.concat(), whole.message.content);
+}
+
+#[tokio::test]
+async fn stream_refusals_are_server_errors() {
+    let wrong = ServerProvider::new(&serve().await, "other");
+    match wrong.generate_stream(&request(4), |_| {}).await {
+        Err(ProviderError::Server { status, kind, .. }) => {
+            assert_eq!((status, kind), (404, ErrorKind::NotFound));
+        }
+        other => panic!("expected a 404, got {other:?}"),
+    }
+}
