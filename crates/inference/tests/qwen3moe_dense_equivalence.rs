@@ -158,14 +158,18 @@ fn ffn() -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     )
 }
 
-fn dense() -> Qwen3 {
+fn dense_source() -> Source {
     let mut s = shared("qwen3");
     s.meta("qwen3.feed_forward_length", Value::U32(FF as u32));
     let (gate, up, down) = ffn();
     s.put("blk.0.ffn_gate.weight", &[FF, HIDDEN], &gate)
         .put("blk.0.ffn_up.weight", &[FF, HIDDEN], &up)
         .put("blk.0.ffn_down.weight", &[HIDDEN, FF], &down);
-    Qwen3::from_source(&s).unwrap()
+    s
+}
+
+fn dense() -> Qwen3 {
+    Qwen3::from_source(&dense_source()).unwrap()
 }
 
 /// A MoE source whose first `used` experts hold the dense feed-forward
@@ -337,4 +341,46 @@ fn a_model_without_a_trace_records_nothing() {
     assert_eq!(trace.total(), 0);
     logits(&traced);
     assert!(trace.total() > 0);
+}
+
+/// `load_traced` picks the architecture the way `load` does, and attaches a
+/// trace sized from that architecture's own configuration.
+#[test]
+fn load_traced_attaches_a_trace_to_the_model_it_picked() {
+    const USED: usize = 2;
+    let (model, trace) = inference::load_traced(&moe_source(USED), true).unwrap();
+    assert_eq!(model.info().architecture, "qwen3moe");
+
+    let mut cache = model.new_cache(16);
+    model.forward(&TOKENS, &mut cache).unwrap();
+
+    assert_eq!(trace.total() as usize, TOKENS.len() * USED);
+    let mut detail = Vec::new();
+    trace.write_detail(&mut detail).unwrap();
+    let detail = std::str::from_utf8(&detail).unwrap();
+    assert_eq!(detail.lines().count(), TOKENS.len());
+}
+
+/// Without detail the counts are still kept, which is what `--route-counts`
+/// alone asks for: they do not grow with the run.
+#[test]
+fn load_traced_without_detail_counts_but_keeps_no_records() {
+    let (model, trace) = inference::load_traced(&moe_source(2), false).unwrap();
+    let mut cache = model.new_cache(16);
+    model.forward(&TOKENS, &mut cache).unwrap();
+
+    assert!(trace.total() > 0);
+    let mut detail = Vec::new();
+    trace.write_detail(&mut detail).unwrap();
+    assert!(detail.is_empty(), "no detail was asked for");
+}
+
+/// An architecture that does not route is refused by name, rather than
+/// loaded and left recording nothing.
+#[test]
+fn load_traced_refuses_an_architecture_that_does_not_route() {
+    assert!(matches!(
+        inference::load_traced(&dense_source(), false),
+        Err(Error::UnsupportedArchitecture(arch)) if arch == "qwen3"
+    ));
 }

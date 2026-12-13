@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use inference::{Engine, GenerateParams, Model, Qwen3Moe, RouteTrace, Sampler, Tokenizer};
+use inference::{Engine, GenerateParams, Model, RouteTrace, Sampler, Tokenizer};
 
 const USAGE: &str = "\
 usage: generate <model.gguf> <tokenizer.json> <prompt> [options]
@@ -104,24 +104,17 @@ type Loaded = (Arc<dyn Model>, Option<Arc<RouteTrace>>);
 /// The model to run, and the trace attached to it if either routing option
 /// was given.
 ///
-/// A trace is attached to the model, so a traced run loads the MoE
-/// architecture itself rather than going through [`inference::load_file`],
-/// which would only give `Arc<dyn Model>`. A file of some other
-/// architecture therefore fails here, naming it, instead of generating with
-/// the routing options silently doing nothing.
+/// Which architectures can be traced is [`inference::load_traced_file`]'s
+/// business, not this binary's; a file that cannot be fails there, naming
+/// its architecture, instead of generating with the routing options silently
+/// doing nothing. Detail is kept only for `--route-trace`, since the counts
+/// alone answer `--route-counts` and do not grow with the run.
 fn load_model(a: &Args) -> Result<Loaded, Box<dyn Error>> {
     if a.route_counts.is_none() && a.route_trace.is_none() {
         return Ok((inference::load_file(&a.model)?, None));
     }
-    let model = Qwen3Moe::load(&a.model)?;
-    let c = model.config();
-    let mut trace = RouteTrace::new(c.n_layers, c.n_experts);
-    if a.route_trace.is_some() {
-        trace = trace.with_detail();
-    }
-    let trace = Arc::new(trace);
-    let model = model.with_route_trace(trace.clone());
-    Ok((Arc::new(model), Some(trace)))
+    let (model, trace) = inference::load_traced_file(&a.model, a.route_trace.is_some())?;
+    Ok((model, Some(trace)))
 }
 
 /// A routing output file: where it goes, and what to write it with.

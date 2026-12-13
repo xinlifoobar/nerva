@@ -12,7 +12,7 @@ pub mod qwen3moe;
 mod registry;
 mod scratch;
 
-pub use registry::{load, load_file};
+pub use registry::{load, load_file, load_traced, load_traced_file};
 pub use scratch::Scratch;
 
 use std::path::Path;

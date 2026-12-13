@@ -63,6 +63,13 @@ struct Detail {
 impl RouteTrace {
     /// Counts for a model with these many layers and experts per layer.
     ///
+    /// Assumes every layer has the same number of experts, and every token
+    /// the same number of chosen ones: the counts are one rectangle and
+    /// [`write_counts`](RouteTrace::write_counts) lays it out row by row, and
+    /// the detail stores `k` once for every record. An architecture that
+    /// varies either per layer — shared experts, or layers that are not all
+    /// MoE — needs this type widened before it can be traced.
+    ///
     /// # Panics
     ///
     /// If either size is zero. A model's own sizes never are, because
