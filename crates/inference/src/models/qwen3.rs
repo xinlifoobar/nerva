@@ -1,10 +1,7 @@
 //! Qwen3 dense models: hyperparameters and forward pass.
 
-use std::path::Path;
-
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::Result;
-use crate::gguf::GgufFile;
 use crate::layers::{self, Ffn, Matrix, add, matvec, matvecs};
 use crate::models::meta::{Meta, check_grouping};
 use crate::models::{Model, ModelInfo, Scratch};
@@ -87,13 +84,14 @@ pub struct Qwen3 {
 }
 
 impl Qwen3 {
-    /// Loads a Qwen3 GGUF file.
-    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_source(&GgufFile::open(path)?)
+    /// The model's hyperparameters.
+    pub fn config(&self) -> &Qwen3Config {
+        &self.config
     }
+}
 
-    /// Loads a Qwen3 model from any source of metadata and weights.
-    pub fn from_source(src: &impl ModelSource) -> Result<Self> {
+impl Model for Qwen3 {
+    fn from_source(src: &impl ModelSource) -> Result<Self> {
         let config = Qwen3Config::from_source(src)?;
         let c = &config;
         let h = c.hidden_size;
@@ -142,13 +140,6 @@ impl Qwen3 {
         })
     }
 
-    /// The model's hyperparameters.
-    pub fn config(&self) -> &Qwen3Config {
-        &self.config
-    }
-}
-
-impl Model for Qwen3 {
     fn info(&self) -> &ModelInfo {
         &self.info
     }
