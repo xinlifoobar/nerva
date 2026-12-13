@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::Result;
-use crate::layers::{self, add, matvec, matvecs};
+use crate::layers::{self, add, matvec};
 use crate::load::{self, Matrix};
+use crate::models::attn::{Attn, AttnConfig};
 use crate::models::meta::{Meta, check_grouping};
 use crate::models::{Model, ModelInfo, Scratch};
 use crate::moe::{MoeFfn, RouteTrace};
@@ -72,13 +73,7 @@ impl Qwen3MoeConfig {
 
 #[derive(Debug)]
 struct Layer {
-    attn_norm: Vec<f32>,
-    q: Matrix,
-    k: Matrix,
-    v: Matrix,
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
-    o: Matrix,
+    attn: Attn,
     ffn_norm: Vec<f32>,
     ffn: MoeFfn,
 }
@@ -119,21 +114,20 @@ impl Model for Qwen3Moe {
         let config = Qwen3MoeConfig::from_source(src)?;
         let c = &config;
         let h = c.hidden_size;
-        let q_dim = c.n_heads * c.head_dim;
-        let kv_dim = c.n_kv_heads * c.head_dim;
+        let attn = AttnConfig {
+            hidden_size: h,
+            n_heads: c.n_heads,
+            n_kv_heads: c.n_kv_heads,
+            head_dim: c.head_dim,
+            rope_theta: c.rope_theta,
+            rms_norm_eps: c.rms_norm_eps,
+        };
 
         let layers = (0..c.n_layers)
             .map(|i| {
-                let n = |s: &str| load::blk(i, s);
                 Ok(Layer {
-                    attn_norm: load::vector(src, &n("attn_norm"), h)?,
-                    q: load::matrix(src, &n("attn_q"), q_dim, h)?,
-                    k: load::matrix(src, &n("attn_k"), kv_dim, h)?,
-                    v: load::matrix(src, &n("attn_v"), kv_dim, h)?,
-                    q_norm: load::vector(src, &n("attn_q_norm"), c.head_dim)?,
-                    k_norm: load::vector(src, &n("attn_k_norm"), c.head_dim)?,
-                    o: load::matrix(src, &n("attn_output"), h, q_dim)?,
-                    ffn_norm: load::vector(src, &n("ffn_norm"), h)?,
+                    attn: Attn::load(src, i, attn)?,
+                    ffn_norm: load::vector(src, &load::blk(i, "ffn_norm"), h)?,
                     ffn: MoeFfn::load(src, i, h, c.n_experts, c.n_experts_used, c.expert_ff_size)?,
                 })
             })
@@ -201,38 +195,7 @@ impl Model for Qwen3Moe {
         layers::embed(&self.embd, token, &mut s.x);
 
         for (l, layer) in self.layers.iter().enumerate() {
-            // Attention block, the same as the dense model's.
-            cpu::rms_norm(&s.x, &layer.attn_norm, eps, &mut s.xn);
-            matvecs(
-                &s.xn,
-                [
-                    (&layer.q, &mut s.attn.q),
-                    (&layer.k, &mut s.attn.k),
-                    (&layer.v, &mut s.attn.v),
-                ],
-            );
-            let hd = c.head_dim;
-            layers::qk_norm_rope(
-                &mut s.attn.q,
-                hd,
-                &layer.q_norm,
-                eps,
-                pos,
-                c.rope_theta,
-                None,
-            );
-            layers::qk_norm_rope(
-                &mut s.attn.k,
-                hd,
-                &layer.k_norm,
-                eps,
-                pos,
-                c.rope_theta,
-                None,
-            );
-            layers::attend(cache, l, pos, 0, c.n_kv_heads, hd, &mut s.attn);
-            matvec(&layer.o, &s.attn.heads, &mut s.out);
-            add(&mut s.x, &s.out);
+            layer.attn.forward(l, pos, cache, s);
 
             // Feed-forward block: router and experts.
             cpu::rms_norm(&s.x, &layer.ffn_norm, eps, &mut s.xn);
