@@ -48,6 +48,26 @@ fn eos_token(src: &impl ModelSource) -> Option<u32> {
 /// A loaded model of any architecture, used through `Arc<dyn Model>` so that
 /// callers pick the architecture at run time from the file.
 pub trait Model: Send + Sync {
+    /// Loads this architecture from any source of metadata and weights.
+    ///
+    /// `where Self: Sized` keeps `Model` usable as `Arc<dyn Model>`: a
+    /// constructor, and a method generic over the source, stay off the
+    /// vtable. [`load`] is still the registry, because it has to pick the
+    /// architecture before it knows the type.
+    fn from_source(src: &impl ModelSource) -> Result<Self>
+    where
+        Self: Sized;
+
+    /// Loads this architecture from a GGUF file.
+    ///
+    /// Provided: every architecture opens the file the same way.
+    fn load(path: impl AsRef<Path>) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        Self::from_source(&GgufFile::open(path)?)
+    }
+
     /// Architecture name, vocabulary size, context length and EOS token.
     fn info(&self) -> &ModelInfo;
 

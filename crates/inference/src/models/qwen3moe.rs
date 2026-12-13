@@ -3,11 +3,8 @@
 //! The layers are Qwen3's, with the feed-forward block replaced by a router
 //! and experts ([`crate::moe`]). Every layer is an MoE layer.
 
-use std::path::Path;
-
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::Result;
-use crate::gguf::GgufFile;
 use crate::layers::{self, Matrix, add, matvec, matvecs};
 use crate::models::meta::{Meta, check_grouping};
 use crate::models::{Model, ModelInfo, Scratch};
@@ -96,13 +93,14 @@ pub struct Qwen3Moe {
 }
 
 impl Qwen3Moe {
-    /// Loads a Qwen3 MoE GGUF file.
-    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_source(&GgufFile::open(path)?)
+    /// The model's hyperparameters.
+    pub fn config(&self) -> &Qwen3MoeConfig {
+        &self.config
     }
+}
 
-    /// Loads a Qwen3 MoE model from any source of metadata and weights.
-    pub fn from_source(src: &impl ModelSource) -> Result<Self> {
+impl Model for Qwen3Moe {
+    fn from_source(src: &impl ModelSource) -> Result<Self> {
         let config = Qwen3MoeConfig::from_source(src)?;
         let c = &config;
         let h = c.hidden_size;
@@ -151,13 +149,6 @@ impl Qwen3Moe {
         })
     }
 
-    /// The model's hyperparameters.
-    pub fn config(&self) -> &Qwen3MoeConfig {
-        &self.config
-    }
-}
-
-impl Model for Qwen3Moe {
     fn info(&self) -> &ModelInfo {
         &self.info
     }
