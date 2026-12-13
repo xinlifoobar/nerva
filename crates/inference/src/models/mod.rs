@@ -4,6 +4,7 @@
 pub mod lfm3;
 pub(crate) mod meta;
 pub mod qwen3;
+pub mod qwen3moe;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -11,10 +12,12 @@ use std::sync::Arc;
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::{Error, Result};
 use crate::gguf::GgufFile;
+use crate::moe::MoeScratch;
 use crate::weights::ModelSource;
 
 use lfm3::Lfm3;
 use qwen3::Qwen3;
+use qwen3moe::Qwen3Moe;
 
 /// What callers need to know about a loaded model, whatever its architecture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +142,9 @@ pub struct Scratch {
     /// A short convolution's output, one value per channel; empty unless the
     /// architecture has convolution layers.
     pub(crate) conv: Vec<f32>,
+    /// Router scores and the chosen experts' branches; `None` unless the
+    /// architecture has MoE layers.
+    pub(crate) moe: Option<MoeScratch>,
 }
 
 impl Scratch {
@@ -169,6 +175,7 @@ impl Scratch {
             head_gate: Vec::new(),
             bcx: Vec::new(),
             conv: Vec::new(),
+            moe: None,
         }
     }
 
@@ -184,6 +191,24 @@ impl Scratch {
         self.conv = vec![0.0; channels];
         self
     }
+
+    /// Adds room for a Mixture-of-Experts feed-forward block: the router's
+    /// scores, and the branches of the experts one token runs.
+    pub fn with_moe(
+        mut self,
+        hidden_size: usize,
+        n_experts: usize,
+        n_experts_used: usize,
+        expert_ff_size: usize,
+    ) -> Self {
+        self.moe = Some(MoeScratch::new(
+            hidden_size,
+            n_experts,
+            n_experts_used,
+            expert_ff_size,
+        ));
+        self
+    }
 }
 
 /// Loads a model from any source, choosing the architecture from
@@ -195,6 +220,7 @@ pub fn load(src: &impl ModelSource) -> Result<Arc<dyn Model>> {
     let arch: &str = src.require("general.architecture")?;
     match arch {
         "qwen3" => Ok(Arc::new(Qwen3::from_source(src)?)),
+        "qwen3moe" => Ok(Arc::new(Qwen3Moe::from_source(src)?)),
         "lfm3" => Ok(Arc::new(Lfm3::from_source(src)?)),
         _ => Err(Error::UnsupportedArchitecture(arch.into())),
     }

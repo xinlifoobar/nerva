@@ -2,7 +2,8 @@
 //!
 //! Runs models on the CPU, with weights in `F32`, `F16`, `BF16`, `Q8_0` or
 //! `Q4_0`. Every architecture implements the [`Model`] trait: Qwen3 dense
-//! models ([`Qwen3`]) and LFM3 ([`Lfm3`]). [`load`] reads a model
+//! models ([`Qwen3`]), Qwen3 Mixture-of-Experts models ([`Qwen3Moe`])
+//! and LFM3 ([`Lfm3`]). [`load`] reads a model
 //! from any [`ModelSource`] and picks the architecture from its metadata;
 //! GGUF files ([`gguf::GgufFile`]) are the one source today, and
 //! [`load_file`] opens one directly. A model keeps per-sequence state in a
@@ -42,6 +43,7 @@ pub mod error;
 pub mod gguf;
 mod layers;
 pub mod models;
+mod moe;
 pub mod ops;
 pub mod sampler;
 pub mod tokenizer;
@@ -54,6 +56,7 @@ pub use engine::{Engine, GenerateParams, Generation, StopReason};
 pub use error::{Error, Result};
 pub use models::lfm3::{LayerKind, Lfm3, Lfm3Config};
 pub use models::qwen3::{Qwen3, Qwen3Config};
+pub use models::qwen3moe::{Qwen3Moe, Qwen3MoeConfig};
 pub use models::{Model, ModelInfo, Scratch, load, load_file};
 pub use sampler::Sampler;
 pub use tokenizer::Tokenizer;
