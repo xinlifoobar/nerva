@@ -4,7 +4,6 @@
 //! pass works in are in [`scratch`], and the registry that picks an
 //! architecture from a file's metadata is in [`registry`].
 
-pub(crate) mod attn;
 pub mod lfm3;
 pub(crate) mod meta;
 pub mod qwen3;

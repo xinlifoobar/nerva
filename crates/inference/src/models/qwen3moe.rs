@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::Result;
-use crate::layers::{self, add, matvec};
+use crate::layers::{self, Attn, AttnConfig, add, matvec};
 use crate::load::{self, Matrix};
-use crate::models::attn::{Attn, AttnConfig};
 use crate::models::meta::{Meta, check_grouping};
 use crate::models::{Model, ModelInfo, Scratch};
 use crate::moe::MoeFfn;
@@ -74,6 +73,7 @@ impl Qwen3MoeConfig {
 
 #[derive(Debug)]
 struct Layer {
+    attn_norm: Vec<f32>,
     attn: Attn,
     ffn_norm: Vec<f32>,
     ffn: MoeFfn,
@@ -127,6 +127,7 @@ impl Model for Qwen3Moe {
         let layers = (0..c.n_layers)
             .map(|i| {
                 Ok(Layer {
+                    attn_norm: load::vector(src, &load::blk(i, "attn_norm"), h)?,
                     attn: Attn::load(src, i, attn)?,
                     ffn_norm: load::vector(src, &load::blk(i, "ffn_norm"), h)?,
                     ffn: MoeFfn::load(src, i, h, c.n_experts, c.n_experts_used, c.expert_ff_size)?,
@@ -196,7 +197,12 @@ impl Model for Qwen3Moe {
         layers::embed(&self.embd, token, &mut s.x);
 
         for (l, layer) in self.layers.iter().enumerate() {
-            layer.attn.forward(l, pos, cache, s);
+            // Attention block.
+            cpu::rms_norm(&s.x, &layer.attn_norm, eps, &mut s.xn);
+            layer
+                .attn
+                .forward(l, pos, cache, &s.xn, &mut s.attn, &mut s.out);
+            add(&mut s.x, &s.out);
 
             // Feed-forward block: router and experts.
             cpu::rms_norm(&s.x, &layer.ffn_norm, eps, &mut s.xn);

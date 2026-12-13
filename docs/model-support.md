@@ -132,9 +132,8 @@ pub fn load_file(path: impl AsRef<Path>) -> Result<Arc<dyn Model>>;
 | `models::meta` | `Meta`, the metadata reader shared by architectures: key prefixing and the checks every config repeats |
 | `models::qwen3` | `Qwen3Config` and `Qwen3`, today's `config` and `model` modules |
 | `models::qwen3moe` | `Qwen3MoeConfig` and `Qwen3Moe`: Qwen3's layers with `moe::MoeFfn` in place of the feed-forward |
-| `models::attn` | `Attn`, the attention block the two Qwen3 models share, residual add included |
 | `models::lfm3` | `Lfm3Config` and `Lfm3`; a layer's mixer is `enum Mixer { Attention, ShortConv }` |
-| `layers` | Blocks the architectures call: attention (QK norm, NEOX RoPE with frequency factors, optional per-head output gate, optional window), SwiGLU, short conv, norm helpers |
+| `layers` | Blocks the architectures call: `Attn` (QK norm, NEOX RoPE, attention over the cache, output projection), `Ffn` (SwiGLU), short conv, per-head output gate, norm helpers. A block takes a normed input and writes an output; the residual stream stays the model's |
 | `load` | Names and shapes: reading a weight the model asks for out of a `ModelSource` |
 | `cache` | `Cache` and `LayerCacheSpec`. Replaces `kv_cache` |
 
@@ -146,7 +145,7 @@ the loop matches, not a `dyn Layer`; mistral.rs and candle both landed there.
 Two architectures share a block only where they are the same block. Qwen3-MoE
 is Qwen3 with its feed-forward replaced, and llama.cpp writes that as a second
 file with the attention copied; here the two loops instead call one
-`models::attn::Attn`, because every line of them but the feed-forward was
+`layers::Attn`, because every line of them but the feed-forward was
 identical. LFM3 keeps its own attention: it gates each head, attends over a
 window, and rotates with frequency factors, so there is nothing to share yet.
 

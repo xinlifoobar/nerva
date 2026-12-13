@@ -302,10 +302,9 @@ and a test builds a model from an in-memory source to keep it that way.
 | `models::meta` | `Meta`: a model's metadata under its architecture's key prefix, with the checks every architecture repeats (non-zero sizes, an even head size equal for keys and values, head counts that group, vocabulary size from `token_embd.weight`) |
 | `models::qwen3` | `Qwen3Config` (hyperparameters, read from any `ModelSource`) and `Qwen3`, the Qwen3 dense forward pass |
 | `models::qwen3moe` | `Qwen3MoeConfig` and `Qwen3Moe`: Qwen3's layers with `moe::MoeFfn` in place of the dense feed-forward, and an optional `RouteTrace` |
-| `models::attn` | `Attn`: the attention block the two Qwen3 models share, from the input norm through the residual add |
 | `models::lfm3` | `Lfm3Config` and `Lfm3`, the LFM3 forward pass: short-convolution, full-attention and sliding-window layers, each layer's mixer an enum |
 | `load` | A weight by name and shape: `blk` names, `matrix`, `vector`, `floats`, and `lm_head` with its tied-head fallback. Runs while a model is built, where `layers` runs per token |
-| `layers` | Blocks architectures share: `attend` (write the position, then attention over the cached range), `qk_norm_rope`, the `Ffn` SwiGLU block, short convolution, per-head output gate, embedding lookup |
+| `layers` | Blocks architectures share: the `Attn` block the Qwen3 models run (`qk_norm_rope`, then `attend`, which writes the position and attends over the cached range, then the output projection), the `Ffn` SwiGLU block, short convolution, per-head output gate, embedding lookup. A block reads a normed input and writes an output, leaving the residual stream to the model |
 | `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
 | `chat` | API-independent chat types: `Message`, `Role`, `GenerateRequest`, `GenerateResponse`, `StopReason`, `Usage`. The IR of [inference-server.md](inference-server.md#ir); its JSON form and the endpoint `harness-core` calls are in `inference-server` |
 | `chat_template` | `ChatTemplate`: render a conversation into a prompt with the model's Jinja template (`tokenizer.chat_template`). See [inference-server.md](inference-server.md#chat-template) |
