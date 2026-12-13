@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::Result;
-use crate::layers::{self, Matrix, add, matvec, matvecs};
+use crate::layers::{self, add, matvec, matvecs};
+use crate::load::{self, Matrix};
 use crate::models::meta::{Meta, check_grouping};
 use crate::models::{Model, ModelInfo, Scratch};
 use crate::moe::{MoeFfn, RouteTrace};
@@ -123,23 +124,23 @@ impl Model for Qwen3Moe {
 
         let layers = (0..c.n_layers)
             .map(|i| {
-                let n = |s: &str| layers::blk(i, s);
+                let n = |s: &str| load::blk(i, s);
                 Ok(Layer {
-                    attn_norm: layers::vector(src, &n("attn_norm"), h)?,
-                    q: layers::matrix(src, &n("attn_q"), q_dim, h)?,
-                    k: layers::matrix(src, &n("attn_k"), kv_dim, h)?,
-                    v: layers::matrix(src, &n("attn_v"), kv_dim, h)?,
-                    q_norm: layers::vector(src, &n("attn_q_norm"), c.head_dim)?,
-                    k_norm: layers::vector(src, &n("attn_k_norm"), c.head_dim)?,
-                    o: layers::matrix(src, &n("attn_output"), h, q_dim)?,
-                    ffn_norm: layers::vector(src, &n("ffn_norm"), h)?,
+                    attn_norm: load::vector(src, &n("attn_norm"), h)?,
+                    q: load::matrix(src, &n("attn_q"), q_dim, h)?,
+                    k: load::matrix(src, &n("attn_k"), kv_dim, h)?,
+                    v: load::matrix(src, &n("attn_v"), kv_dim, h)?,
+                    q_norm: load::vector(src, &n("attn_q_norm"), c.head_dim)?,
+                    k_norm: load::vector(src, &n("attn_k_norm"), c.head_dim)?,
+                    o: load::matrix(src, &n("attn_output"), h, q_dim)?,
+                    ffn_norm: load::vector(src, &n("ffn_norm"), h)?,
                     ffn: MoeFfn::load(src, i, h, c.n_experts, c.n_experts_used, c.expert_ff_size)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let (embd, output) = layers::lm_head(src, c.vocab_size, h)?;
-        let output_norm = layers::vector(src, "output_norm.weight", h)?;
+        let (embd, output) = load::lm_head(src, c.vocab_size, h)?;
+        let output_norm = load::vector(src, "output_norm.weight", h)?;
 
         let info = ModelInfo {
             architecture: "qwen3moe".into(),

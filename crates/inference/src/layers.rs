@@ -1,16 +1,14 @@
-//! Building blocks that model architectures share: attention over the
-//! cache, the SwiGLU feed-forward, and weight helpers. Each architecture owns
-//! its layer loop and calls these.
+//! Building blocks that model architectures share: attention over the cache
+//! and the SwiGLU feed-forward. Each architecture owns its layer loop and
+//! calls these. Reading the weights they run on is [`crate::load`].
 
 use rayon::prelude::*;
 
 use crate::cache::Cache;
 use crate::error::Result;
+use crate::load::{Matrix, blk, matrix};
 use crate::ops::cpu;
-use crate::weights::{ModelSource, Tensor};
-
-/// Weight matrices are [`Tensor`]s of shape `[rows, cols]`, checked on load.
-pub(crate) type Matrix = Tensor;
+use crate::weights::ModelSource;
 
 /// `out = m · x`, checking the shapes in debug builds.
 pub(crate) fn matvec(m: &Matrix, x: &[f32], out: &mut [f32]) {
@@ -52,21 +50,6 @@ pub(crate) fn add(x: &mut [f32], y: &[f32]) {
     for (a, b) in x.iter_mut().zip(y) {
         *a += b;
     }
-}
-
-/// Reads a 1-D tensor of `len` elements into a float vector.
-pub(crate) fn vector(src: &impl ModelSource, name: &str, len: usize) -> Result<Vec<f32>> {
-    floats(src, name, &[len])
-}
-
-/// Reads a tensor of `shape` into a row-major float vector. For small
-/// tensors the model reads element by element, such as norms and LFM3's
-/// convolution weights.
-pub(crate) fn floats(src: &impl ModelSource, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-    let t = src.require_tensor(name, shape)?;
-    let mut out = vec![0.0; shape.iter().product()];
-    cpu::decode(t.dtype(), t.bytes(), &mut out);
-    Ok(out)
 }
 
 /// Decodes the embedding of `token`, row `token` of `embd`, into `out`.
@@ -264,40 +247,6 @@ pub(crate) fn short_conv(x: &[f32], state: &mut [f32], weight: &[f32], out: &mut
             s[past - 1] = x;
         }
     }
-}
-
-/// `blk.{block}.{name}.weight`, the GGUF name of a per-layer tensor.
-pub(crate) fn blk(block: usize, name: &str) -> String {
-    format!("blk.{block}.{name}.weight")
-}
-
-/// A weight matrix, which must exist and have shape `[rows, cols]`.
-pub(crate) fn matrix(
-    src: &impl ModelSource,
-    name: &str,
-    rows: usize,
-    cols: usize,
-) -> Result<Matrix> {
-    src.require_tensor(name, &[rows, cols])
-}
-
-/// The embedding matrix and the LM head.
-///
-/// A model that ties its head to its embeddings may ship no `output.weight`;
-/// its head is then the embedding matrix, which costs nothing to share
-/// because a [`Tensor`] only points at the bytes.
-pub(crate) fn lm_head(
-    src: &impl ModelSource,
-    vocab_size: usize,
-    hidden_size: usize,
-) -> Result<(Matrix, Matrix)> {
-    let embd = matrix(src, "token_embd.weight", vocab_size, hidden_size)?;
-    let output = if src.tensor("output.weight")?.is_some() {
-        matrix(src, "output.weight", vocab_size, hidden_size)?
-    } else {
-        embd.clone()
-    };
-    Ok((embd, output))
 }
 
 /// The gated feed-forward block, `down · (silu(gate · x) ⊙ (up · x))`.

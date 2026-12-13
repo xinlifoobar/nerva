@@ -42,6 +42,7 @@ pub mod engine;
 pub mod error;
 pub mod gguf;
 mod layers;
+mod load;
 pub mod models;
 pub mod moe;
 pub mod ops;
