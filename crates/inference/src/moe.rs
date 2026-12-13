@@ -61,7 +61,19 @@ struct Detail {
 
 impl RouteTrace {
     /// Counts for a model with these many layers and experts per layer.
+    ///
+    /// # Panics
+    ///
+    /// If either size is zero. A model's own sizes never are, because
+    /// `Meta::int` rejects a zero, so this catches only a caller that made
+    /// one up — and it catches it here rather than inside
+    /// [`write_counts`](RouteTrace::write_counts), which lays the counts out
+    /// one layer at a time and cannot do that in rows of nothing.
     pub fn new(n_layers: usize, n_experts: usize) -> Self {
+        assert!(
+            n_layers > 0 && n_experts > 0,
+            "a routing trace needs at least one layer and one expert, got {n_layers} by {n_experts}"
+        );
         RouteTrace {
             n_layers,
             n_experts,
@@ -423,8 +435,12 @@ mod tests {
 
     #[test]
     fn normalise_makes_weights_sum_to_one() {
+        // Compared exactly, which holds for a reason rather than by luck:
+        // these three f32s sum to exactly 1.0, so dividing by that sum
+        // returns each one unchanged.
         let mut weights = [0.5f32, 0.3, 0.2];
         normalise(&mut weights);
+        assert_eq!(weights.iter().sum::<f32>(), 1.0);
         assert_eq!(weights, [0.5, 0.3, 0.2]);
         let mut weights = [0.2f32, 0.2];
         normalise(&mut weights);
@@ -433,5 +449,11 @@ mod tests {
         let mut weights = [0.0f32, 0.0];
         normalise(&mut weights);
         assert!(weights.iter().all(|w| w.is_finite()));
+    }
+
+    #[test]
+    #[should_panic = "at least one layer and one expert"]
+    fn a_trace_of_no_experts_is_refused_when_it_is_built() {
+        RouteTrace::new(2, 0);
     }
 }
