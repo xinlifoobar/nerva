@@ -2,11 +2,8 @@
 //! sliding-window attention. See `docs/model-support.md` for the layer
 //! formula and the GGUF layout.
 
-use std::path::Path;
-
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::{Error, Result};
-use crate::gguf::GgufFile;
 use crate::layers::{self, Ffn, Matrix, add, matvec, matvecs};
 use crate::models::meta::{Meta, check_grouping, size};
 use crate::models::{Model, ModelInfo, Scratch};
@@ -166,13 +163,70 @@ pub struct Lfm3 {
 }
 
 impl Lfm3 {
-    /// Loads an LFM3 GGUF file.
-    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_source(&GgufFile::open(path)?)
+    /// The model's hyperparameters.
+    pub fn config(&self) -> &Lfm3Config {
+        &self.config
     }
 
-    /// Loads an LFM3 model from any source of metadata and weights.
-    pub fn from_source(src: &impl ModelSource) -> Result<Self> {
+    /// Attention of the token at `pos` over the positions its layer reads,
+    /// from `s.xn` into `s.out`.
+    fn attention(
+        &self,
+        l: usize,
+        kind: LayerKind,
+        a: &Attention,
+        pos: usize,
+        cache: &mut Cache,
+        s: &mut Scratch,
+    ) {
+        let c = &self.config;
+        let hd = c.head_dim;
+        let eps = c.rms_norm_eps;
+        matvecs(
+            &s.xn,
+            [
+                (&a.q, &mut s.attn.q),
+                (&a.k, &mut s.attn.k),
+                (&a.v, &mut s.attn.v),
+                (&a.gate, &mut s.attn.head_gate),
+            ],
+        );
+        // Full layers rotate only the pairs `rope_freqs` lets through, with
+        // their own θ; sliding layers rotate every pair.
+        let (theta, factors, start) = match kind {
+            LayerKind::SlidingAttention => (
+                c.rope_theta_swa,
+                None,
+                (pos + 1).saturating_sub(c.sliding_window),
+            ),
+            _ => (c.rope_theta, Some(&self.rope_freqs[..]), 0),
+        };
+        layers::qk_norm_rope(&mut s.attn.q, hd, &a.q_norm, eps, pos, theta, factors);
+        layers::qk_norm_rope(&mut s.attn.k, hd, &a.k_norm, eps, pos, theta, factors);
+        layers::attend(cache, l, pos, start, c.n_kv_heads, hd, &mut s.attn);
+        layers::gate_heads(&mut s.attn.heads, &s.attn.head_gate);
+        matvec(&a.o, &s.attn.heads, &mut s.out);
+    }
+}
+
+/// The short convolution block of layer `l`, from `s.xn` into
+/// `s.out`: `out_proj(C ⊙ conv(B ⊙ x))`.
+fn short_conv(l: usize, conv: &ShortConv, cache: &mut Cache, s: &mut Scratch) {
+    matvec(&conv.in_proj, &s.xn, &mut s.conv.bcx);
+    let (b, rest) = s.conv.bcx.split_at_mut(s.xn.len());
+    let (c, x) = rest.split_at(b.len());
+    for (b, x) in b.iter_mut().zip(x) {
+        *b *= x;
+    }
+    layers::short_conv(b, cache.conv_state_mut(l), &conv.conv, &mut s.conv.out);
+    for (y, c) in s.conv.out.iter_mut().zip(c) {
+        *y *= c;
+    }
+    matvec(&conv.out_proj, &s.conv.out, &mut s.out);
+}
+
+impl Model for Lfm3 {
+    fn from_source(src: &impl ModelSource) -> Result<Self> {
         let config = Lfm3Config::from_source(src)?;
         let c = &config;
         let h = c.hidden_size;
@@ -256,69 +310,6 @@ impl Lfm3 {
         })
     }
 
-    /// The model's hyperparameters.
-    pub fn config(&self) -> &Lfm3Config {
-        &self.config
-    }
-
-    /// Attention of the token at `pos` over the positions its layer reads,
-    /// from `s.xn` into `s.out`.
-    fn attention(
-        &self,
-        l: usize,
-        kind: LayerKind,
-        a: &Attention,
-        pos: usize,
-        cache: &mut Cache,
-        s: &mut Scratch,
-    ) {
-        let c = &self.config;
-        let hd = c.head_dim;
-        let eps = c.rms_norm_eps;
-        matvecs(
-            &s.xn,
-            [
-                (&a.q, &mut s.q),
-                (&a.k, &mut s.k),
-                (&a.v, &mut s.v),
-                (&a.gate, &mut s.head_gate),
-            ],
-        );
-        // Full layers rotate only the pairs `rope_freqs` lets through, with
-        // their own θ; sliding layers rotate every pair.
-        let (theta, factors, start) = match kind {
-            LayerKind::SlidingAttention => (
-                c.rope_theta_swa,
-                None,
-                (pos + 1).saturating_sub(c.sliding_window),
-            ),
-            _ => (c.rope_theta, Some(&self.rope_freqs[..]), 0),
-        };
-        layers::qk_norm_rope(&mut s.q, hd, &a.q_norm, eps, pos, theta, factors);
-        layers::qk_norm_rope(&mut s.k, hd, &a.k_norm, eps, pos, theta, factors);
-        layers::attend(cache, l, pos, start, c.n_kv_heads, hd, s);
-        layers::gate_heads(&mut s.attn, &s.head_gate);
-        matvec(&a.o, &s.attn, &mut s.out);
-    }
-}
-
-/// The short convolution block of layer `l`, from `s.xn` into
-/// `s.out`: `out_proj(C ⊙ conv(B ⊙ x))`.
-fn short_conv(l: usize, conv: &ShortConv, cache: &mut Cache, s: &mut Scratch) {
-    matvec(&conv.in_proj, &s.xn, &mut s.bcx);
-    let (b, rest) = s.bcx.split_at_mut(s.xn.len());
-    let (c, x) = rest.split_at(b.len());
-    for (b, x) in b.iter_mut().zip(x) {
-        *b *= x;
-    }
-    layers::short_conv(b, cache.conv_state_mut(l), &conv.conv, &mut s.conv);
-    for (y, c) in s.conv.iter_mut().zip(c) {
-        *y *= c;
-    }
-    matvec(&conv.out_proj, &s.conv, &mut s.out);
-}
-
-impl Model for Lfm3 {
     fn info(&self) -> &ModelInfo {
         &self.info
     }
@@ -360,7 +351,7 @@ impl Model for Lfm3 {
 
             // Feed-forward block (SwiGLU), with norms before and after.
             cpu::rms_norm(&s.x, &layer.ffn_norm, eps, &mut s.xn);
-            layer.ffn.forward(&s.xn, &mut s.gate, &mut s.up, &mut s.out);
+            layer.ffn.forward(&s.xn, &mut s.ffn, &mut s.out);
             cpu::rms_norm_inplace(&mut s.out, &layer.post_ffw_norm, eps);
             add(&mut s.x, &s.out);
         }

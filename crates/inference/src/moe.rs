@@ -11,8 +11,7 @@
 //! expert's own matrix is an entry of it ([`Tensor::entry`]).
 
 use crate::error::{Error, Result};
-use crate::layers::{self, Ffn, Matrix, matvec, swiglu};
-use crate::models::Scratch;
+use crate::layers::{self, Ffn, FfnScratch, Matrix, matvec, swiglu};
 use crate::ops::cpu;
 use crate::weights::ModelSource;
 
@@ -20,6 +19,37 @@ use crate::weights::ModelSource;
 /// of the chosen gate weights to before dividing by it. Kept the same so our
 /// numerics stay comparable with its CPU backend.
 const WEIGHT_SUM_FLOOR: f32 = 1.0 / 16384.0;
+
+/// What the router works in: its scores, and what it chose.
+///
+/// The chosen experts' own branches are in [`FfnScratch`], because an expert
+/// is the same gated block a dense layer has. Empty by default, so a model
+/// without MoE layers allocates nothing.
+#[derive(Debug, Default)]
+pub(crate) struct MoeScratch {
+    /// One router score per expert, then its softmax in place. [`top_k`]
+    /// consumes it, so it is rewritten every call.
+    probs: Vec<f32>,
+    /// The experts this token runs, best first.
+    chosen: Vec<usize>,
+    /// Their gate weights, in the same order.
+    weights: Vec<f32>,
+    /// Each chosen expert's output, `[n_experts_used][hidden_size]`, before
+    /// they are combined.
+    expert_out: Vec<f32>,
+}
+
+impl MoeScratch {
+    /// Buffers for a router over `n_experts` that picks `n_experts_used`.
+    pub(crate) fn new(hidden_size: usize, n_experts: usize, n_experts_used: usize) -> Self {
+        MoeScratch {
+            probs: vec![0.0; n_experts],
+            chosen: vec![0; n_experts_used],
+            weights: vec![0.0; n_experts_used],
+            expert_out: vec![0.0; n_experts_used * hidden_size],
+        }
+    }
+}
 
 /// One MoE feed-forward block: a layer's router and experts.
 #[derive(Debug)]
@@ -74,28 +104,24 @@ impl MoeFfn {
         })
     }
 
-    /// Runs the block on the normalised hidden state in `s.xn`, writing the
-    /// block's output to `s.out`.
-    ///
-    /// Takes the whole [`Scratch`] rather than each buffer, as
-    /// [`layers::attend`] does: the block uses six of them, and which ones is
-    /// its own business.
-    pub(crate) fn forward(&self, s: &mut Scratch) {
+    /// Runs the block on `x`, into `out`, through the router's buffers and
+    /// the experts' own.
+    pub(crate) fn forward(
+        &self,
+        x: &[f32],
+        f: &mut FfnScratch,
+        s: &mut MoeScratch,
+        out: &mut [f32],
+    ) {
         let (k, n_ff) = (self.n_experts_used, self.n_ff_exp);
-        // Destructured so the input, the router's scores and the experts'
-        // branches are borrowed one by one.
-        let Scratch {
-            xn: x,
-            out,
-            gate,
-            up,
+        // Destructured so the scores and the branches are borrowed one by one.
+        let MoeScratch {
             probs,
             chosen,
             weights,
             expert_out,
-            ..
         } = s;
-        let x = &x[..];
+        let FfnScratch { gate, up } = f;
         let chosen = &mut chosen[..k];
         let weights = &mut weights[..k];
 

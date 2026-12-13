@@ -1,10 +1,7 @@
 //! Qwen3 dense models: hyperparameters and forward pass.
 
-use std::path::Path;
-
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::Result;
-use crate::gguf::GgufFile;
 use crate::layers::{self, Ffn, Matrix, add, matvec, matvecs};
 use crate::models::meta::{Meta, check_grouping};
 use crate::models::{Model, ModelInfo, Scratch};
@@ -87,13 +84,14 @@ pub struct Qwen3 {
 }
 
 impl Qwen3 {
-    /// Loads a Qwen3 GGUF file.
-    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_source(&GgufFile::open(path)?)
+    /// The model's hyperparameters.
+    pub fn config(&self) -> &Qwen3Config {
+        &self.config
     }
+}
 
-    /// Loads a Qwen3 model from any source of metadata and weights.
-    pub fn from_source(src: &impl ModelSource) -> Result<Self> {
+impl Model for Qwen3 {
+    fn from_source(src: &impl ModelSource) -> Result<Self> {
         let config = Qwen3Config::from_source(src)?;
         let c = &config;
         let h = c.hidden_size;
@@ -142,13 +140,6 @@ impl Qwen3 {
         })
     }
 
-    /// The model's hyperparameters.
-    pub fn config(&self) -> &Qwen3Config {
-        &self.config
-    }
-}
-
-impl Model for Qwen3 {
     fn info(&self) -> &ModelInfo {
         &self.info
     }
@@ -183,22 +174,38 @@ impl Model for Qwen3 {
             matvecs(
                 &s.xn,
                 [
-                    (&layer.q, &mut s.q),
-                    (&layer.k, &mut s.k),
-                    (&layer.v, &mut s.v),
+                    (&layer.q, &mut s.attn.q),
+                    (&layer.k, &mut s.attn.k),
+                    (&layer.v, &mut s.attn.v),
                 ],
             );
             let hd = c.head_dim;
-            layers::qk_norm_rope(&mut s.q, hd, &layer.q_norm, eps, pos, c.rope_theta, None);
-            layers::qk_norm_rope(&mut s.k, hd, &layer.k_norm, eps, pos, c.rope_theta, None);
+            layers::qk_norm_rope(
+                &mut s.attn.q,
+                hd,
+                &layer.q_norm,
+                eps,
+                pos,
+                c.rope_theta,
+                None,
+            );
+            layers::qk_norm_rope(
+                &mut s.attn.k,
+                hd,
+                &layer.k_norm,
+                eps,
+                pos,
+                c.rope_theta,
+                None,
+            );
             // Every layer attends over every past position.
-            layers::attend(cache, l, pos, 0, c.n_kv_heads, hd, s);
-            matvec(&layer.o, &s.attn, &mut s.out);
+            layers::attend(cache, l, pos, 0, c.n_kv_heads, hd, &mut s.attn);
+            matvec(&layer.o, &s.attn.heads, &mut s.out);
             add(&mut s.x, &s.out);
 
             // Feed-forward block (SwiGLU).
             cpu::rms_norm(&s.x, &layer.ffn_norm, eps, &mut s.xn);
-            layer.ffn.forward(&s.xn, &mut s.gate, &mut s.up, &mut s.out);
+            layer.ffn.forward(&s.xn, &mut s.ffn, &mut s.out);
             add(&mut s.x, &s.out);
         }
 

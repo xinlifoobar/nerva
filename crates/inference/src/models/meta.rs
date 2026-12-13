@@ -10,7 +10,13 @@ use crate::error::{Error, Result};
 use crate::weights::ModelSource;
 
 /// A model's metadata, read under its architecture's key prefix.
-pub(crate) struct Meta<'a, S: ModelSource> {
+///
+/// The source is held by type rather than as `&dyn ModelSource` because
+/// [`ModelSource::require`] is generic over what it reads, so a trait object
+/// cannot call it. The bound lives on the impl: only [`Meta::new`] builds
+/// one, and on the type it would have to be repeated wherever `Meta` is
+/// named.
+pub(crate) struct Meta<'a, S> {
     src: &'a S,
     arch: &'a str,
 }
