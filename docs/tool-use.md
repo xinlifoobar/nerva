@@ -259,9 +259,17 @@ calls, with the stop reason generation ended with. Nothing the model wrote is
 lost, and the harness sees an ordinary text reply. Asking the model to retry
 is the harness's choice, not the server's.
 
-**Stop reason.** A reply with at least one call that ended at an end-of-turn
-token has `StopReason::ToolUse`. Qwen3 and LFM3 end the turn with
-`<|im_end|>` after their calls, so this is the usual case.
+**Stop reason.** Calls are returned only when generation ended at an
+end-of-turn token. That reply has `StopReason::ToolUse`. Qwen3 and LFM3 end
+the turn with `<|im_end|>` after their calls, so this is the usual case.
+
+If generation ended any other way (`max_tokens` or a stop sequence), the
+tool-call section is treated as malformed, even when every block in it is
+complete. The reply is text with that stop reason (`MaxTokens` or
+`StopSequence`). A reply cut off mid-turn may have been about to write more
+calls or change its mind, and running half a plan is worse than not running
+it. This also gives clients one rule: `tool_use` means the calls are final and
+complete. Raising `max_tokens` and asking again is up to the harness.
 
 ## Generation path
 
@@ -729,7 +737,9 @@ Tests stay deterministic, with no network and no real weights:
   (which must come back as plain text).
 - **Generation path.** Unit tests feed token text to `run` piece by piece and
   check that the marker is never streamed, deltas join to `content`, and the
-  events and stop reason are right. The tiny fixture models cannot be made to
+  events and stop reason are right. Complete calls followed by `max_tokens`
+  or a stop sequence, with no end-of-turn token, must come back as text with
+  `MaxTokens` or `StopSequence`. The tiny fixture models cannot be made to
   write calls, so this is tested below the engine.
 - **IR endpoint.** JSON round trips and every new validation rule.
 - **Messages API.** Field mapping in both directions, each new 400, ignored
