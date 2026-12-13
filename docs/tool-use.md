@@ -7,9 +7,14 @@ This document describes how Nerva becomes an agent: a model that can call
 tools, a harness that runs them inside a sandbox and feeds the results back,
 and a CLI that shows each step and asks before anything runs. It touches every
 crate, so it fixes the contracts between them: tool calls in the IR and the
-chat template, how a model's tool-call text is parsed, the IR endpoint's new
-fields, the `agent-sandbox` API, the agent loop in `harness-core`, the first
-tools in `harness-plugin`, and what `cli` shows.
+chat template, how a model's tool-call text is parsed, the new fields of the
+IR endpoint and the Messages API, the `agent-sandbox` API, the agent loop in
+`harness-core`, the first tools in `harness-plugin`, and what `cli` shows.
+
+Tool use is served over the Messages API too, not only to Nerva's own
+harness. Agent harnesses that speak the Messages API can then drive a local
+model through `nerva-server`, and Nerva's harness is tested against the same
+generation path they use.
 
 ## Goals and non-goals
 
@@ -20,7 +25,10 @@ Goals for the first version:
 - Tool definitions and tool calls go through each model's own chat template,
   so the prompt is the one the model was trained on.
 - The model's tool-call text is parsed into structured calls in the generation
-  path. Clients of the IR endpoint never see raw `<tool_call>` markup.
+  path. Clients never see raw `<tool_call>` markup.
+- The Messages API supports `tools`, `tool_use` and `tool_result` blocks and
+  `stop_reason: "tool_use"`, whole and streamed, so Messages API agent
+  harnesses work against `nerva-server`.
 - `agent-sandbox` runs a command with a timeout, an output cap and a working
   directory, and kills the whole process tree when time runs out.
 - Two official tools: `read_file` and `run_command`.
@@ -29,11 +37,15 @@ Goals for the first version:
 
 Non-goals for the first version:
 
-- Tool use in the Messages API or Chat Completions. Both keep refusing `tools`
-  with a 400; adding them is an adapter change on top of this work.
-- `tool_choice`, forced calls, and grammar-constrained decoding. The model
-  decides when to call a tool, and malformed calls are handled after the fact
-  (see [Parsing tool calls](#parsing-tool-calls)).
+- Tool use in Chat Completions. That endpoint does not exist yet (S3 in
+  [inference-server.md](inference-server.md#milestones)); when it is built,
+  its tool fields map onto the same IR (see
+  [Chat Completions](#chat-completions-later)).
+- Forcing a call (`tool_choice` `any` or `tool`) and grammar-constrained
+  decoding. The model decides when to call a tool, and malformed calls are
+  handled after the fact (see [Parsing tool calls](#parsing-tool-calls)).
+- Server tools (web search, code execution and the like run by the API
+  itself) and client tool types other than custom tools with a JSON schema.
 - Streaming a call's arguments as they are generated. A call is sent whole,
   once generation ends.
 - Thinking. `enable_thinking=false` stays as today.
@@ -58,7 +70,8 @@ Non-goals for the first version:
   │      POST /nerva/v1/generate                 agent-sandbox
   │      (tools, tool_calls, role "tool")        (run, timeout, tree kill)
   ▼
- inference-server ─── validates the IR, splits text from tool calls
+ inference-server ─── validates the IR, splits text from tool calls;
+  │                   Messages API clients get the same calls as tool_use blocks
   │
   ▼
  inference ────────── renders tools with the chat template,
@@ -342,6 +355,89 @@ data: {"type":"stop","stop_reason":{"type":"tool_use"},"usage":{"input_tokens":3
 New 400s: any [IR rule](#ir-changes) above broken, and `tools` given for a
 model whose template has no recognised [format](#parsing-tool-calls).
 
+## Messages API
+
+The Messages adapter maps tool fields onto the same IR, so a Messages API
+client and Nerva's harness get identical calls from the same conversation.
+
+**Request.**
+
+| Messages API | IR |
+|---|---|
+| `tools[]`: `{name, description?, input_schema}` | `ToolSpec { name, description, parameters: input_schema }`; a missing description is empty |
+| `tool_choice` omitted or `{"type": "auto"}` | Tools as given |
+| `tool_choice: {"type": "none"}` | No tools sent to the template; the model answers in text |
+| `tool_choice` `any` or `tool` | 400: forcing a call needs constrained decoding (non-goal) |
+| `disable_parallel_tool_use: true` (inside `tool_choice`) | Only the first parsed call is returned |
+| Assistant `tool_use` block `{id, name, input}` | An entry of the assistant message's `tool_calls` |
+| Assistant `text` blocks | The message's `content`, joined; a `text` block after a `tool_use` block is a 400, since the IR keeps text before calls |
+| User `tool_result` block `{tool_use_id, content, is_error?}` | A `Role::Tool` message with `tool_call_id = tool_use_id`, before any user text of the same message; `content` is a string or `text` blocks, joined; `is_error: true` prefixes the content with `Error: ` |
+| User `text` blocks after the `tool_result` blocks | One `Role::User` message after the tool messages |
+
+The Messages API rules still apply on top of the IR's: roles alternate
+user/assistant, and every `tool_use` in an assistant message must be answered
+by a `tool_result` in the next user message, before any text. Call ids are
+opaque strings: the server assigns its own, and accepts any non-empty id a
+client sends back, so a conversation started elsewhere can continue here.
+
+**Fields harnesses send that change nothing.** Agent harnesses routinely send
+`cache_control` on blocks, tools and the system prompt, and `metadata`
+(`user_id`). Neither changes the generated tokens: this server has no prompt
+cache to steer and keeps no per-user state. Both are accepted and ignored,
+which relaxes the rule in
+[inference-server.md](inference-server.md#field-mapping) that unsupported
+fields are errors. Fields that would change the output, such as `top_k`,
+`thinking` or image blocks, are still a 400, so a client never gets a silently
+different distribution.
+
+**Response.**
+
+```json
+{
+  "id": "msg_01…",
+  "type": "message",
+  "role": "assistant",
+  "model": "Qwen3-4B",
+  "content": [
+    { "type": "text", "text": "Let me count them." },
+    { "type": "tool_use", "id": "call_7", "name": "run_command", "input": { "command": "wc -l README.md" } }
+  ],
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "usage": { "input_tokens": 310, "output_tokens": 35 }
+}
+```
+
+The text block is left out when `content` is empty, as today.
+
+**Streaming.** Text streams as today. Each call is a block of its own, sent
+whole once generation ends, with its arguments in one `input_json_delta`:
+
+```text
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_7","name":"run_command","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"wc -l README.md\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":35}}
+```
+
+The real API may split `partial_json` into many pieces; clients join them, so
+one piece is valid.
+
+### Chat Completions (later)
+
+When S3 adds `POST /v1/chat/completions`, its tool fields map onto the same
+IR: `tools[].function` to `ToolSpec`, assistant `tool_calls` (arguments as a
+JSON string) to `ToolCall`, `role: "tool"` messages to `Role::Tool`, and
+`finish_reason: "tool_calls"` from `StopReason::ToolUse`. Streamed calls use
+`delta.tool_calls`. Nothing in the IR or the generation path changes for it.
+
 ## agent-sandbox
 
 `agent-sandbox` runs one command and returns what it did. It knows nothing
@@ -566,6 +662,10 @@ Tests stay deterministic, with no network and no real weights:
   events and stop reason are right. The tiny fixture models cannot be made to
   write calls, so this is tested below the engine.
 - **IR endpoint.** JSON round trips and every new validation rule.
+- **Messages API.** Field mapping in both directions, each new 400, ignored
+  `cache_control` and `metadata`, and the streamed event sequence for a reply
+  with text and two calls. The same conversation through the Messages API and
+  the IR endpoint must give the same calls at temperature 0.
 - **Sandbox.** Real commands with platform `cfg`s: exit codes, stdout and
   stderr, output cap, `cwd` outside the root refused, and a timeout on a
   command whose child outlives its parent, which must return promptly.
@@ -579,16 +679,17 @@ Tests stay deterministic, with no network and no real weights:
 ## Milestones
 
 Each milestone lands as a series of small PRs. T1 and T2 do not depend on
-each other and can go in parallel.
+each other and can go in parallel, and so do T4 and T5 once T3 is in.
 
 | Milestone | Crate | Scope | Done when |
 |---|---|---|---|
 | **T1: sandbox** | `agent-sandbox` | `Sandbox`, `Limits`, `CommandSpec`, `Output`; `run` with timeout, output cap, cleared environment and process-tree kill on Unix and Windows; `resolve` | Sandbox tests pass on Linux and Windows CI, including the orphaned-child timeout |
 | **T2: tool calls in `inference`** | `inference` | IR fields (`tools`, `tool_calls`, `tool_call_id`, `Role::Tool`, `StopReason::ToolUse`, `StreamEvent::ToolCall`); rendering them with the chat template; `ToolCallFormat` detection and both parsers; the fixture script | Rendered prompts match `transformers` for Qwen3 and LFM3; parser tests pass; prompts without tools are unchanged |
 | **T3: server** | `inference-server` | IR endpoint JSON and validation; call ids; holding back the marker, collecting and parsing calls in `Generator::run`; the `tool_call` event | Generation-path and endpoint tests pass; a `curl` against Qwen3-4B with a tool returns a parsed call |
-| **T4: agent loop** | `harness-core` | `Tool`, `ToolContext`, `ToolOutput`; `ServerProvider` sends tools and reads calls; `Session::send` runs the loop with events, approval, step limit and result truncation | Scripted-server loop tests pass |
-| **T5: first tools and CLI** | `harness-plugin`, `cli` | `read_file`, `run_command`, `official_tools()`; event rendering, approval prompt, `--workdir` | The ignored end-to-end test passes; a REPL session can answer a question by reading a file |
-| **Later** | | Tool use in the Messages API and Chat Completions; `tool_choice` and constrained decoding; streamed arguments; thinking; parallel calls; OS-level isolation; plugin API; saved sessions; context management | Scheduled when there is a need |
+| **T4: Messages API tools** | `inference-server` | `tools`, `tool_choice` (`auto`, `none`, `disable_parallel_tool_use`), `tool_use` and `tool_result` blocks, `stop_reason: "tool_use"`, streamed `tool_use` blocks; accept and ignore `cache_control` and `metadata`; update inference-server.md | Messages API tests pass; a Messages API agent harness pointed at `nerva-server` with Qwen3-4B completes a turn that calls a tool |
+| **T5: agent loop** | `harness-core` | `Tool`, `ToolContext`, `ToolOutput`; `ServerProvider` sends tools and reads calls; `Session::send` runs the loop with events, approval, step limit and result truncation | Scripted-server loop tests pass |
+| **T6: first tools and CLI** | `harness-plugin`, `cli` | `read_file`, `run_command`, `official_tools()`; event rendering, approval prompt, `--workdir` | The ignored end-to-end test passes; a REPL session can answer a question by reading a file |
+| **Later** | | Tool use in Chat Completions (with S3); forced `tool_choice` and constrained decoding; streamed arguments; thinking; parallel calls; OS-level isolation; plugin API; saved sessions; context management | Scheduled when there is a need |
 
 ## Open questions
 
