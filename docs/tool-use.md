@@ -456,8 +456,13 @@ impl Sandbox {
     /// after `..` and symlinks are resolved.
     pub fn resolve(&self, path: &Path) -> Result<PathBuf, SandboxError>;
 
-    /// Runs `cmd` to completion, or until the timeout.
-    pub async fn run(&self, cmd: &CommandSpec) -> Result<Output, SandboxError>;
+    /// Runs `cmd` to completion, until the timeout, or until `cancel`
+    /// resolves. Dropping the returned future kills the command too.
+    pub async fn run(
+        &self,
+        cmd: &CommandSpec,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Output, SandboxError>;
 }
 
 pub struct Limits {
@@ -472,6 +477,8 @@ pub struct CommandSpec {
     pub cwd: Option<PathBuf>,
     /// Added to a cleared environment, see below.
     pub env: Vec<(String, String)>,
+    /// Written to the child's stdin, which is then closed. `None` gives the
+    /// child no stdin at all (null), see below.
     pub stdin: Option<Vec<u8>>,
 }
 
@@ -483,6 +490,8 @@ pub struct Output {
     /// Bytes past `max_output_bytes` were dropped.
     pub truncated: bool,
     pub timed_out: bool,
+    /// `cancel` resolved before the command finished.
+    pub cancelled: bool,
     pub duration: Duration,
 }
 ```
@@ -491,15 +500,19 @@ pub struct Output {
   read concurrently from both pipes, so a child that fills one pipe cannot
   deadlock; bytes past the cap are read and dropped, so the child is never
   blocked on a full pipe.
-- **Process tree.** A timeout must kill everything the command started:
+- **Process tree.** Ending a command must end everything it started:
   `sh -c "sleep 100"` leaves `sleep` holding the pipes if only `sh` is killed,
-  and reading the output would wait for it. On Unix the child starts in its
-  own process group (`CommandExt::process_group(0)`, in std) and the group is
-  killed. On Windows the child is put in a Job Object with
-  `KILL_ON_JOB_CLOSE`. Both need a few lines of platform code, which is the
-  one place that may need `unsafe` (scoped `#[allow(unsafe_code)]`, with a
-  `// SAFETY:` comment). See [Open questions](#open-questions) for whether a
-  crate does this for us.
+  and reading the output would wait for it. On Unix the child calls `setsid`
+  before `exec`, which makes it the leader of a new session and process group
+  and detaches it from the terminal, so a command cannot read the user's TTY
+  (an `ssh` password prompt, say) and the whole group can be signalled. On
+  Windows the child is put in a Job Object with `KILL_ON_JOB_CLOSE`. Both need
+  a few lines of platform code, which is the one place that may need `unsafe`
+  (scoped `#[allow(unsafe_code)]`, with a `// SAFETY:` comment). See
+  [Open questions](#open-questions) for whether a crate does this for us.
+- **stdin.** With `stdin: None` the child gets a null stdin, not an inherited
+  or open pipe. A command that probes stdin (`rg` does) or waits for input
+  would otherwise hang until the timeout.
 - **Environment.** Cleared, then `PATH`, `HOME`/`USERPROFILE`, `LANG` and, on
   Windows, `SYSTEMROOT`, `TEMP` and `TMP` are copied from the parent, then
   `env` is applied. Secrets in the user's environment do not leak into
@@ -507,6 +520,37 @@ pub struct Output {
 - **Not a security boundary.** The root only sets the working directory and
   what `resolve` accepts. A command can still read and write anything the user
   can. Real isolation is a later milestone.
+
+### Lifecycle
+
+A `Sandbox` is configuration, not a running thing: a root and limits. It
+holds no process and no OS resource between calls, and it never sees the
+conversation. Everything that runs lives inside one `run` call.
+
+| Stage | What happens |
+|---|---|
+| Create | The front end calls `Sandbox::new(root, limits)` once at startup and gives a clone to each `Session` it creates (in its `ToolContext`). Sessions made with `/new` share the same root and limits |
+| Run | Each tool call that runs a command calls `run` once: a new process tree, started as described above, and gone when `run` returns. Nothing carries over to the next call |
+| Finish | The command exits. Output is read until both pipes close |
+| Time out | `Limits::timeout` passes: the whole tree is killed at once (`SIGKILL` to the group, or `TerminateJobObject`). `timed_out` is set |
+| Cancel | `cancel` resolves, because the user interrupted the turn: on Unix the group gets `SIGTERM`, then `SIGKILL` after a 500 ms grace period, so a command can clean up (remove a lock file, say). Windows has no `SIGTERM` for console processes, so the job is terminated at once. `cancelled` is set |
+| Drop | The `run` future is dropped before it finishes, because its session or the whole program is going away: a drop guard kills the tree synchronously (`killpg`, or closing the job handle). Nothing is left running |
+| Parent dies | Nerva itself is killed (`SIGKILL`, a crash). On Windows the job handle closes with the process, which kills the tree. On Linux the child sets `PR_SET_PDEATHSIG` before `exec`, so it gets `SIGTERM` when Nerva dies; its own children are not covered. macOS has no equivalent, and orphans there are accepted for v1 |
+
+Two guards keep `run` from hanging when a process escapes the kill (a
+double-forked daemon, or one that calls `setsid` itself and so leaves the
+group):
+
+- After the command ends or is killed, output is read for at most 2 s more.
+  Then the pipes are dropped and `truncated` is set, so a grandchild still
+  holding them cannot keep the turn open.
+- `kill_on_drop(true)` on the tokio child, so the direct child dies even if
+  the group signal failed.
+
+This is the same shape as Codex's exec path (`codex-rs/core/src/exec.rs`,
+`spawn.rs` and `utils/pty/src/process_group.rs`): a fresh process per call,
+`setsid`, `PR_SET_PDEATHSIG`, `kill_on_drop`, an immediate group kill on
+timeout, `SIGTERM` then `SIGKILL` on cancel, and a 2 s drain limit.
 
 ## harness-core
 
@@ -534,6 +578,10 @@ pub trait Tool: Send + Sync {
 /// it, so `harness-plugin` never depends on `agent-sandbox` directly.
 pub struct ToolContext {
     pub sandbox: agent_sandbox::Sandbox,
+    /// Fires when the user cancels the turn: a `tokio::sync::watch`
+    /// receiver, cloneable, whose change a tool can await. A long-running
+    /// tool passes it on (`run_command` gives it to `Sandbox::run`).
+    pub cancel: tokio::sync::watch::Receiver<bool>,
 }
 
 pub struct ToolOutput {
@@ -586,6 +634,8 @@ send(user text):
       Done(StopReason),
       /// `max_steps` model calls were made.
       StepLimit,
+      /// The front end cancelled the turn.
+      Cancelled,
   }
   ```
 
@@ -595,6 +645,22 @@ send(user text):
   tool that `needs_approval`. `Approval` is `Allow`, `Deny`, or
   `AllowForSession` for that tool. A declined call is not an error: the model
   is told, and the turn goes on.
+
+  `Allow` covers that one call and is never remembered. Only
+  `AllowForSession`, given by the user in answer to the prompt for a call,
+  adds the tool to the session's allowed set; nothing else writes to that
+  set. Codex had a bug here (`openai/codex#4626`): on its "failed in the
+  sandbox, retry outside it?" prompt, a one-time approval was stored as a
+  session approval, so one "yes" turned the sandbox off for the rest of the
+  session. Nerva has no retry path in v1, and when one is added it must keep
+  the two answers apart. The set lives in the `Session` and is gone with it.
+- **Cancelling a turn.** `send` also takes a `cancel` future, which the front
+  end resolves when the user interrupts (Ctrl-C in the REPL). A streaming
+  model call is dropped. A running tool sees the cancellation through
+  `ToolContext`, and `run_command` passes it to `Sandbox::run`, which stops the
+  command as in [Lifecycle](#lifecycle). The cancelled call's result says it
+  was cancelled by the user, the steps completed so far stay in the history,
+  and the turn ends with `TurnEndReason::Cancelled`.
 - **Limits.** `SessionConfig` gains `max_steps` (default 16). Each tool result
   is cut to 16 KiB before it enters the history, with a note saying so, to
   protect the context window; the cut is the harness's, independent of the
@@ -631,17 +697,21 @@ function is the whole plugin API for now.
 - Before a call that needs approval, the REPL prints the call and reads
   `y`, `n` or `a` (allow this tool for the rest of the session). Approval is
   per session; nothing is remembered across runs.
+- Ctrl-C during a turn cancels the turn (see
+  [The agent loop](#the-agent-loop)) instead of exiting the REPL; Ctrl-C at
+  the prompt exits as today.
 
 ## Safety
 
 v1 relies on the user, not on isolation:
 
 - Every `run_command` call is shown and needs a `y` before it runs. `a` is an
-  explicit opt-in per session.
+  explicit opt-in per session, and the only way a call is remembered.
 - `read_file` cannot leave the sandbox root. It does not need approval because
   it changes nothing.
-- Commands run with a cleared environment, a timeout and capped output, and
-  their whole process tree is killed on timeout.
+- Commands run with a cleared environment, no stdin, a timeout and capped
+  output, and their whole process tree is killed on timeout, on cancel and
+  when their session goes away.
 - The model's text is never run directly: only a parsed call to a known tool,
   with arguments that are a JSON object, reaches a tool.
 
@@ -667,12 +737,18 @@ Tests stay deterministic, with no network and no real weights:
   with text and two calls. The same conversation through the Messages API and
   the IR endpoint must give the same calls at temperature 0.
 - **Sandbox.** Real commands with platform `cfg`s: exit codes, stdout and
-  stderr, output cap, `cwd` outside the root refused, and a timeout on a
-  command whose child outlives its parent, which must return promptly.
+  stderr, output cap, `cwd` outside the root refused, and a command that reads
+  stdin gets end-of-file at once. Timeout, cancel and drop each on a command
+  whose child outlives its parent: `run` returns promptly and no process of
+  the tree is left (checked by pid). On Unix, a cancelled command that traps
+  `SIGTERM` gets to run its handler. A grandchild that escapes the group and
+  keeps the pipes open does not keep `run` past the drain limit.
 - **Agent loop.** A scripted IR server (axum, already a dev-dependency of
   `harness-core`) answers each request with the next canned reply. Tests
   cover a call followed by text, a denied call, an unknown tool, the step
-  limit, and a failure halfway through a turn.
+  limit, a failure halfway through a turn, a turn cancelled during a model
+  call and during a tool call, and that `Allow` is not remembered while
+  `AllowForSession` is.
 - **End to end.** An ignored test with a real Qwen3-4B asks a question that
   needs `read_file` and checks that the tool was called.
 
@@ -683,19 +759,20 @@ each other and can go in parallel, and so do T4 and T5 once T3 is in.
 
 | Milestone | Crate | Scope | Done when |
 |---|---|---|---|
-| **T1: sandbox** | `agent-sandbox` | `Sandbox`, `Limits`, `CommandSpec`, `Output`; `run` with timeout, output cap, cleared environment and process-tree kill on Unix and Windows; `resolve` | Sandbox tests pass on Linux and Windows CI, including the orphaned-child timeout |
+| **T1: sandbox** | `agent-sandbox` | `Sandbox`, `Limits`, `CommandSpec`, `Output`; `run` with timeout, cancel, kill on drop, output cap and drain limit, null stdin, cleared environment, `setsid` and `PR_SET_PDEATHSIG` on Unix and Job Objects on Windows; `resolve` | Sandbox tests pass on Linux and Windows CI, including timeout, cancel and drop on an orphaned child |
 | **T2: tool calls in `inference`** | `inference` | IR fields (`tools`, `tool_calls`, `tool_call_id`, `Role::Tool`, `StopReason::ToolUse`, `StreamEvent::ToolCall`); rendering them with the chat template; `ToolCallFormat` detection and both parsers; the fixture script | Rendered prompts match `transformers` for Qwen3 and LFM3; parser tests pass; prompts without tools are unchanged |
 | **T3: server** | `inference-server` | IR endpoint JSON and validation; call ids; holding back the marker, collecting and parsing calls in `Generator::run`; the `tool_call` event | Generation-path and endpoint tests pass; a `curl` against Qwen3-4B with a tool returns a parsed call |
 | **T4: Messages API tools** | `inference-server` | `tools`, `tool_choice` (`auto`, `none`, `disable_parallel_tool_use`), `tool_use` and `tool_result` blocks, `stop_reason: "tool_use"`, streamed `tool_use` blocks; accept and ignore `cache_control` and `metadata`; update inference-server.md | Messages API tests pass; a Messages API agent harness pointed at `nerva-server` with Qwen3-4B completes a turn that calls a tool |
-| **T5: agent loop** | `harness-core` | `Tool`, `ToolContext`, `ToolOutput`; `ServerProvider` sends tools and reads calls; `Session::send` runs the loop with events, approval, step limit and result truncation | Scripted-server loop tests pass |
-| **T6: first tools and CLI** | `harness-plugin`, `cli` | `read_file`, `run_command`, `official_tools()`; event rendering, approval prompt, `--workdir` | The ignored end-to-end test passes; a REPL session can answer a question by reading a file |
+| **T5: agent loop** | `harness-core` | `Tool`, `ToolContext`, `ToolOutput`; `ServerProvider` sends tools and reads calls; `Session::send` runs the loop with events, approval (one-time and per session), cancellation, step limit and result truncation | Scripted-server loop tests pass |
+| **T6: first tools and CLI** | `harness-plugin`, `cli` | `read_file`, `run_command`, `official_tools()`; event rendering, approval prompt, Ctrl-C cancels a turn, `--workdir` | The ignored end-to-end test passes; a REPL session can answer a question by reading a file |
 | **Later** | | Tool use in Chat Completions (with S3); forced `tool_choice` and constrained decoding; streamed arguments; thinking; parallel calls; OS-level isolation; plugin API; saved sessions; context management | Scheduled when there is a need |
 
 ## Open questions
 
 - **Process-tree kill: our own code or a crate.** `process-wrap` (successor of
   `command-group`) wraps tokio commands with Unix process groups and Windows
-  Job Objects, and would keep `unsafe` out of the repository. Decide in T1
+  Job Objects, and would keep most `unsafe` out of the repository;
+  `PR_SET_PDEATHSIG` still needs a `pre_exec` hook of our own. Decide in T1
   after checking that it is maintained and that its API fits; otherwise use
   `libc` and `windows-sys` directly.
 - **Small models.** Qwen3-0.6B may call tools poorly. If it does, the docs
