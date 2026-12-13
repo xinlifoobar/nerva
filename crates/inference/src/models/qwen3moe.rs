@@ -10,8 +10,9 @@ use crate::error::Result;
 use crate::layers::{self, Matrix, add, matvec, matvecs};
 use crate::models::meta::{Meta, check_grouping};
 use crate::models::{Model, ModelInfo, Scratch};
-use crate::moe::{MoeFfn, RouteTrace};
+use crate::moe::MoeFfn;
 use crate::ops::cpu;
+use crate::trace::RouteTrace;
 use crate::weights::ModelSource;
 
 /// Hyperparameters of a Qwen3 MoE model, read from a [`ModelSource`].
