@@ -4,6 +4,7 @@
 pub mod lfm3;
 pub(crate) mod meta;
 pub mod qwen3;
+pub mod qwen3moe;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use crate::weights::ModelSource;
 
 use lfm3::Lfm3;
 use qwen3::Qwen3;
+use qwen3moe::Qwen3Moe;
 
 /// What callers need to know about a loaded model, whatever its architecture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,9 +128,10 @@ pub struct Scratch {
     pub(crate) attn: Vec<f32>,
     /// One row of scores per query head.
     pub(crate) scores: Vec<f32>,
-    /// The feed-forward gate branch.
+    /// The feed-forward gate branch: one for a dense layer, one segment per
+    /// chosen expert for an MoE layer.
     pub(crate) gate: Vec<f32>,
-    /// The feed-forward up branch.
+    /// The feed-forward up branch, sized like `gate`.
     pub(crate) up: Vec<f32>,
     /// One output gate per query head; empty unless the architecture gates
     /// attention heads.
@@ -139,6 +142,16 @@ pub struct Scratch {
     /// A short convolution's output, one value per channel; empty unless the
     /// architecture has convolution layers.
     pub(crate) conv: Vec<f32>,
+    /// One router score per expert, then its softmax in place; empty unless
+    /// the architecture has MoE layers.
+    pub(crate) probs: Vec<f32>,
+    /// The experts this token runs, best first.
+    pub(crate) chosen: Vec<usize>,
+    /// Their gate weights, in the same order.
+    pub(crate) weights: Vec<f32>,
+    /// Each chosen expert's output, `[n_experts_used][hidden_size]`, before
+    /// they are combined.
+    pub(crate) expert_out: Vec<f32>,
 }
 
 impl Scratch {
@@ -169,6 +182,10 @@ impl Scratch {
             head_gate: Vec::new(),
             bcx: Vec::new(),
             conv: Vec::new(),
+            probs: Vec::new(),
+            chosen: Vec::new(),
+            weights: Vec::new(),
+            expert_out: Vec::new(),
         }
     }
 
@@ -184,6 +201,29 @@ impl Scratch {
         self.conv = vec![0.0; channels];
         self
     }
+
+    /// Adds room for a Mixture-of-Experts feed-forward block: the router's
+    /// scores and the chosen experts' outputs.
+    ///
+    /// An expert is the same gated block a dense layer has, so the chosen
+    /// experts' branches go in `gate` and `up`, one segment each; a model
+    /// with MoE layers asks [`Scratch::new`] for no dense width and calls
+    /// this instead.
+    pub fn with_moe(
+        mut self,
+        hidden_size: usize,
+        n_experts: usize,
+        n_experts_used: usize,
+        expert_ff_size: usize,
+    ) -> Self {
+        self.probs = vec![0.0; n_experts];
+        self.chosen = vec![0; n_experts_used];
+        self.weights = vec![0.0; n_experts_used];
+        self.gate = vec![0.0; n_experts_used * expert_ff_size];
+        self.up = vec![0.0; n_experts_used * expert_ff_size];
+        self.expert_out = vec![0.0; n_experts_used * hidden_size];
+        self
+    }
 }
 
 /// Loads a model from any source, choosing the architecture from
@@ -195,6 +235,7 @@ pub fn load(src: &impl ModelSource) -> Result<Arc<dyn Model>> {
     let arch: &str = src.require("general.architecture")?;
     match arch {
         "qwen3" => Ok(Arc::new(Qwen3::from_source(src)?)),
+        "qwen3moe" => Ok(Arc::new(Qwen3Moe::from_source(src)?)),
         "lfm3" => Ok(Arc::new(Lfm3::from_source(src)?)),
         _ => Err(Error::UnsupportedArchitecture(arch.into())),
     }

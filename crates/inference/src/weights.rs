@@ -262,6 +262,45 @@ impl Tensor {
     pub fn bytes(&self) -> &[u8] {
         &(*self.buf).as_ref()[self.range.clone()]
     }
+
+    /// Entry `index` of the outermost dimension, as a tensor of the remaining
+    /// dimensions.
+    ///
+    /// This is how a model reads one expert out of a stacked MoE weight: GGUF
+    /// stores a layer's experts as one tensor of shape
+    /// `[n_experts, rows, cols]`, and each expert's own `[rows, cols]` matrix
+    /// is a contiguous run of it. Rows are whole blocks, so every entry starts
+    /// on a block boundary and the matmul kernels take the slice unchanged.
+    ///
+    /// Fails if the tensor has one dimension or fewer, or `index` is past the
+    /// outermost one.
+    pub fn entry(&self, index: usize) -> Result<Self> {
+        let (&outer, shape) = self
+            .shape
+            .split_first()
+            .ok_or_else(|| Error::InvalidTensor("a scalar tensor has no entries".into()))?;
+        if shape.is_empty() {
+            return Err(Error::InvalidTensor(
+                "a one-dimensional tensor has no entries".into(),
+            ));
+        }
+        if index >= outer {
+            return Err(Error::InvalidTensor(format!(
+                "entry {index} is outside a tensor of shape {:?}",
+                self.shape
+            )));
+        }
+        // `Tensor::new` checked that the whole tensor's bytes divide evenly
+        // among the entries, so this is exact.
+        let bytes = self.range.len() / outer;
+        let start = self.range.start + index * bytes;
+        Tensor::new(
+            self.dtype,
+            shape.to_vec(),
+            self.buf.clone(),
+            start..start + bytes,
+        )
+    }
 }
 
 impl std::fmt::Debug for Tensor {
@@ -445,6 +484,28 @@ mod tests {
             Tensor::new(TensorType::F32, vec![2, 2], buf, 8..24),
             Err(Error::InvalidTensor(_))
         ));
+    }
+
+    #[test]
+    fn entry_slices_the_outermost_dimension() {
+        // Three 2x32 Q4_0 matrices, as GGUF stores a layer's experts.
+        let rows = 2 * 18;
+        let buf: SharedBytes = Arc::new((0..3 * rows).map(|i| i as u8).collect::<Vec<u8>>());
+        let t = Tensor::new(TensorType::Q4_0, vec![3, 2, 32], buf, 0..3 * rows).unwrap();
+        let e = t.entry(1).unwrap();
+        assert_eq!((e.dtype(), e.shape()), (TensorType::Q4_0, &[2, 32][..]));
+        assert_eq!(e.bytes(), &t.bytes()[rows..2 * rows]);
+        // An entry of an entry is one row.
+        assert_eq!(e.entry(0).unwrap().shape(), &[32]);
+    }
+
+    #[test]
+    fn entry_rejects_flat_tensors_and_bad_indices() {
+        let buf: SharedBytes = Arc::new(vec![0u8; 16]);
+        let t = Tensor::new(TensorType::F32, vec![2, 2], buf.clone(), 0..16).unwrap();
+        assert!(matches!(t.entry(2), Err(Error::InvalidTensor(_))));
+        let flat = Tensor::new(TensorType::F32, vec![4], buf, 0..16).unwrap();
+        assert!(matches!(flat.entry(0), Err(Error::InvalidTensor(_))));
     }
 
     #[test]
