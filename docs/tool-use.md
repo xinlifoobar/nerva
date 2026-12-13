@@ -1,7 +1,7 @@
 # Tool use design
 
-> **Status:** design only. Nothing here is implemented yet. See
-> [Milestones](#milestones).
+> **Status:** T1 (`agent-sandbox`) is implemented; the rest is design only.
+> See [Milestones](#milestones).
 
 This document describes how Nerva becomes an agent: a model that can call
 tools, a harness that runs them inside a sandbox and feeds the results back,
@@ -514,10 +514,18 @@ pub struct Output {
   before `exec`, which makes it the leader of a new session and process group
   and detaches it from the terminal, so a command cannot read the user's TTY
   (an `ssh` password prompt, say) and the whole group can be signalled. On
-  Windows the child is put in a Job Object with `KILL_ON_JOB_CLOSE`. Both need
-  a few lines of platform code, which is the one place that may need `unsafe`
-  (scoped `#[allow(unsafe_code)]`, with a `// SAFETY:` comment). See
-  [Open questions](#open-questions) for whether a crate does this for us.
+  Windows the child is started suspended, put in a Job Object with
+  `KILL_ON_JOB_CLOSE`, then resumed, so it cannot start a process before it is
+  in the job. The platform code sits behind two crate-private traits, `Os`
+  (prepare the command, take hold of the spawned child's tree, spell a
+  canonical path simply: Windows drops the `\\?\` prefix that `cmd.exe`
+  refuses as a working directory) and
+  `ProcessTree` (terminate, kill, kill on drop), with one implementation per
+  platform in `sys/unix.rs` and `sys/windows.rs`; `run` is written against the
+  traits only. Those two files are the only `unsafe` in the crate
+  (module-scoped `#[allow(unsafe_code)]`, a `// SAFETY:` comment on each
+  block). See [Open questions](#open-questions) for why no crate does this
+  for us.
 - **stdin.** With `stdin: None` the child gets a null stdin, not an inherited
   or open pipe. A command that probes stdin (`rg` does) or waits for input
   would otherwise hang until the timeout.
@@ -783,7 +791,7 @@ each other and can go in parallel, and so do T4 and T5 once T3 is in.
 
 | Milestone | Crate | Scope | Done when |
 |---|---|---|---|
-| **T1: sandbox** | `agent-sandbox` | `Sandbox`, `Limits`, `CommandSpec`, `Output`; `run` with timeout, cancel, kill on drop, output cap and drain limit, null stdin, cleared environment, `setsid` and `PR_SET_PDEATHSIG` on Unix and Job Objects on Windows; `resolve` | Sandbox tests pass on Linux and Windows CI, including timeout, cancel and drop on an orphaned child |
+| **T1: sandbox** (done) | `agent-sandbox` | `Sandbox`, `Limits`, `CommandSpec`, `Output`; `run` with timeout, cancel, kill on drop, output cap and drain limit, null stdin, cleared environment, `setsid` and `PR_SET_PDEATHSIG` on Unix and Job Objects on Windows; `resolve` | Sandbox tests pass on Linux and Windows CI, including timeout, cancel and drop on an orphaned child |
 | **T2: tool calls in `inference`** | `inference` | IR fields (`tools`, `tool_calls`, `tool_call_id`, `Role::Tool`, `StopReason::ToolUse`, `StreamEvent::ToolCall`); rendering them with the chat template; `ToolCallFormat` detection and both parsers; the fixture script | Rendered prompts match `transformers` for Qwen3 and LFM3; parser tests pass; prompts without tools are unchanged |
 | **T3: server** | `inference-server` | IR endpoint JSON and validation; call ids; holding back the marker, collecting and parsing calls in `Generator::run`; the `tool_call` event | Generation-path and endpoint tests pass; a `curl` against Qwen3-4B with a tool returns a parsed call |
 | **T4: Messages API tools** | `inference-server` | `tools`, `tool_choice` (`auto`, `none`, `disable_parallel_tool_use`), `tool_use` and `tool_result` blocks, `stop_reason: "tool_use"`, streamed `tool_use` blocks; accept and ignore `cache_control` and `metadata`; update inference-server.md | Messages API tests pass; a Messages API agent harness pointed at `nerva-server` with Qwen3-4B completes a turn that calls a tool |
@@ -793,12 +801,13 @@ each other and can go in parallel, and so do T4 and T5 once T3 is in.
 
 ## Open questions
 
-- **Process-tree kill: our own code or a crate.** `process-wrap` (successor of
-  `command-group`) wraps tokio commands with Unix process groups and Windows
-  Job Objects, and would keep most `unsafe` out of the repository;
-  `PR_SET_PDEATHSIG` still needs a `pre_exec` hook of our own. Decide in T1
-  after checking that it is maintained and that its API fits; otherwise use
-  `libc` and `windows-sys` directly.
+- **Process-tree kill: our own code or a crate.** Decided in T1: our own code
+  on `libc` and `windows-sys`, both already in the dependency tree through
+  tokio. `process-wrap` (successor of `command-group`) does not fit: its
+  process-group child's `wait` blocks reaping the whole group, so a lingering
+  grandchild would hang `run` past the drain limit; it does not kill the
+  group on drop; and `PR_SET_PDEATHSIG` would still need a `pre_exec` hook of
+  our own.
 - **Small models.** Qwen3-0.6B may call tools poorly. If it does, the docs
   should point to Qwen3-4B for agent use, rather than adding workarounds to
   the parser.

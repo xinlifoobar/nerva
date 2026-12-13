@@ -12,8 +12,9 @@ sandbox, and the whole stack lives in one Rust workspace.
 > takes and returns the internal representation (IR) as JSON, whole or
 > streamed ([docs/inference-server.md](docs/inference-server.md)).
 > `harness-core` calls models through that IR endpoint, and `cli` is a chat
-> REPL over it. `agent-sandbox` and `harness-plugin` are still empty; tool use
-> is designed in [docs/tool-use.md](docs/tool-use.md).
+> REPL over it. `agent-sandbox` runs commands with a timeout, capped output
+> and a kill of the whole process tree; `harness-plugin` is still empty. Tool
+> use is designed in [docs/tool-use.md](docs/tool-use.md).
 
 ## Principles
 
@@ -147,7 +148,7 @@ real-model tests; see [CONTRIBUTING.md](CONTRIBUTING.md#python-scripts).
 ## Roadmap
 
 1. **Bootstrap** (done): workspace, tooling, docs, CI.
-2. **Sandbox and harness foundations** (in progress): command execution with timeouts in `agent-sandbox`; events, sessions and a minimal ReAct loop in `harness-core`. The model provider and in-memory sessions keyed by id are done: `harness-core` calls models through `inference-server`'s IR endpoint. Tool calling, the sandbox and the agent loop are designed in [docs/tool-use.md](docs/tool-use.md).
+2. **Sandbox and harness foundations** (in progress): command execution with timeouts in `agent-sandbox`; events, sessions and a minimal ReAct loop in `harness-core`. Command execution in `agent-sandbox` (tool-use milestone T1) is done. The model provider and in-memory sessions keyed by id are done: `harness-core` calls models through `inference-server`'s IR endpoint. Tool calling, the sandbox and the agent loop are designed in [docs/tool-use.md](docs/tool-use.md).
 3. **Plugins**: plugin API, tool registration and a first set of official tools in `harness-plugin`.
 4. **CLI/TUI** (in progress): interactive REPL with streaming output and tool-call/plan views in `cli`. A plain line REPL for multi-turn chat with streamed replies is done.
 5. **Inference, dense models** (in progress): model loading, tokenizer, attention, KV cache and sampling in `inference`. GGUF loading, a CPU forward pass that matches `transformers`, and the tokenizer are done.
