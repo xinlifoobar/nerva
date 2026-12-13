@@ -211,17 +211,9 @@ impl Model for Qwen3Moe {
             matvec(&layer.o, &s.attn, &mut s.out);
             add(&mut s.x, &s.out);
 
-            // Feed-forward block: router and experts. Destructured so the
-            // normalised input, the MoE buffers and the output are borrowed
-            // one by one.
+            // Feed-forward block: router and experts.
             cpu::rms_norm(&s.x, &layer.ffn_norm, eps, &mut s.xn);
-            {
-                let Scratch { xn, out, moe, .. } = &mut *s;
-                let moe = moe
-                    .as_mut()
-                    .expect("new_scratch always adds the MoE buffers");
-                layer.ffn.forward(xn, moe, out);
-            }
+            layer.ffn.forward(s);
             add(&mut s.x, &s.out);
         }
 

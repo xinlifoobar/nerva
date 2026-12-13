@@ -12,6 +12,7 @@
 
 use crate::error::{Error, Result};
 use crate::layers::{self, Ffn, Matrix, matvec, swiglu};
+use crate::models::Scratch;
 use crate::ops::cpu;
 use crate::weights::ModelSource;
 
@@ -19,43 +20,6 @@ use crate::weights::ModelSource;
 /// of the chosen gate weights to before dividing by it. Kept the same so our
 /// numerics stay comparable with its CPU backend.
 const WEIGHT_SUM_FLOOR: f32 = 1.0 / 16384.0;
-
-/// The buffers one [`MoeFfn::forward`] needs, reused by every token.
-#[derive(Debug)]
-pub(crate) struct MoeScratch {
-    /// One router score per expert, then its softmax in place. [`top_k`]
-    /// consumes it, so it is rewritten every call.
-    probs: Vec<f32>,
-    /// The chosen experts, best first.
-    chosen: Vec<usize>,
-    /// Their gate weights, in the same order.
-    weights: Vec<f32>,
-    /// The gate branch of each chosen expert, `[n_experts_used][n_ff_exp]`.
-    gate: Vec<f32>,
-    /// The up branch of each chosen expert, `[n_experts_used][n_ff_exp]`.
-    up: Vec<f32>,
-    /// The output of each chosen expert, `[n_experts_used][hidden_size]`.
-    down: Vec<f32>,
-}
-
-impl MoeScratch {
-    /// Buffers for a model of these widths.
-    pub(crate) fn new(
-        hidden_size: usize,
-        n_experts: usize,
-        n_experts_used: usize,
-        n_ff_exp: usize,
-    ) -> Self {
-        MoeScratch {
-            probs: vec![0.0; n_experts],
-            chosen: vec![0; n_experts_used],
-            weights: vec![0.0; n_experts_used],
-            gate: vec![0.0; n_experts_used * n_ff_exp],
-            up: vec![0.0; n_experts_used * n_ff_exp],
-            down: vec![0.0; n_experts_used * hidden_size],
-        }
-    }
-}
 
 /// One MoE feed-forward block: a layer's router and experts.
 #[derive(Debug)]
@@ -110,13 +74,32 @@ impl MoeFfn {
         })
     }
 
-    /// Runs the block on `x`, into `out`.
-    pub(crate) fn forward(&self, x: &[f32], s: &mut MoeScratch, out: &mut [f32]) {
+    /// Runs the block on the normalised hidden state in `s.xn`, writing the
+    /// block's output to `s.out`.
+    ///
+    /// Takes the whole [`Scratch`] rather than each buffer, as
+    /// [`layers::attend`] does: the block uses six of them, and which ones is
+    /// its own business.
+    pub(crate) fn forward(&self, s: &mut Scratch) {
         let (k, n_ff) = (self.n_experts_used, self.n_ff_exp);
-        let chosen = &mut s.chosen[..k];
-        let weights = &mut s.weights[..k];
+        // Destructured so the input, the router's scores and the experts'
+        // branches are borrowed one by one.
+        let Scratch {
+            xn: x,
+            out,
+            gate,
+            up,
+            probs,
+            chosen,
+            weights,
+            expert_out,
+            ..
+        } = s;
+        let x = &x[..];
+        let chosen = &mut chosen[..k];
+        let weights = &mut weights[..k];
 
-        let probs = &mut s.probs[..self.experts.len()];
+        let probs = &mut probs[..self.experts.len()];
         matvec(&self.router, x, probs);
         // Softmax over every expert, then pick among the probabilities: the
         // order llama.cpp and `transformers` both use.
@@ -127,8 +110,8 @@ impl MoeFfn {
         // The chosen experts' gate and up rows all read the same `x`, so they
         // go into one call: it quantises `x` once and forks the pool once for
         // every row of all of them.
-        let gate = &mut s.gate[..k * n_ff];
-        let up = &mut s.up[..k * n_ff];
+        let gate = &mut gate[..k * n_ff];
+        let up = &mut up[..k * n_ff];
         layers::matvecs_dyn(
             x,
             chosen
@@ -147,18 +130,19 @@ impl MoeFfn {
 
         // Each down projection has its own input, so these cannot share a
         // call. Every one is still row-parallel inside.
-        let down = &mut s.down[..k * out.len()];
+        let hidden = out.len();
+        let expert_out = &mut expert_out[..k * hidden];
         for ((&e, gate), down) in chosen
             .iter()
             .zip(gate.chunks_exact(n_ff))
-            .zip(down.chunks_exact_mut(out.len()))
+            .zip(expert_out.chunks_exact_mut(hidden))
         {
             matvec(&self.experts[e].down, gate, down);
         }
 
         // Combine in rank order, so the sum is the same every run.
         out.fill(0.0);
-        for (&w, down) in weights.iter().zip(down.chunks_exact(out.len())) {
+        for (&w, down) in weights.iter().zip(expert_out.chunks_exact(hidden)) {
             for (o, d) in out.iter_mut().zip(down) {
                 *o += w * d;
             }
