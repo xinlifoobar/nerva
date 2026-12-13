@@ -129,5 +129,6 @@ IR endpoint, whole or streamed, and `session::Sessions`, in-memory conversations
 `SessionId` and owned by the front end (no global state). `cli` is a plain line
 REPL over those sessions: multi-turn chat, printing replies as they stream in, with `/new`,
 `/switch` and `/clear`. `harness-plugin` and `agent-sandbox` are still
-bootstrap only (`lib.rs` with crate docs). See the
+bootstrap only (`lib.rs` with crate docs). Tool use across all crates is
+designed in [tool-use.md](tool-use.md). See the
 [README roadmap](../README.md#roadmap) for the planned order of work.
