@@ -196,6 +196,7 @@ fn run(a: &Args) -> Result<(), Box<dyn Error>> {
         out.stop
     );
     if let Some(trace) = &trace {
+        trace.write_summary(&mut io::stderr())?;
         // Flushed by hand: dropping a `BufWriter` discards the error from
         // its last write, which is the one that says the file is short.
         if let Some((path, mut out)) = counts_file {
