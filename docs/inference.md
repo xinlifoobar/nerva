@@ -159,7 +159,8 @@ the experts that are actually hot. Instead:
   not start cold. `RouteTrace` (M2) writes them: `generate --route-counts FILE`
   saves each `(layer, expert)` use count as JSON, and `--route-trace FILE`
   every token's choice as JSON Lines, for looking at how routing moves over a
-  sequence.
+  sequence. Either option also prints one line saying how much of the model the
+  run touched and where it concentrated.
 
 **Copy path.**
 

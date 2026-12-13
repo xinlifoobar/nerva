@@ -116,6 +116,34 @@ impl RouteTrace {
             .sum()
     }
 
+    /// Writes one line saying how much of the model the run touched and
+    /// where it concentrated.
+    ///
+    /// The counts answer this too, but only through a script; the `generate`
+    /// tool prints this beside its timings, so a run says something about its
+    /// routing without one. Ties for the hottest go to the lower layer, then
+    /// the lower expert, the way the router's own top-k breaks them.
+    pub fn write_summary(&self, w: &mut impl Write) -> io::Result<()> {
+        let count = |c: &AtomicU32| c.load(Ordering::Relaxed);
+        let used = self.counts.iter().filter(|c| count(c) > 0).count();
+        let mut hottest = 0;
+        for (i, c) in self.counts.iter().enumerate() {
+            if count(c) > count(&self.counts[hottest]) {
+                hottest = i;
+            }
+        }
+        writeln!(
+            w,
+            "routing: {} expert uses, {used}/{} (layer, expert) slots touched, \
+             hottest L{}/E{} {}x",
+            self.total(),
+            self.counts.len(),
+            hottest / self.n_experts,
+            hottest % self.n_experts,
+            count(&self.counts[hottest]),
+        )
+    }
+
     /// Writes the counts as one JSON object: the two sizes, then
     /// `counts[layer][expert]`.
     ///
@@ -213,6 +241,32 @@ mod tests {
         );
         // Detail does not replace the counts.
         assert_eq!(t.total(), 4);
+    }
+
+    #[test]
+    fn summary_names_the_hottest_slot() {
+        let t = RouteTrace::new(2, 4);
+        t.record(0, 0, &[3, 1], &[0.6, 0.4]);
+        t.record(1, 0, &[3, 3], &[0.5, 0.5]);
+        t.record(0, 1, &[3, 0], &[0.9, 0.1]);
+
+        let mut out = Vec::new();
+        t.write_summary(&mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "routing: 6 expert uses, 4/8 (layer, expert) slots touched, hottest L0/E3 2x\n"
+        );
+    }
+
+    /// A trace of a run that routed nothing still writes a line.
+    #[test]
+    fn summary_of_an_empty_run_is_all_zeroes() {
+        let mut out = Vec::new();
+        RouteTrace::new(2, 4).write_summary(&mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "routing: 0 expert uses, 0/8 (layer, expert) slots touched, hottest L0/E0 0x\n"
+        );
     }
 
     #[test]
