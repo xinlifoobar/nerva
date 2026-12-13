@@ -155,8 +155,12 @@ the experts that are actually hot. Instead:
 - At most K experts are promoted per token (configurable). This bounds PCIe
   traffic, and also the RAM bandwidth that the copies take away from CPU expert
   compute.
-- At startup the cache is filled from recorded routing statistics (see M2), so
-  it does not start cold.
+- At startup the cache is filled from recorded routing statistics, so it does
+  not start cold. `RouteTrace` (M2) writes them: `generate --route-counts FILE`
+  saves each `(layer, expert)` use count as JSON, and `--route-trace FILE`
+  every token's choice as JSON Lines, for looking at how routing moves over a
+  sequence. Either option also prints one line saying how much of the model the
+  run touched and where it concentrated.
 
 **Copy path.**
 
@@ -306,7 +310,8 @@ and a test builds a model from an in-memory source to keep it that way.
 | `ops::cpu` | matmul (including quantised), RMSNorm, RoPE (with optional per-pair frequency factors), softmax, SiLU, sigmoid. Scalar reference kernels, plus SIMD dot products in `ops::cpu::simd` that are tested against them |
 | `ops::cuda` | GPU kernels, behind the `cuda` feature (from M3) |
 | `cache` | `Cache`: per-layer state for one sequence, allocated from each model's `LayerCacheSpec`s (`Full`, `Sliding`, `Conv`). Contiguous KV buffers, no paging |
-| `moe` | Router, top-k selection, expert placement and caching (from M2) |
+| `moe` | Router, top-k selection and the experts a token runs. Expert placement and caching join it from M4 |
+| `trace` | `RouteTrace`: how often each expert was used, and optionally every token's choice. Observation, so it is apart from `moe`; the counts warm M4's expert cache |
 | `sampler` | Greedy first, then temperature and top-p |
 | `engine` | Single-sequence generate loop with streaming output |
 

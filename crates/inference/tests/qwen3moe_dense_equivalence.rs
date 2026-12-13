@@ -6,12 +6,15 @@
 //! right for that to hold, and the attention half is shared code. The real
 //! model is checked against `transformers` and llama.cpp by
 //! `tests/qwen3moe_tiny.rs`.
+//!
+//! The same models are used to check what a pass records in a
+//! [`RouteTrace`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use inference::weights::{SharedBytes, Value};
-use inference::{Error, Model, ModelSource, Qwen3, Qwen3Moe, Tensor, TensorType};
+use inference::{Error, Model, ModelSource, Qwen3, Qwen3Moe, RouteTrace, Tensor, TensorType};
 
 const VOCAB: usize = 5;
 const HIDDEN: usize = 4;
@@ -287,4 +290,51 @@ fn rejects_a_missing_expert_tensor() {
         Qwen3Moe::from_source(&source),
         Err(Error::MissingTensor(name)) if name == "blk.0.ffn_up_exps.weight"
     ));
+}
+
+/// Every layer records every token's routing, and nothing else.
+#[test]
+fn a_pass_records_what_it_routed() {
+    const USED: usize = 2;
+    let trace = Arc::new(RouteTrace::new(1, N_EXPERTS).with_detail());
+    let moe = Qwen3Moe::from_source(&moe_source(USED))
+        .unwrap()
+        .with_route_trace(trace.clone());
+    logits(&moe);
+
+    // One record per layer per token, each naming `USED` experts. The
+    // models here have one layer.
+    assert_eq!(trace.total() as usize, TOKENS.len() * USED);
+    let mut detail = Vec::new();
+    trace.write_detail(&mut detail).unwrap();
+    let lines: Vec<&str> = std::str::from_utf8(&detail).unwrap().lines().collect();
+    assert_eq!(lines.len(), TOKENS.len());
+    assert!(
+        lines[0].starts_with(r#"{"pos":0,"layer":0,"experts":[0,1]"#),
+        "{}",
+        lines[0]
+    );
+
+    // A router of zeros picks the first `USED` experts, and only those.
+    assert_eq!(trace.count(0, 0), TOKENS.len() as u32);
+    assert_eq!(trace.count(0, 1), TOKENS.len() as u32);
+    for e in USED..N_EXPERTS {
+        assert_eq!(trace.count(0, e), 0, "expert {e} was never chosen");
+    }
+}
+
+/// A model records only into the trace it was given: a pass by a model
+/// without one leaves another trace untouched.
+#[test]
+fn a_model_without_a_trace_records_nothing() {
+    let trace = Arc::new(RouteTrace::new(1, N_EXPERTS));
+    let traced = Qwen3Moe::from_source(&moe_source(2))
+        .unwrap()
+        .with_route_trace(trace.clone());
+    let untraced = Qwen3Moe::from_source(&moe_source(2)).unwrap();
+
+    logits(&untraced);
+    assert_eq!(trace.total(), 0);
+    logits(&traced);
+    assert!(trace.total() > 0);
 }

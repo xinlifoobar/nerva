@@ -43,10 +43,11 @@ pub mod error;
 pub mod gguf;
 mod layers;
 pub mod models;
-mod moe;
+pub mod moe;
 pub mod ops;
 pub mod sampler;
 pub mod tokenizer;
+pub mod trace;
 pub mod weights;
 
 pub use cache::{Cache, LayerCacheSpec};
@@ -60,4 +61,5 @@ pub use models::qwen3moe::{Qwen3Moe, Qwen3MoeConfig};
 pub use models::{Model, ModelInfo, Scratch, load, load_file};
 pub use sampler::Sampler;
 pub use tokenizer::Tokenizer;
+pub use trace::RouteTrace;
 pub use weights::{ModelSource, Tensor, TensorType};

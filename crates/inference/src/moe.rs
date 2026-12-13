@@ -40,6 +40,12 @@ pub(crate) struct MoeScratch {
 }
 
 impl MoeScratch {
+    /// What the last [`MoeFfn::forward`] chose: the experts, best first, and
+    /// their gate weights. Empty for a model without MoE layers.
+    pub(crate) fn routed(&self) -> (&[usize], &[f32]) {
+        (&self.chosen, &self.weights)
+    }
+
     /// Buffers for a router over `n_experts` that picks `n_experts_used`.
     pub(crate) fn new(hidden_size: usize, n_experts: usize, n_experts_used: usize) -> Self {
         MoeScratch {
@@ -224,8 +230,12 @@ mod tests {
 
     #[test]
     fn normalise_makes_weights_sum_to_one() {
+        // Compared exactly, which holds for a reason rather than by luck:
+        // these three f32s sum to exactly 1.0, so dividing by that sum
+        // returns each one unchanged.
         let mut weights = [0.5f32, 0.3, 0.2];
         normalise(&mut weights);
+        assert_eq!(weights.iter().sum::<f32>(), 1.0);
         assert_eq!(weights, [0.5, 0.3, 0.2]);
         let mut weights = [0.2f32, 0.2];
         normalise(&mut weights);

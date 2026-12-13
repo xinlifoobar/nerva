@@ -3,6 +3,8 @@
 //! The layers are Qwen3's, with the feed-forward block replaced by a router
 //! and experts ([`crate::moe`]). Every layer is an MoE layer.
 
+use std::sync::Arc;
+
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::Result;
 use crate::layers::{self, Matrix, add, matvec, matvecs};
@@ -10,6 +12,7 @@ use crate::models::meta::{Meta, check_grouping};
 use crate::models::{Model, ModelInfo, Scratch};
 use crate::moe::MoeFfn;
 use crate::ops::cpu;
+use crate::trace::RouteTrace;
 use crate::weights::ModelSource;
 
 /// Hyperparameters of a Qwen3 MoE model, read from a [`ModelSource`].
@@ -90,12 +93,24 @@ pub struct Qwen3Moe {
     layers: Vec<Layer>,
     output_norm: Vec<f32>,
     output: Matrix,
+    /// Where to record what each layer routed, if anybody asked.
+    trace: Option<Arc<RouteTrace>>,
 }
 
 impl Qwen3Moe {
     /// The model's hyperparameters.
     pub fn config(&self) -> &Qwen3MoeConfig {
         &self.config
+    }
+
+    /// Records every layer's routing into `trace` as this model runs.
+    ///
+    /// The counts warm M4's expert cache, and the optional per-token detail
+    /// shows how routing moves over a sequence. Size the trace from
+    /// [`config`](Qwen3Moe::config): `n_layers` by `n_experts`.
+    pub fn with_route_trace(mut self, trace: Arc<RouteTrace>) -> Self {
+        self.trace = Some(trace);
+        self
     }
 }
 
@@ -146,6 +161,7 @@ impl Model for Qwen3Moe {
             layers,
             output_norm,
             output,
+            trace: None,
         })
     }
 
@@ -221,6 +237,12 @@ impl Model for Qwen3Moe {
             // Feed-forward block: router and experts.
             cpu::rms_norm(&s.x, &layer.ffn_norm, eps, &mut s.xn);
             layer.ffn.forward(&s.xn, &mut s.ffn, &mut s.moe, &mut s.out);
+            if let Some(trace) = &self.trace {
+                // The buffers still hold this layer's choice, so recording
+                // costs a read rather than a second pass through the router.
+                let (experts, weights) = s.moe.routed();
+                trace.record(l, pos, experts, weights);
+            }
             add(&mut s.x, &s.out);
         }
 
