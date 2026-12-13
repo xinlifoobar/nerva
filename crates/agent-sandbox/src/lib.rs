@@ -9,14 +9,17 @@
 //! This is not a security boundary: the root only sets the working directory
 //! and what [`Sandbox::resolve`] accepts. See `docs/tool-use.md`.
 
+mod error;
 mod run;
 mod sys;
+mod utils;
 
-use std::fmt;
 use std::future::Future;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+pub use error::SandboxError;
+use utils::canonicalize;
 
 /// Where and how commands run. Cheap to clone.
 #[derive(Debug, Clone)]
@@ -85,55 +88,6 @@ pub struct Output {
     pub duration: Duration,
 }
 
-/// Why a command could not be run. A command that runs and fails is not an
-/// error: see [`Output::exit_code`].
-#[derive(Debug)]
-pub enum SandboxError {
-    /// An operating-system call failed.
-    Io {
-        /// What was being done.
-        context: String,
-        /// The underlying error.
-        source: io::Error,
-    },
-    /// The path leaves the root once `..` and symlinks are resolved.
-    OutsideRoot(PathBuf),
-    /// The root given to [`Sandbox::new`] is not a directory.
-    RootNotADirectory(PathBuf),
-}
-
-impl SandboxError {
-    fn io(context: impl Into<String>, source: io::Error) -> Self {
-        Self::Io {
-            context: context.into(),
-            source,
-        }
-    }
-}
-
-impl fmt::Display for SandboxError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io { context, source } => write!(f, "{context}: {source}"),
-            Self::OutsideRoot(path) => {
-                write!(f, "{} is outside the sandbox root", path.display())
-            }
-            Self::RootNotADirectory(path) => {
-                write!(f, "sandbox root {} is not a directory", path.display())
-            }
-        }
-    }
-}
-
-impl std::error::Error for SandboxError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-}
-
 impl Sandbox {
     /// Commands run with `root` as their working directory, unless a request
     /// names a directory inside it.
@@ -182,33 +136,6 @@ impl Sandbox {
     ) -> Result<Output, SandboxError> {
         run::run::<sys::Current>(self, cmd, cancel).await
     }
-}
-
-/// `fs::canonicalize`, minus Windows' `\\?\` prefix on drive paths: `cmd.exe`
-/// refuses such a working directory and falls back to the Windows directory.
-fn canonicalize(path: &Path) -> Result<PathBuf, SandboxError> {
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|e| SandboxError::io(format!("resolving {}", path.display()), e))?;
-    Ok(simplify(canonical))
-}
-
-#[cfg(windows)]
-fn simplify(path: PathBuf) -> PathBuf {
-    use std::path::{Component, Prefix};
-    let mut components = path.components();
-    if let Some(Component::Prefix(prefix)) = components.next()
-        && let Prefix::VerbatimDisk(drive) = prefix.kind()
-    {
-        let mut simple = PathBuf::from(format!("{}:", char::from(drive)));
-        simple.extend(components);
-        return simple;
-    }
-    path
-}
-
-#[cfg(not(windows))]
-fn simplify(path: PathBuf) -> PathBuf {
-    path
 }
 
 #[cfg(test)]

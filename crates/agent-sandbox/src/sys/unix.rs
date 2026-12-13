@@ -5,6 +5,7 @@
 #![allow(unsafe_code)]
 
 use std::io;
+use std::path::PathBuf;
 
 use tokio::process::{Child, Command};
 
@@ -47,6 +48,11 @@ impl Os for Unix {
         // `setsid` made the child the leader of a group whose id is its pid.
         let pgid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
         Ok(Group { pgid })
+    }
+
+    /// Canonical Unix paths are already as simple as they get.
+    fn simplify_path(path: PathBuf) -> PathBuf {
+        path
     }
 }
 

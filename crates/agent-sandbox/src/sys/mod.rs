@@ -3,6 +3,7 @@
 //! so the platform code is the few calls that differ and nothing else.
 
 use std::io;
+use std::path::PathBuf;
 
 use tokio::process::{Child, Command};
 
@@ -37,6 +38,10 @@ pub(crate) trait Os {
     /// Takes hold of the tree of a child just spawned from a command that
     /// went through `prepare`. On error the caller kills the child.
     fn attach(child: &Child) -> io::Result<Self::Tree>;
+
+    /// The simplest spelling of a canonical path that still names the same
+    /// file, for use as a working directory and in comparisons.
+    fn simplify_path(path: PathBuf) -> PathBuf;
 }
 
 /// A running command's process tree. Dropping it kills whatever is still in

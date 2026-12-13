@@ -517,7 +517,9 @@ pub struct Output {
   Windows the child is started suspended, put in a Job Object with
   `KILL_ON_JOB_CLOSE`, then resumed, so it cannot start a process before it is
   in the job. The platform code sits behind two crate-private traits, `Os`
-  (prepare the command, take hold of the spawned child's tree) and
+  (prepare the command, take hold of the spawned child's tree, spell a
+  canonical path simply: Windows drops the `\\?\` prefix that `cmd.exe`
+  refuses as a working directory) and
   `ProcessTree` (terminate, kill, kill on drop), with one implementation per
   platform in `sys/unix.rs` and `sys/windows.rs`; `run` is written against the
   traits only. Those two files are the only `unsafe` in the crate

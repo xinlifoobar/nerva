@@ -7,6 +7,7 @@
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Component, PathBuf, Prefix};
 
 use tokio::process::{Child, Command};
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -81,6 +82,21 @@ impl Os for Windows {
         }
         resume_threads(pid)?;
         Ok(job)
+    }
+
+    /// Drops the `\\?\` prefix that `fs::canonicalize` puts on drive paths:
+    /// `cmd.exe` refuses such a working directory and falls back to the
+    /// Windows directory. Other verbatim forms (`\\?\UNC\...`) are kept.
+    fn simplify_path(path: PathBuf) -> PathBuf {
+        let mut components = path.components();
+        if let Some(Component::Prefix(prefix)) = components.next()
+            && let Prefix::VerbatimDisk(drive) = prefix.kind()
+        {
+            let mut simple = PathBuf::from(format!("{}:", char::from(drive)));
+            simple.extend(components);
+            return simple;
+        }
+        path
     }
 }
 
