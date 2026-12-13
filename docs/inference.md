@@ -11,7 +11,13 @@
 > chosen at run time, with matvec rows and attention heads spread across
 > cores by rayon. Quantised logits match llama.cpp within its own
 > build-to-build spread (see [Reference checks](#reference-checks)).
-> Everything after M1 is still design.
+> M2 is done: the `moe` module runs a router and its experts in place of the
+> feed-forward block, `models::qwen3moe` is the architecture that uses it, and
+> Qwen3-30B-A3B generates text on the CPU from a `Q4_0` file. `trace` records
+> where a run sent its tokens, which M4's expert cache reads to start warm.
+> The MoE path has no reference-logits fixture yet, so it is pinned against the
+> dense path instead (see [Reference checks](#reference-checks)).
+> Everything after M2 is still design.
 
 This document describes the first version of the `inference` crate: a minimal
 engine that serves a Mixture-of-Experts (MoE) model on one local machine, using
@@ -267,6 +273,16 @@ pinned llama.cpp commit are in
   and a test checks that the `tokenizer` module encodes the prompt to the same
   ids as `transformers`. Point `NERVA_QWEN3_DIR` at the output directory and
   run `cargo test -p inference --release -- --ignored`.
+- **The MoE path has no fixture yet.** The script cannot build one: it
+  quantises only two-dimensional tensors, and its name map cannot turn
+  `transformers`' per-expert parameters into GGUF's fused `ffn_*_exps`
+  tensors. Until it can, `tests/qwen3moe_dense_equivalence.rs` pins the MoE
+  path against the dense one instead, which needs no fixture: with a router of
+  zeros every expert ties, so top-k falls back to expert order, and a model
+  whose chosen experts hold the dense feed-forward's weights must match the
+  dense model **bit for bit**. That covers the router, the top-k tie-break,
+  the weight normalisation and the combination, but not the quantised expert
+  kernels, which only a fixture or a real model exercises.
 
 The quantised `transformers` references keep activations in float, so they
 differ from the engine by design: on Qwen3-0.6B by about 0.6, and by up to 5.0
@@ -288,6 +304,17 @@ backend on the file and writes `<stem>.llama.bin` next to the `.ref.bin`:
   every position, and the best token must agree wherever the reference's lead
   is larger than that.
 
+Qwen3-30B-A3B has no such comparison yet, so the MoE path's evidence on a real
+model is that it generates sense. Converted with llama.cpp's
+`convert_hf_to_gguf.py` and quantised with `llama-quantize --pure Q4_0` (17.2
+GB, every tensor `Q4_0` but the norms and the router, which llama.cpp leaves
+`F32`), `The capital of France is` continues `Paris. The capital of the United
+Kingdom is London. ...`, and the routing counts hold together: 48 layers by 8
+experts a token, no slot outside the top-8 ever touched. The counts are also
+why M4 is worth building — 28 forward passes reached only 2214 of the 6144
+`(layer, expert)` slots, and about eight experts carry half of any one layer's
+traffic.
+
 ## Module layout
 
 All modules live in the `inference` crate. We do not add a backend trait until a
@@ -299,11 +326,13 @@ and a test builds a model from an in-memory source to keep it that way.
 |---|---|
 | `weights` | Format-independent `TensorType`, `Tensor` and the `ModelSource` trait (metadata and tensors by name). Each file format implements it; models only see this |
 | `gguf` | GGUF parsing: metadata and tensor index in file order, every ggml type. `GgufFile` memory-maps the file and implements `ModelSource` with zero-copy tensors. Each index entry holds its `Tensor`, built at parse time for the types the engine can compute; `tensor` lends it or reports the unsupported type |
-| `models` | The `Model` trait (`Arc<dyn Model>`), `ModelInfo`, `Scratch`, and `load`/`load_file`, which pick the architecture from `general.architecture`. An architecture implements `step` and `new_scratch`; `Model::forward` is provided and drives them, so rejecting out-of-range tokens, reserving cache room and stepping one token at a time on a rayon worker are written once. See [model-support.md](model-support.md) |
+| `models` | The `Model` trait (`Arc<dyn Model>`), `ModelInfo`, `Scratch`, and `load`/`load_file`, which pick the architecture from `general.architecture` (`load_traced`/`load_traced_file` pick it too and attach a `RouteTrace`, which needs the concrete architecture that `Arc<dyn Model>` has erased). An architecture implements `step` and `new_scratch`; `Model::forward` is provided and drives them, so rejecting out-of-range tokens, reserving cache room and stepping one token at a time on a rayon worker are written once. See [model-support.md](model-support.md) |
 | `models::meta` | `Meta`: a model's metadata under its architecture's key prefix, with the checks every architecture repeats (non-zero sizes, an even head size equal for keys and values, head counts that group, vocabulary size from `token_embd.weight`) |
 | `models::qwen3` | `Qwen3Config` (hyperparameters, read from any `ModelSource`) and `Qwen3`, the Qwen3 dense forward pass |
+| `models::qwen3moe` | `Qwen3MoeConfig` and `Qwen3Moe`: Qwen3's layers with `moe::MoeFfn` in place of the dense feed-forward, and an optional `RouteTrace` |
 | `models::lfm3` | `Lfm3Config` and `Lfm3`, the LFM3 forward pass: short-convolution, full-attention and sliding-window layers, each layer's mixer an enum |
-| `layers` | Blocks architectures share: `attend` (write the position, then attention over the cached range), `qk_norm_rope`, the `Ffn` SwiGLU block, short convolution, per-head output gate, embedding lookup, and weight helpers (`blk` names, `matrix`, `vector`, `lm_head` with its tied-head fallback) |
+| `load` | A weight by name and shape: `blk` names, `matrix`, `vector`, `floats`, and `lm_head` with its tied-head fallback. Runs while a model is built, where `layers` runs per token |
+| `layers` | Blocks architectures share: the `Attn` block the Qwen3 models run (`qk_norm_rope`, then `attend`, which writes the position and attends over the cached range, then the output projection), the `Ffn` SwiGLU block, short convolution, per-head output gate, embedding lookup. A block reads a normed input and writes an output, leaving the residual stream to the model |
 | `tokenizer` | Wrap the `tokenizers` crate, loading the model's `tokenizer.json` |
 | `chat` | API-independent chat types: `Message`, `Role`, `GenerateRequest`, `GenerateResponse`, `StopReason`, `Usage`. The IR of [inference-server.md](inference-server.md#ir); its JSON form and the endpoint `harness-core` calls are in `inference-server` |
 | `chat_template` | `ChatTemplate`: render a conversation into a prompt with the model's Jinja template (`tokenizer.chat_template`). See [inference-server.md](inference-server.md#chat-template) |
@@ -363,10 +392,10 @@ because a Qwen3 dense model and Qwen3 MoE share everything except the FFN block.
 
 | Milestone | Scope | Done when |
 |---|---|---|
-| **M0: correctness** | GGUF loading, Qwen3-0.6B as `BF16` GGUF, CPU only | Logits match `transformers` within tolerance. CI runs the same check on a randomly initialised 2-layer model |
-| **M0.5: GGUF inspection** | `gguf` header parser and the `gguf-dump` tool: metadata, tensor table, hex dump of any tensor | `gguf-dump` reads real GGUF files and matches llama.cpp's view of them |
-| **M1: dense MVP** | `Q4_0`/`Q8_0` kernels, fast CPU path | Qwen3-4B generates text on the CPU; quantised output matches llama.cpp within tolerance |
-| **M2: MoE on CPU** | Replace the FFN with router + experts; record routing traces | Qwen3-30B-A3B generates text on the CPU; routing traces are saved for analysis |
+| **M0: correctness** ✅ | GGUF loading, Qwen3-0.6B as `BF16` GGUF, CPU only | Logits match `transformers` within tolerance. CI runs the same check on a randomly initialised 2-layer model |
+| **M0.5: GGUF inspection** ✅ | `gguf` header parser and the `gguf-dump` tool: metadata, tensor table, hex dump of any tensor | `gguf-dump` reads real GGUF files and matches llama.cpp's view of them |
+| **M1: dense MVP** ✅ | `Q4_0`/`Q8_0` kernels, fast CPU path | Qwen3-4B generates text on the CPU; quantised output matches llama.cpp within tolerance |
+| **M2: MoE on CPU** ✅ | Replace the FFN with router + experts; record routing traces | Qwen3-30B-A3B generates text on the CPU; routing traces are saved for analysis |
 | **M3: CUDA** | Attention, router, LM head and KV cache on the GPU; experts stay on the CPU | Same outputs as M2, faster prefill and decode |
 | **M4: hot-expert cache** | Frequency-based admission, background promotion, warm start from M2 routing statistics | Measured speedup over M3 |
 | **M5: SSD tier** | Explicit SSD reads, prefetching, models larger than RAM | A model that does not fit in RAM runs |

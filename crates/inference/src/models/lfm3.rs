@@ -4,7 +4,8 @@
 
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::{Error, Result};
-use crate::layers::{self, Ffn, Matrix, add, matvec, matvecs};
+use crate::layers::{self, Ffn, add, matvec, matvecs};
+use crate::load::{self, Matrix};
 use crate::models::meta::{Meta, check_grouping, size};
 use crate::models::{Model, ModelInfo, Scratch};
 use crate::ops::cpu;
@@ -238,40 +239,40 @@ impl Model for Lfm3 {
             .iter()
             .enumerate()
             .map(|(i, &kind)| {
-                let n = |s: &str| layers::blk(i, s);
+                let n = |s: &str| load::blk(i, s);
                 let mixer = match kind {
                     LayerKind::Conv => Mixer::ShortConv(ShortConv {
-                        in_proj: layers::matrix(src, &n("shortconv.in_proj"), 3 * h, h)?,
-                        conv: layers::floats(src, &n("shortconv.conv"), &[h, c.conv_kernel])?,
-                        out_proj: layers::matrix(src, &n("shortconv.out_proj"), h, h)?,
+                        in_proj: load::matrix(src, &n("shortconv.in_proj"), 3 * h, h)?,
+                        conv: load::floats(src, &n("shortconv.conv"), &[h, c.conv_kernel])?,
+                        out_proj: load::matrix(src, &n("shortconv.out_proj"), h, h)?,
                     }),
                     LayerKind::FullAttention | LayerKind::SlidingAttention => {
                         Mixer::Attention(Box::new(Attention {
-                            q: layers::matrix(src, &n("attn_q"), q_dim, h)?,
-                            k: layers::matrix(src, &n("attn_k"), kv_dim, h)?,
-                            v: layers::matrix(src, &n("attn_v"), kv_dim, h)?,
-                            q_norm: layers::vector(src, &n("attn_q_norm"), c.head_dim)?,
-                            k_norm: layers::vector(src, &n("attn_k_norm"), c.head_dim)?,
-                            gate: layers::matrix(src, &n("attn_gate"), c.n_heads, h)?,
-                            o: layers::matrix(src, &n("attn_output"), h, q_dim)?,
+                            q: load::matrix(src, &n("attn_q"), q_dim, h)?,
+                            k: load::matrix(src, &n("attn_k"), kv_dim, h)?,
+                            v: load::matrix(src, &n("attn_v"), kv_dim, h)?,
+                            q_norm: load::vector(src, &n("attn_q_norm"), c.head_dim)?,
+                            k_norm: load::vector(src, &n("attn_k_norm"), c.head_dim)?,
+                            gate: load::matrix(src, &n("attn_gate"), c.n_heads, h)?,
+                            o: load::matrix(src, &n("attn_output"), h, q_dim)?,
                         }))
                     }
                 };
                 Ok(Layer {
                     kind,
-                    attn_norm: layers::vector(src, &n("attn_norm"), h)?,
+                    attn_norm: load::vector(src, &n("attn_norm"), h)?,
                     mixer,
-                    post_attention_norm: layers::vector(src, &n("post_attention_norm"), h)?,
-                    ffn_norm: layers::vector(src, &n("ffn_norm"), h)?,
+                    post_attention_norm: load::vector(src, &n("post_attention_norm"), h)?,
+                    ffn_norm: load::vector(src, &n("ffn_norm"), h)?,
                     ffn: Ffn::load(src, i, h, c.intermediate_size)?,
-                    post_ffw_norm: layers::vector(src, &n("post_ffw_norm"), h)?,
+                    post_ffw_norm: load::vector(src, &n("post_ffw_norm"), h)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let (embd, output) = layers::lm_head(src, c.vocab_size, h)?;
-        let output_norm = layers::vector(src, "output_norm.weight", h)?;
-        let rope_freqs = layers::vector(src, "rope_freqs.weight", c.head_dim / 2)?;
+        let (embd, output) = load::lm_head(src, c.vocab_size, h)?;
+        let output_norm = load::vector(src, "output_norm.weight", h)?;
+        let rope_freqs = load::vector(src, "rope_freqs.weight", c.head_dim / 2)?;
 
         let info = ModelInfo {
             architecture: "lfm3".into(),

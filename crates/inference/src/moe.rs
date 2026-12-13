@@ -11,7 +11,8 @@
 //! expert's own matrix is an entry of it ([`Tensor::entry`]).
 
 use crate::error::{Error, Result};
-use crate::layers::{self, Ffn, FfnScratch, Matrix, matvec, swiglu};
+use crate::layers::{self, Ffn, FfnScratch, matvec, swiglu};
+use crate::load::{self, Matrix};
 use crate::ops::cpu;
 use crate::weights::ModelSource;
 
@@ -85,7 +86,7 @@ impl MoeFfn {
                 "{n_experts_used} experts used is more than the {n_experts} a layer has"
             )));
         }
-        let n = |s: &str| layers::blk(block, s);
+        let n = |s: &str| load::blk(block, s);
         let h = hidden_size;
         // GGUF stores the three projections of every expert stacked, gate and
         // up as `[expert][n_ff_exp][hidden]` and down as
@@ -103,7 +104,7 @@ impl MoeFfn {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(MoeFfn {
-            router: layers::matrix(src, &n("ffn_gate_inp"), n_experts, h)?,
+            router: load::matrix(src, &n("ffn_gate_inp"), n_experts, h)?,
             experts,
             n_experts_used,
             n_ff_exp,

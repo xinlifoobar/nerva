@@ -1,16 +1,14 @@
-//! Building blocks that model architectures share: attention over the
-//! cache, the SwiGLU feed-forward, and weight helpers. Each architecture owns
-//! its layer loop and calls these.
+//! Building blocks that model architectures share: attention over the cache
+//! and the SwiGLU feed-forward. Each architecture owns its layer loop and
+//! calls these. Reading the weights they run on is [`crate::load`].
 
 use rayon::prelude::*;
 
 use crate::cache::Cache;
 use crate::error::Result;
+use crate::load::{Matrix, blk, matrix, vector};
 use crate::ops::cpu;
-use crate::weights::{ModelSource, Tensor};
-
-/// Weight matrices are [`Tensor`]s of shape `[rows, cols]`, checked on load.
-pub(crate) type Matrix = Tensor;
+use crate::weights::ModelSource;
 
 /// `out = m · x`, checking the shapes in debug builds.
 pub(crate) fn matvec(m: &Matrix, x: &[f32], out: &mut [f32]) {
@@ -52,21 +50,6 @@ pub(crate) fn add(x: &mut [f32], y: &[f32]) {
     for (a, b) in x.iter_mut().zip(y) {
         *a += b;
     }
-}
-
-/// Reads a 1-D tensor of `len` elements into a float vector.
-pub(crate) fn vector(src: &impl ModelSource, name: &str, len: usize) -> Result<Vec<f32>> {
-    floats(src, name, &[len])
-}
-
-/// Reads a tensor of `shape` into a row-major float vector. For small
-/// tensors the model reads element by element, such as norms and LFM3's
-/// convolution weights.
-pub(crate) fn floats(src: &impl ModelSource, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-    let t = src.require_tensor(name, shape)?;
-    let mut out = vec![0.0; shape.iter().product()];
-    cpu::decode(t.dtype(), t.bytes(), &mut out);
-    Ok(out)
 }
 
 /// Decodes the embedding of `token`, row `token` of `embd`, into `out`.
@@ -266,38 +249,94 @@ pub(crate) fn short_conv(x: &[f32], state: &mut [f32], weight: &[f32], out: &mut
     }
 }
 
-/// `blk.{block}.{name}.weight`, the GGUF name of a per-layer tensor.
-pub(crate) fn blk(block: usize, name: &str) -> String {
-    format!("blk.{block}.{name}.weight")
+/// What an attention block needs from its model's configuration.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AttnConfig {
+    /// Width of the residual stream.
+    pub(crate) hidden_size: usize,
+    /// Number of query heads.
+    pub(crate) n_heads: usize,
+    /// Number of key/value heads (grouped-query attention).
+    pub(crate) n_kv_heads: usize,
+    /// Size of one attention head.
+    pub(crate) head_dim: usize,
+    /// RoPE base frequency.
+    pub(crate) rope_theta: f32,
+    /// Epsilon the per-head Q and K norms use.
+    pub(crate) rms_norm_eps: f32,
 }
 
-/// A weight matrix, which must exist and have shape `[rows, cols]`.
-pub(crate) fn matrix(
-    src: &impl ModelSource,
-    name: &str,
-    rows: usize,
-    cols: usize,
-) -> Result<Matrix> {
-    src.require_tensor(name, &[rows, cols])
-}
-
-/// The embedding matrix and the LM head.
+/// The attention block as the Qwen3 models run it: QK-norm, NEOX RoPE over
+/// every past position, attention over the cache, then the output
+/// projection.
 ///
-/// A model that ties its head to its embeddings may ship no `output.weight`;
-/// its head is then the embedding matrix, which costs nothing to share
-/// because a [`Tensor`] only points at the bytes.
-pub(crate) fn lm_head(
-    src: &impl ModelSource,
-    vocab_size: usize,
-    hidden_size: usize,
-) -> Result<(Matrix, Matrix)> {
-    let embd = matrix(src, "token_embd.weight", vocab_size, hidden_size)?;
-    let output = if src.tensor("output.weight")?.is_some() {
-        matrix(src, "output.weight", vocab_size, hidden_size)?
-    } else {
-        embd.clone()
-    };
-    Ok((embd, output))
+/// Takes a normed input and writes an output, as [`Ffn`] does; the residual
+/// stream stays the model's. The geometry is copied in at load time, so a
+/// per-token call passes only the layer, the position and the cache.
+#[derive(Debug)]
+pub(crate) struct Attn {
+    config: AttnConfig,
+    /// `[n_heads * head_dim, hidden]`.
+    q: Matrix,
+    /// `[n_kv_heads * head_dim, hidden]`.
+    k: Matrix,
+    /// `[n_kv_heads * head_dim, hidden]`.
+    v: Matrix,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    /// `[hidden, n_heads * head_dim]`.
+    o: Matrix,
+}
+
+impl Attn {
+    /// Loads layer `block`'s `attn_q`, `attn_k`, `attn_v`, their head norms
+    /// and `attn_output`. The block's input norm belongs to the layer, as
+    /// `ffn_norm` does.
+    pub(crate) fn load(src: &impl ModelSource, block: usize, config: AttnConfig) -> Result<Self> {
+        let n = |s: &str| blk(block, s);
+        let h = config.hidden_size;
+        let q_dim = config.n_heads * config.head_dim;
+        let kv_dim = config.n_kv_heads * config.head_dim;
+        Ok(Attn {
+            config,
+            q: matrix(src, &n("attn_q"), q_dim, h)?,
+            k: matrix(src, &n("attn_k"), kv_dim, h)?,
+            v: matrix(src, &n("attn_v"), kv_dim, h)?,
+            q_norm: vector(src, &n("attn_q_norm"), config.head_dim)?,
+            k_norm: vector(src, &n("attn_k_norm"), config.head_dim)?,
+            o: matrix(src, &n("attn_output"), h, q_dim)?,
+        })
+    }
+
+    /// Runs layer `l`'s attention on `x` at position `pos`, into `out`,
+    /// through `s`.
+    pub(crate) fn forward(
+        &self,
+        l: usize,
+        pos: usize,
+        cache: &mut Cache,
+        x: &[f32],
+        s: &mut AttnScratch,
+        out: &mut [f32],
+    ) {
+        let c = &self.config;
+        let (hd, eps) = (c.head_dim, c.rms_norm_eps);
+        matvecs(
+            x,
+            [
+                (&self.q, &mut s.q),
+                (&self.k, &mut s.k),
+                (&self.v, &mut s.v),
+            ],
+        );
+        // No frequency factors: Qwen3 rotates every pair at the base
+        // frequency.
+        qk_norm_rope(&mut s.q, hd, &self.q_norm, eps, pos, c.rope_theta, None);
+        qk_norm_rope(&mut s.k, hd, &self.k_norm, eps, pos, c.rope_theta, None);
+        // A window start of 0: every layer attends over every past position.
+        attend(cache, l, pos, 0, c.n_kv_heads, hd, s);
+        matvec(&self.o, &s.heads, out);
+    }
 }
 
 /// The gated feed-forward block, `down · (silu(gate · x) ⊙ (up · x))`.
