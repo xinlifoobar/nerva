@@ -9,10 +9,11 @@ sandbox, and the whole stack lives in one Rust workspace.
 > **Status: early.** The `inference` crate loads Qwen3 dense and LFM3 models from GGUF and
 > generates text with them on the CPU (see [docs/inference.md](docs/inference.md)).
 > `inference-server` serves it over the Messages API and over an endpoint that
-> takes and returns the internal representation (IR) as JSON, both
-> non-streaming ([docs/inference-server.md](docs/inference-server.md)).
-> `harness-core` calls models through that IR endpoint. The other crates are
-> still empty.
+> takes and returns the internal representation (IR) as JSON, whole or
+> streamed ([docs/inference-server.md](docs/inference-server.md)).
+> `harness-core` calls models through that IR endpoint, and `cli` is a chat
+> REPL over it. `agent-sandbox` and `harness-plugin` are still empty; tool use
+> is designed in [docs/tool-use.md](docs/tool-use.md).
 
 ## Principles
 
@@ -60,7 +61,7 @@ nerva/
 │   ├── inference-server/
 │   ├── cli/
 │   └── agent-sandbox/
-├── docs/                   # architecture.md, inference.md, inference-server.md, model-support.md
+├── docs/                   # architecture.md, inference.md, inference-server.md, model-support.md, tool-use.md
 ├── scripts/                # Python dev tooling, e.g. reference logits for tests
 ├── .devcontainer/          # GPU dev container (see .devcontainer/README.md)
 ├── .github/                # CI workflows, Dependabot config and PR template
@@ -146,12 +147,12 @@ real-model tests; see [CONTRIBUTING.md](CONTRIBUTING.md#python-scripts).
 ## Roadmap
 
 1. **Bootstrap** (done): workspace, tooling, docs, CI.
-2. **Sandbox and harness foundations** (in progress): command execution with timeouts in `agent-sandbox`; events, sessions and a minimal ReAct loop in `harness-core`. The model provider and in-memory sessions keyed by id are done: `harness-core` calls models through `inference-server`'s IR endpoint.
+2. **Sandbox and harness foundations** (in progress): command execution with timeouts in `agent-sandbox`; events, sessions and a minimal ReAct loop in `harness-core`. The model provider and in-memory sessions keyed by id are done: `harness-core` calls models through `inference-server`'s IR endpoint. Tool calling, the sandbox and the agent loop are designed in [docs/tool-use.md](docs/tool-use.md).
 3. **Plugins**: plugin API, tool registration and a first set of official tools in `harness-plugin`.
 4. **CLI/TUI** (in progress): interactive REPL with streaming output and tool-call/plan views in `cli`. A plain line REPL for multi-turn chat with streamed replies is done.
 5. **Inference, dense models** (in progress): model loading, tokenizer, attention, KV cache and sampling in `inference`. GGUF loading, a CPU forward pass that matches `transformers`, and the tokenizer are done.
 6. **Inference, MoE and scheduling**: expert execution and request scheduling.
-7. **Inference server** (in progress): Messages and Chat Completions HTTP APIs, plus the IR endpoint the harness uses, over one shared IR, in the `inference-server` crate. Non-streaming Messages API and IR endpoint are done. See [docs/inference-server.md](docs/inference-server.md).
+7. **Inference server** (in progress): Messages and Chat Completions HTTP APIs, plus the IR endpoint the harness uses, over one shared IR, in the `inference-server` crate. The Messages API and IR endpoint, whole or streamed, are done. See [docs/inference-server.md](docs/inference-server.md).
 
 The order may change as the project develops. Each step lands in small, reviewable PRs.
 
