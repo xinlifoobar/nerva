@@ -543,7 +543,21 @@ conversation. Everything that runs lives inside one `run` call.
 | Time out | `Limits::timeout` passes: the whole tree is killed at once (`SIGKILL` to the group, or `TerminateJobObject`). `timed_out` is set |
 | Cancel | `cancel` resolves, because the user interrupted the turn: on Unix the group gets `SIGTERM`, then `SIGKILL` after a 500 ms grace period, so a command can clean up (remove a lock file, say). Windows has no `SIGTERM` for console processes, so the job is terminated at once. `cancelled` is set |
 | Drop | The `run` future is dropped before it finishes, because its session or the whole program is going away: a drop guard kills the tree synchronously (`killpg`, or closing the job handle). Nothing is left running |
-| Parent dies | Nerva itself is killed (`SIGKILL`, a crash). On Windows the job handle closes with the process, which kills the tree. On Linux the child sets `PR_SET_PDEATHSIG` before `exec`, so it gets `SIGTERM` when Nerva dies; its own children are not covered. macOS has no equivalent, and orphans there are accepted for v1 |
+| Parent dies | Nerva itself is killed (`SIGKILL`, a crash). On Windows the job handle closes with the process, which kills the tree. On Linux the child sets `PR_SET_PDEATHSIG` before `exec`, so it gets `SIGTERM` when Nerva dies; its own children are not covered. macOS has no equivalent, and orphans there are accepted for v1. See the note below on which thread spawns |
+
+`PR_SET_PDEATHSIG` fires when the *thread* that forked the child exits, not
+the process. Two rules keep it from killing a command while Nerva is still
+running:
+
+- `run` spawns from the async context it is awaited in, which is a tokio
+  worker thread (or the main thread on a current-thread runtime). Those
+  threads live as long as the runtime, and the runtime stops only when Nerva
+  exits. `run` never spawns from `spawn_blocking`, whose pool threads exit
+  after sitting idle. If that ever has to change, spawning moves to one
+  dedicated long-lived thread.
+- As Codex does, the parent pid is recorded before `fork`. After `prctl` the
+  child checks `getppid()` against it and exits at once if the parent is
+  already gone, which covers a parent that dies between `fork` and `prctl`.
 
 Two guards keep `run` from hanging when a process escapes the kill (a
 double-forked daemon, or one that calls `setsid` itself and so leaves the
