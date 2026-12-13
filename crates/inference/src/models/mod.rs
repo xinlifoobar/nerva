@@ -1,22 +1,25 @@
-//! Model architectures behind one [`Model`] trait, and [`load`], which picks
-//! the architecture from the model's metadata.
+//! Model architectures behind one [`Model`] trait.
+//!
+//! The trait and what every architecture reports are here; the buffers a
+//! pass works in are in [`scratch`], and the registry that picks an
+//! architecture from a file's metadata is in [`registry`].
 
 pub mod lfm3;
 pub(crate) mod meta;
 pub mod qwen3;
 pub mod qwen3moe;
+mod registry;
+mod scratch;
+
+pub use registry::{load, load_file};
+pub use scratch::Scratch;
 
 use std::path::Path;
-use std::sync::Arc;
 
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::{Error, Result};
 use crate::gguf::GgufFile;
 use crate::weights::ModelSource;
-
-use lfm3::Lfm3;
-use qwen3::Qwen3;
-use qwen3moe::Qwen3Moe;
 
 /// What callers need to know about a loaded model, whatever its architecture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,150 +123,6 @@ pub trait Model: Send + Sync {
         });
         Ok(logits)
     }
-}
-
-/// The buffers one [`Model::forward`] needs, allocated once per call.
-///
-/// Every architecture uses the first group. The mixer buffers after it stay
-/// empty unless an architecture asks for them with [`Scratch::with_head_gate`]
-/// or [`Scratch::with_short_conv`], so a model allocates only what its own
-/// layers touch.
-///
-/// The fields are the crate's own, which is why `Model` can only be
-/// implemented here; [`load`] is the registry of architectures.
-pub struct Scratch {
-    /// The residual stream.
-    pub(crate) x: Vec<f32>,
-    /// A normalised copy of `x`, the input of a block.
-    pub(crate) xn: Vec<f32>,
-    /// The output of a block, before it is added back into `x`.
-    pub(crate) out: Vec<f32>,
-    /// Queries, `[n_heads][head_dim]`.
-    pub(crate) q: Vec<f32>,
-    /// Keys of this position, `[n_kv_heads][head_dim]`.
-    pub(crate) k: Vec<f32>,
-    /// Values of this position, `[n_kv_heads][head_dim]`.
-    pub(crate) v: Vec<f32>,
-    /// Attention output, `[n_heads][head_dim]`.
-    pub(crate) attn: Vec<f32>,
-    /// One row of scores per query head.
-    pub(crate) scores: Vec<f32>,
-    /// The feed-forward gate branch: one for a dense layer, one segment per
-    /// chosen expert for an MoE layer.
-    pub(crate) gate: Vec<f32>,
-    /// The feed-forward up branch, sized like `gate`.
-    pub(crate) up: Vec<f32>,
-    /// One output gate per query head; empty unless the architecture gates
-    /// attention heads.
-    pub(crate) head_gate: Vec<f32>,
-    /// A short convolution's input projection, B, C and x; empty unless the
-    /// architecture has convolution layers.
-    pub(crate) bcx: Vec<f32>,
-    /// A short convolution's output, one value per channel; empty unless the
-    /// architecture has convolution layers.
-    pub(crate) conv: Vec<f32>,
-    /// One router score per expert, then its softmax in place; empty unless
-    /// the architecture has MoE layers.
-    pub(crate) probs: Vec<f32>,
-    /// The experts this token runs, best first.
-    pub(crate) chosen: Vec<usize>,
-    /// Their gate weights, in the same order.
-    pub(crate) weights: Vec<f32>,
-    /// Each chosen expert's output, `[n_experts_used][hidden_size]`, before
-    /// they are combined.
-    pub(crate) expert_out: Vec<f32>,
-}
-
-impl Scratch {
-    /// Buffers for a model of these widths, attending over at most
-    /// `max_positions` positions.
-    pub fn new(
-        hidden_size: usize,
-        n_heads: usize,
-        n_kv_heads: usize,
-        head_dim: usize,
-        intermediate_size: usize,
-        max_positions: usize,
-    ) -> Self {
-        let q_dim = n_heads * head_dim;
-        let kv_dim = n_kv_heads * head_dim;
-        Scratch {
-            x: vec![0.0; hidden_size],
-            xn: vec![0.0; hidden_size],
-            out: vec![0.0; hidden_size],
-            q: vec![0.0; q_dim],
-            k: vec![0.0; kv_dim],
-            v: vec![0.0; kv_dim],
-            attn: vec![0.0; q_dim],
-            // One row of `max_positions` scores per query head.
-            scores: vec![0.0; n_heads * max_positions],
-            gate: vec![0.0; intermediate_size],
-            up: vec![0.0; intermediate_size],
-            head_gate: Vec::new(),
-            bcx: Vec::new(),
-            conv: Vec::new(),
-            probs: Vec::new(),
-            chosen: Vec::new(),
-            weights: Vec::new(),
-            expert_out: Vec::new(),
-        }
-    }
-
-    /// Adds room for one attention output gate per query head.
-    pub fn with_head_gate(mut self, n_heads: usize) -> Self {
-        self.head_gate = vec![0.0; n_heads];
-        self
-    }
-
-    /// Adds room for a short convolution over `channels` channels.
-    pub fn with_short_conv(mut self, channels: usize) -> Self {
-        self.bcx = vec![0.0; 3 * channels];
-        self.conv = vec![0.0; channels];
-        self
-    }
-
-    /// Adds room for a Mixture-of-Experts feed-forward block: the router's
-    /// scores and the chosen experts' outputs.
-    ///
-    /// An expert is the same gated block a dense layer has, so the chosen
-    /// experts' branches go in `gate` and `up`, one segment each; a model
-    /// with MoE layers asks [`Scratch::new`] for no dense width and calls
-    /// this instead.
-    pub fn with_moe(
-        mut self,
-        hidden_size: usize,
-        n_experts: usize,
-        n_experts_used: usize,
-        expert_ff_size: usize,
-    ) -> Self {
-        self.probs = vec![0.0; n_experts];
-        self.chosen = vec![0; n_experts_used];
-        self.weights = vec![0.0; n_experts_used];
-        self.gate = vec![0.0; n_experts_used * expert_ff_size];
-        self.up = vec![0.0; n_experts_used * expert_ff_size];
-        self.expert_out = vec![0.0; n_experts_used * hidden_size];
-        self
-    }
-}
-
-/// Loads a model from any source, choosing the architecture from
-/// `general.architecture`.
-///
-/// This is the registry of architectures. It is a function rather than a
-/// trait method because constructors are not object-safe.
-pub fn load(src: &impl ModelSource) -> Result<Arc<dyn Model>> {
-    let arch: &str = src.require("general.architecture")?;
-    match arch {
-        "qwen3" => Ok(Arc::new(Qwen3::from_source(src)?)),
-        "qwen3moe" => Ok(Arc::new(Qwen3Moe::from_source(src)?)),
-        "lfm3" => Ok(Arc::new(Lfm3::from_source(src)?)),
-        _ => Err(Error::UnsupportedArchitecture(arch.into())),
-    }
-}
-
-/// Loads a model from a GGUF file. See [`load`].
-pub fn load_file(path: impl AsRef<Path>) -> Result<Arc<dyn Model>> {
-    load(&GgufFile::open(path)?)
 }
 
 #[cfg(test)]
