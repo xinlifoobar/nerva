@@ -56,6 +56,17 @@ agent-sandbox    -> (no internal crates)
   or empty traits "for later".
 - Don't add a trait until there are at least two real implementations, or a test
   that needs the seam.
+- Before you add a trait, struct or module, look for one that already does the
+  job. Two definitions of the same thing cost more than one slightly wider one:
+  reuse it, widen a field's visibility, or add a provided method, rather than
+  defining a parallel abstraction next to it. Say in your summary what you
+  reused and what you added.
+- When the seam does appear, write it once. Several types repeating the same
+  function body (the same constructor, the same `load`) is the signal; the fix
+  is a trait with that body as a provided method, not a copy in each type.
+- Put a type where its own code lives, not where its user lives, and keep its
+  fields as private as its users allow. A type used by one module belongs in
+  that module.
 - Don't add a third-party dependency unless the task needs it. If you add one, put it
   in `[workspace.dependencies]` and explain why in your summary.
 - Keep diffs minimal. Don't reformat, rename or refactor unrelated code.
