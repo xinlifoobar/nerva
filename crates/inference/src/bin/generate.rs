@@ -124,11 +124,33 @@ fn load_model(a: &Args) -> Result<Loaded, Box<dyn Error>> {
     Ok((Arc::new(model), Some(trace)))
 }
 
+/// A routing output file: where it goes, and what to write it with.
+type RouteFile<'a> = (&'a str, BufWriter<File>);
+
+/// Creates a routing output file, if one was asked for, keeping its path for
+/// the line printed once it is written.
+///
+/// Created before generating, because a path that cannot be written would
+/// otherwise be found only at the very end, throwing away the whole run's
+/// routing.
+fn route_file(path: &Option<String>) -> Result<Option<RouteFile<'_>>, Box<dyn Error>> {
+    path.as_deref()
+        .map(|path| {
+            // Named in the error: there are two routing paths, and the
+            // operating system reports neither.
+            let file = File::create(path).map_err(|e| format!("cannot create {path}: {e}"))?;
+            Ok((path, BufWriter::new(file)))
+        })
+        .transpose()
+}
+
 fn run(a: &Args) -> Result<(), Box<dyn Error>> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(a.threads.unwrap_or_else(default_threads))
         .build_global()?;
     let (model, trace) = load_model(a)?;
+    let counts_file = route_file(&a.route_counts)?;
+    let trace_file = route_file(&a.route_trace)?;
     let tokenizer = Arc::new(Tokenizer::from_file(&a.tokenizer)?);
     let mut sampler = Sampler::new(a.temperature, a.top_p, a.seed)?;
     let params = GenerateParams {
@@ -181,12 +203,16 @@ fn run(a: &Args) -> Result<(), Box<dyn Error>> {
         out.stop
     );
     if let Some(trace) = &trace {
-        if let Some(path) = &a.route_counts {
-            trace.write_counts(&mut BufWriter::new(File::create(path)?))?;
+        // Flushed by hand: dropping a `BufWriter` discards the error from
+        // its last write, which is the one that says the file is short.
+        if let Some((path, mut out)) = counts_file {
+            trace.write_counts(&mut out)?;
+            out.flush()?;
             eprintln!("routing counts written to {path}");
         }
-        if let Some(path) = &a.route_trace {
-            trace.write_detail(&mut BufWriter::new(File::create(path)?))?;
+        if let Some((path, mut out)) = trace_file {
+            trace.write_detail(&mut out)?;
+            out.flush()?;
             eprintln!("routing trace written to {path}");
         }
     }
