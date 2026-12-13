@@ -1,0 +1,605 @@
+# Tool use design
+
+> **Status:** design only. Nothing here is implemented yet. See
+> [Milestones](#milestones).
+
+This document describes how Nerva becomes an agent: a model that can call
+tools, a harness that runs them inside a sandbox and feeds the results back,
+and a CLI that shows each step and asks before anything runs. It touches every
+crate, so it fixes the contracts between them: tool calls in the IR and the
+chat template, how a model's tool-call text is parsed, the IR endpoint's new
+fields, the `agent-sandbox` API, the agent loop in `harness-core`, the first
+tools in `harness-plugin`, and what `cli` shows.
+
+## Goals and non-goals
+
+Goals for the first version:
+
+- A local model (Qwen3 or LFM3) can call tools during a turn. The harness runs
+  them and loops until the model answers in text.
+- Tool definitions and tool calls go through each model's own chat template,
+  so the prompt is the one the model was trained on.
+- The model's tool-call text is parsed into structured calls in the generation
+  path. Clients of the IR endpoint never see raw `<tool_call>` markup.
+- `agent-sandbox` runs a command with a timeout, an output cap and a working
+  directory, and kills the whole process tree when time runs out.
+- Two official tools: `read_file` and `run_command`.
+- The `nerva` REPL shows tool calls and results, and asks the user before each
+  command runs.
+
+Non-goals for the first version:
+
+- Tool use in the Messages API or Chat Completions. Both keep refusing `tools`
+  with a 400; adding them is an adapter change on top of this work.
+- `tool_choice`, forced calls, and grammar-constrained decoding. The model
+  decides when to call a tool, and malformed calls are handled after the fact
+  (see [Parsing tool calls](#parsing-tool-calls)).
+- Streaming a call's arguments as they are generated. A call is sent whole,
+  once generation ends.
+- Thinking. `enable_thinking=false` stays as today.
+- Running several tool calls in parallel. Calls in one reply run in order.
+- OS-level isolation (namespaces, Landlock, seccomp, AppContainer). The v1
+  sandbox bounds execution; it is not a security boundary. User approval is
+  what keeps v1 safe (see [Safety](#safety)).
+- The plugin API: loading, discovery and lifecycle of third-party plugins.
+- Saving sessions to disk, planning, and context compaction.
+
+## Overview
+
+```text
+ cli ──────────── renders Events, answers approval prompts
+  │
+  ▼
+ harness-core ─── Session::send: the agent loop
+  │   ▲             model step ─► tool calls? ─► approve ─► run ─► loop
+  │   │ Tool trait     │                               │
+  │   └ harness-plugin │ (read_file, run_command)      │
+  │                    ▼                               ▼
+  │      POST /nerva/v1/generate                 agent-sandbox
+  │      (tools, tool_calls, role "tool")        (run, timeout, tree kill)
+  ▼
+ inference-server ─── validates the IR, splits text from tool calls
+  │
+  ▼
+ inference ────────── renders tools with the chat template,
+                      parses the model's tool-call text
+```
+
+One turn, for "how many lines does README.md have?":
+
+1. `cli` calls `Session::send` with the user's text.
+2. The harness sends the conversation and the tool definitions to the IR
+   endpoint.
+3. The server renders them with the model's template. The model writes
+   `<tool_call>{"name": "run_command", "arguments": {"command": "wc -l README.md"}}</tool_call>`.
+4. The server parses that into a `ToolCall` and ends the reply with
+   `stop_reason: tool_use`.
+5. The harness emits a `ToolCall` event. `cli` prints it and asks the user.
+   The user approves.
+6. The harness runs the tool, which runs the command through `agent-sandbox`,
+   and adds the result to the conversation as a `tool` message.
+7. The harness asks the model again. This time it answers in text, and the
+   turn ends.
+
+## IR changes
+
+The IR (`inference::chat`) grows the fields the chat templates already read.
+Hugging Face templates take OpenAI-shaped messages: an assistant message has
+`tool_calls`, and a tool result is a message with `role: "tool"`. Mirroring
+that shape keeps the template input a direct translation of the IR.
+
+```rust
+pub struct GenerateRequest {
+    pub messages: Vec<Message>,
+    /// Tools the model may call. Empty means none, and the template is
+    /// rendered exactly as today.
+    pub tools: Vec<ToolSpec>,
+    pub max_tokens: u32,
+    pub sampling: SamplingParams,
+    pub stop: Vec<String>,
+}
+
+pub struct Message {
+    pub role: Role,
+    /// The text. May be empty for an assistant message that only calls tools.
+    pub content: String,
+    /// Calls the assistant made in this message. Empty for other roles.
+    pub tool_calls: Vec<ToolCall>,
+    /// For a `Tool` message: the id of the call this is the result of.
+    pub tool_call_id: Option<String>,
+}
+
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    /// The result of a tool call.
+    Tool,
+}
+
+/// A tool the model may call.
+pub struct ToolSpec {
+    /// `[A-Za-z0-9_-]{1,64}`, unique within the request.
+    pub name: String,
+    /// What the tool does, for the model.
+    pub description: String,
+    /// JSON Schema of the arguments, as JSON text. Must be an object.
+    pub parameters: String,
+}
+
+/// One call the model made.
+pub struct ToolCall {
+    /// Assigned by the server; the matching `Tool` message repeats it.
+    pub id: String,
+    /// The name of a tool in the request.
+    pub name: String,
+    /// The arguments, as JSON text of an object.
+    pub arguments: String,
+}
+
+pub enum StopReason {
+    EndTurn,
+    MaxTokens,
+    StopSequence(String),
+    /// The model ended its turn after calling one or more tools.
+    ToolUse,
+}
+
+pub enum StreamEvent {
+    TextDelta(String),
+    /// A complete tool call. Sent after the last `TextDelta`, in order.
+    ToolCall(ToolCall),
+    Stop { reason: StopReason, usage: Usage },
+}
+```
+
+**JSON as text in the IR.** `inference` has no serde, and its IR types stay
+plain Rust. Schemas and arguments are carried as JSON text, and checked to be
+JSON objects where they enter (the IR endpoint's validation, and the parser
+that produces them). To render them, `chat_template` parses the text into a
+`minijinja::Value`. That needs `serde_json` as a direct dependency of
+`inference`; it is already in its dependency tree through minijinja's `json`
+feature, so the build does not grow. The IR's public types still do not
+derive serde.
+
+**Ids.** Models do not write call ids. The server assigns them, `call_` plus a
+counter that is unique for the lifetime of the server process, so a harness
+can match results to calls across turns. Templates mostly ignore ids (LFM3's
+uses them only to merge consecutive results of the same call).
+
+**IR rules** added to `ir::validate`, the loosest any API will need:
+
+- Tool names are unique and match `[A-Za-z0-9_-]{1,64}`. `parameters` parses as
+  a JSON object.
+- Only assistant messages have `tool_calls`. Each call's `name` is one of
+  `tools`, its `arguments` parse as a JSON object, and ids are unique within
+  the request.
+- A `Tool` message has a `tool_call_id` that names a call of the nearest
+  assistant message before it. Other roles have none.
+- A final assistant message with `tool_calls` is refused: a prefill is text
+  only.
+
+## Chat template
+
+`ChatTemplate::render` takes the tools alongside the messages and passes them
+the way `transformers`' `apply_chat_template(messages, tools=...)` does:
+
+- `tools`: a list of `{"type": "function", "function": {"name", "description", "parameters"}}`,
+  with `parameters` parsed from its JSON text. Omitted when there are none, so
+  the prompt without tools is byte-for-byte what it is today.
+- Each message: `role` (`"tool"` for `Role::Tool`), `content`, and when
+  present `tool_calls` as
+  `[{"id", "type": "function", "function": {"name", "arguments"}}]` with
+  `arguments` parsed into a mapping, and `tool_call_id`. LFM3's template
+  refuses arguments given as a string, and Qwen3's accepts either, so a
+  mapping is the form both take.
+
+Both templates already handle these fields. In short:
+
+| | Qwen3 | LFM3 |
+|---|---|---|
+| Tool list | Appended to the system turn inside `<tools></tools>`, one JSON object per line, with an instruction on how to call | Appended to the system turn inside `<tools></tools>`, one JSON object per line |
+| A call | `<tool_call>\n{"name": ..., "arguments": {...}}\n</tool_call>` | `<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>` |
+| A result | A `user` turn: `<tool_response>\n...\n</tool_response>`; consecutive results share one turn | A `tool` turn: `<tool_response>\n...\n</tool_response>` |
+
+The rendered prompts are checked against `transformers` output for the same
+conversations (see [Testing](#testing)).
+
+## Parsing tool calls
+
+The text a model writes for a call is part of its prompt format, like the chat
+template, so the parser lives in `inference` (a `tool_call` module), next to
+`chat_template`. This replaces the note in
+[model-support.md](model-support.md#chat-template) that parsing would be the
+server's job. The server calls the parser; it holds no model-specific syntax.
+
+**Which format.** The format belongs to the template, not the architecture:
+Qwen3 and Qwen3-Coder share an architecture but write calls differently.
+`ToolCallFormat::detect(template_source)` picks one when the template is
+compiled:
+
+| Format | Detected by | Models | Call body |
+|---|---|---|---|
+| `JsonInTags` | `<tool_call>` and `"arguments"` in the template | Qwen3, Hermes-style | One JSON object with `name` and `arguments` |
+| `XmlFunction` | `<function=` in the template | LFM3, Qwen3-Coder | `<function=NAME>` with one `<parameter=K>` block per argument |
+| none | neither | | Requests with `tools` are refused with a 400 |
+
+Both formats wrap each call in `<tool_call>` … `</tool_call>`, so the start
+marker is shared.
+
+**XML parameter values.** `<parameter=K>` holds text. LFM3's template writes
+strings as they are and everything else as JSON (`render_value`). The parser
+reverses that with the tool's schema: a parameter whose schema type is
+`string` (or that has no schema) stays a string; any other value is parsed as
+JSON, and kept as a string if that fails.
+
+**What counts as a call.** Everything from the first `<tool_call>` to the end of
+the reply is the tool-call section. The text before it is the message's
+`content`, with trailing whitespace removed. In the section, each
+`<tool_call>` … `</tool_call>` block is one call; whitespace between blocks is
+ignored.
+
+**Malformed calls.** If the section does not parse (bad JSON, an unknown tool
+name, a missing `</tool_call>` because `max_tokens` cut it off, or other text
+between blocks), the reply keeps the whole text as `content` and has no
+calls, with the stop reason generation ended with. Nothing the model wrote is
+lost, and the harness sees an ordinary text reply. Asking the model to retry
+is the harness's choice, not the server's.
+
+**Stop reason.** A reply with at least one call that ended at an end-of-turn
+token has `StopReason::ToolUse`. Qwen3 and LFM3 end the turn with
+`<|im_end|>` after their calls, so this is the usual case.
+
+## Generation path
+
+`Generator::run` already holds back text that might be the start of a stop
+sequence. Tool calls reuse that:
+
+- The start marker `<tool_call>` is held back like a stop sequence prefix, so
+  no part of it is streamed as text. Trailing whitespace is held back too, so
+  that the streamed text matches `content` with its trailing whitespace
+  removed.
+- When the marker matches, the generator stops emitting `TextDelta`s and
+  collects the rest of the reply.
+- When generation ends, it parses the collected text. If it parses, it sends
+  one `StreamEvent::ToolCall` per call and then `Stop` with `ToolUse`. If not,
+  it sends the held-back text as a last `TextDelta`, then `Stop`.
+
+Joining the deltas still gives the non-streamed `content`, and the
+non-streamed response is still the same `run` with its events collected. The
+marker is only looked for when the request has tools, so requests without
+tools behave exactly as today.
+
+Decoding keeps special tokens (`Tokenizer::decode` passes
+`skip_special_tokens = false`), so the markers reach the parser even where the
+tokenizer has them as added tokens.
+
+## IR endpoint contract
+
+The JSON follows the IR. Request, after one tool call:
+
+```json
+{
+  "model": "Qwen3-4B",
+  "tools": [
+    {
+      "name": "run_command",
+      "description": "Run a shell command in the workspace.",
+      "parameters": {
+        "type": "object",
+        "properties": { "command": { "type": "string" } },
+        "required": ["command"]
+      }
+    }
+  ],
+  "messages": [
+    { "role": "user", "content": "How many lines does README.md have?" },
+    {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+        { "id": "call_7", "name": "run_command", "arguments": { "command": "wc -l README.md" } }
+      ]
+    },
+    { "role": "tool", "tool_call_id": "call_7", "content": "120 README.md" }
+  ],
+  "max_tokens": 512
+}
+```
+
+- On the wire, `parameters` and `arguments` are JSON objects, not strings. The
+  `ir` module converts them to and from the IR's JSON text.
+- `tools`, `tool_calls` and `tool_call_id` are optional and omitted when empty,
+  so every request that is valid today stays valid and means the same.
+
+Response with calls:
+
+```json
+{
+  "model": "Qwen3-4B",
+  "message": {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+      { "id": "call_7", "name": "run_command", "arguments": { "command": "wc -l README.md" } }
+    ]
+  },
+  "stop_reason": { "type": "tool_use" },
+  "usage": { "input_tokens": 310, "output_tokens": 27 }
+}
+```
+
+Streamed, a call is one event after the text:
+
+```text
+event: tool_call
+data: {"type":"tool_call","id":"call_7","name":"run_command","arguments":{"command":"wc -l README.md"}}
+
+event: stop
+data: {"type":"stop","stop_reason":{"type":"tool_use"},"usage":{"input_tokens":310,"output_tokens":27}}
+```
+
+New 400s: any [IR rule](#ir-changes) above broken, and `tools` given for a
+model whose template has no recognised [format](#parsing-tool-calls).
+
+## agent-sandbox
+
+`agent-sandbox` runs one command and returns what it did. It knows nothing
+about tools or models.
+
+```rust
+/// Where and how commands run. Cheap to clone.
+pub struct Sandbox { /* root, limits */ }
+
+impl Sandbox {
+    /// Commands run with `root` as their working directory, unless a request
+    /// names a directory inside it.
+    pub fn new(root: PathBuf, limits: Limits) -> Result<Self, SandboxError>;
+
+    /// `path` resolved against the root. Refused if it leaves the root,
+    /// after `..` and symlinks are resolved.
+    pub fn resolve(&self, path: &Path) -> Result<PathBuf, SandboxError>;
+
+    /// Runs `cmd` to completion, or until the timeout.
+    pub async fn run(&self, cmd: &CommandSpec) -> Result<Output, SandboxError>;
+}
+
+pub struct Limits {
+    pub timeout: Duration,        // default 60 s
+    pub max_output_bytes: usize,  // per stream; default 64 KiB
+}
+
+pub struct CommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    /// Relative to the root; checked with `resolve`.
+    pub cwd: Option<PathBuf>,
+    /// Added to a cleared environment, see below.
+    pub env: Vec<(String, String)>,
+    pub stdin: Option<Vec<u8>>,
+}
+
+pub struct Output {
+    /// `None` if the process was killed.
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// Bytes past `max_output_bytes` were dropped.
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub duration: Duration,
+}
+```
+
+- **Async on tokio** (`tokio::process`), since the harness is async. Output is
+  read concurrently from both pipes, so a child that fills one pipe cannot
+  deadlock; bytes past the cap are read and dropped, so the child is never
+  blocked on a full pipe.
+- **Process tree.** A timeout must kill everything the command started:
+  `sh -c "sleep 100"` leaves `sleep` holding the pipes if only `sh` is killed,
+  and reading the output would wait for it. On Unix the child starts in its
+  own process group (`CommandExt::process_group(0)`, in std) and the group is
+  killed. On Windows the child is put in a Job Object with
+  `KILL_ON_JOB_CLOSE`. Both need a few lines of platform code, which is the
+  one place that may need `unsafe` (scoped `#[allow(unsafe_code)]`, with a
+  `// SAFETY:` comment). See [Open questions](#open-questions) for whether a
+  crate does this for us.
+- **Environment.** Cleared, then `PATH`, `HOME`/`USERPROFILE`, `LANG` and, on
+  Windows, `SYSTEMROOT`, `TEMP` and `TMP` are copied from the parent, then
+  `env` is applied. Secrets in the user's environment do not leak into
+  commands by default.
+- **Not a security boundary.** The root only sets the working directory and
+  what `resolve` accepts. A command can still read and write anything the user
+  can. Real isolation is a later milestone.
+
+## harness-core
+
+### Tools
+
+`harness-core` defines what a tool is and runs it; `harness-plugin` provides
+the tools. There are two from the start (`read_file`, `run_command`), so a
+trait is warranted.
+
+```rust
+pub trait Tool: Send + Sync {
+    /// Name, description and argument schema, as sent to the model.
+    fn spec(&self) -> ToolSpec;
+    /// Whether the front end must approve each call.
+    fn needs_approval(&self) -> bool;
+    /// Runs one call. `args` has been checked to be a JSON object.
+    fn call<'a>(
+        &'a self,
+        args: serde_json::Value,
+        cx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>>;
+}
+
+/// What a tool may use. Tools reach processes and the filesystem through
+/// it, so `harness-plugin` never depends on `agent-sandbox` directly.
+pub struct ToolContext {
+    pub sandbox: agent_sandbox::Sandbox,
+}
+
+pub struct ToolOutput {
+    /// Sent to the model as the `tool` message's content.
+    pub content: String,
+    /// The call failed; `content` says why.
+    pub is_error: bool,
+}
+```
+
+The future is boxed because `async fn` in a trait cannot be used through
+`dyn Tool`. A tool's failure (a missing file, a non-zero exit) is a
+`ToolOutput` with `is_error`, which the model reads and can react to; it is
+not an error of the harness. `harness-core` re-exports the sandbox types tools
+need, so the dependency rules hold: `harness-plugin -> harness-core ->
+agent-sandbox`.
+
+### The agent loop
+
+`Session` gets a set of tools at creation, and `send` runs a whole turn:
+
+```text
+send(user text):
+  push the user message
+  for step in 1..=max_steps:
+      reply = model(history, tool specs)            streams Text events
+      push the reply (text and tool_calls)
+      if reply has no tool_calls: end the turn       TurnEnd
+      for each call, in order:
+          emit ToolCall
+          unknown tool or bad arguments -> error result
+          needs approval and the user declines -> "declined by the user" result
+          otherwise run it                            ToolResult
+          push a tool message with the result
+  step limit reached: end the turn with StepLimit
+```
+
+- **Events.** The front end passes `on_event: impl FnMut(Event)`:
+
+  ```rust
+  pub enum Event {
+      Text(String),
+      ToolCall(ToolCall),
+      ToolResult { id: String, output: ToolOutput },
+      TurnEnd { reason: TurnEndReason, usage: Usage },
+  }
+
+  pub enum TurnEndReason {
+      /// The model answered without calling a tool.
+      Done(StopReason),
+      /// `max_steps` model calls were made.
+      StepLimit,
+  }
+  ```
+
+  `usage` adds up every model call in the turn.
+- **Approval.** The front end also passes
+  `approve: impl FnMut(&ToolCall) -> Approval`, called before each call of a
+  tool that `needs_approval`. `Approval` is `Allow`, `Deny`, or
+  `AllowForSession` for that tool. A declined call is not an error: the model
+  is told, and the turn goes on.
+- **Limits.** `SessionConfig` gains `max_steps` (default 16). Each tool result
+  is cut to 16 KiB before it enters the history, with a note saying so, to
+  protect the context window; the cut is the harness's, independent of the
+  sandbox's byte cap.
+- **History on failure.** Today a failed `send` leaves the history unchanged.
+  With tools a turn can have run commands before it fails, so rolling it back
+  would hide side effects from the model. Instead every completed step stays
+  in the history; a failure drops only the model call that failed. The user
+  can retry or `/clear`.
+- **No context management yet.** A conversation that outgrows the context gets
+  the server's 400, as today.
+
+## harness-plugin: the first tools
+
+`harness_plugin::official_tools() -> Vec<Box<dyn Tool>>` returns:
+
+| Tool | Arguments | Approval | Does |
+|---|---|---|---|
+| `read_file` | `path`, optional `offset` and `limit` (lines) | No | Reads a UTF-8 text file inside the sandbox root, found with `Sandbox::resolve`. Returns numbered lines |
+| `run_command` | `command` | Yes | Runs `command` with the platform shell (`sh -c` on Unix, `powershell -NoProfile -NonInteractive -Command` on Windows) through `Sandbox::run`. Returns the exit code, stdout and stderr, and says when output was cut or the command timed out |
+
+The shell is named in `run_command`'s description, so the model knows which
+syntax to write. Plugin loading and discovery are out of scope; this one
+function is the whole plugin API for now.
+
+## cli
+
+- The `nerva` REPL creates its sessions with `official_tools()` and a sandbox
+  rooted at the current directory. A new `--workdir DIR` flag picks another
+  root.
+- Events are printed as they arrive: text as today; a call as one line with
+  its name and arguments; a result as its first few lines, dimmed, with a
+  count of the lines left out.
+- Before a call that needs approval, the REPL prints the call and reads
+  `y`, `n` or `a` (allow this tool for the rest of the session). Approval is
+  per session; nothing is remembered across runs.
+
+## Safety
+
+v1 relies on the user, not on isolation:
+
+- Every `run_command` call is shown and needs a `y` before it runs. `a` is an
+  explicit opt-in per session.
+- `read_file` cannot leave the sandbox root. It does not need approval because
+  it changes nothing.
+- Commands run with a cleared environment, a timeout and capped output, and
+  their whole process tree is killed on timeout.
+- The model's text is never run directly: only a parsed call to a known tool,
+  with arguments that are a JSON object, reaches a tool.
+
+## Testing
+
+Tests stay deterministic, with no network and no real weights:
+
+- **Templates.** A script under `scripts/` renders conversations with tools,
+  tool calls and results with `transformers`' `apply_chat_template` for the
+  Qwen3 and LFM3 templates, and writes the prompts to
+  `crates/inference/tests/fixtures/`. `ChatTemplate::render` must match them
+  byte for byte. A conversation without tools must render as it does today.
+- **Parser.** Unit tests for each format: one call, several calls, text before
+  the calls, XML values of each JSON type, and each kind of malformed section
+  (which must come back as plain text).
+- **Generation path.** Unit tests feed token text to `run` piece by piece and
+  check that the marker is never streamed, deltas join to `content`, and the
+  events and stop reason are right. The tiny fixture models cannot be made to
+  write calls, so this is tested below the engine.
+- **IR endpoint.** JSON round trips and every new validation rule.
+- **Sandbox.** Real commands with platform `cfg`s: exit codes, stdout and
+  stderr, output cap, `cwd` outside the root refused, and a timeout on a
+  command whose child outlives its parent, which must return promptly.
+- **Agent loop.** A scripted IR server (axum, already a dev-dependency of
+  `harness-core`) answers each request with the next canned reply. Tests
+  cover a call followed by text, a denied call, an unknown tool, the step
+  limit, and a failure halfway through a turn.
+- **End to end.** An ignored test with a real Qwen3-4B asks a question that
+  needs `read_file` and checks that the tool was called.
+
+## Milestones
+
+Each milestone lands as a series of small PRs. T1 and T2 do not depend on
+each other and can go in parallel.
+
+| Milestone | Crate | Scope | Done when |
+|---|---|---|---|
+| **T1: sandbox** | `agent-sandbox` | `Sandbox`, `Limits`, `CommandSpec`, `Output`; `run` with timeout, output cap, cleared environment and process-tree kill on Unix and Windows; `resolve` | Sandbox tests pass on Linux and Windows CI, including the orphaned-child timeout |
+| **T2: tool calls in `inference`** | `inference` | IR fields (`tools`, `tool_calls`, `tool_call_id`, `Role::Tool`, `StopReason::ToolUse`, `StreamEvent::ToolCall`); rendering them with the chat template; `ToolCallFormat` detection and both parsers; the fixture script | Rendered prompts match `transformers` for Qwen3 and LFM3; parser tests pass; prompts without tools are unchanged |
+| **T3: server** | `inference-server` | IR endpoint JSON and validation; call ids; holding back the marker, collecting and parsing calls in `Generator::run`; the `tool_call` event | Generation-path and endpoint tests pass; a `curl` against Qwen3-4B with a tool returns a parsed call |
+| **T4: agent loop** | `harness-core` | `Tool`, `ToolContext`, `ToolOutput`; `ServerProvider` sends tools and reads calls; `Session::send` runs the loop with events, approval, step limit and result truncation | Scripted-server loop tests pass |
+| **T5: first tools and CLI** | `harness-plugin`, `cli` | `read_file`, `run_command`, `official_tools()`; event rendering, approval prompt, `--workdir` | The ignored end-to-end test passes; a REPL session can answer a question by reading a file |
+| **Later** | | Tool use in the Messages API and Chat Completions; `tool_choice` and constrained decoding; streamed arguments; thinking; parallel calls; OS-level isolation; plugin API; saved sessions; context management | Scheduled when there is a need |
+
+## Open questions
+
+- **Process-tree kill: our own code or a crate.** `process-wrap` (successor of
+  `command-group`) wraps tokio commands with Unix process groups and Windows
+  Job Objects, and would keep `unsafe` out of the repository. Decide in T1
+  after checking that it is maintained and that its API fits; otherwise use
+  `libc` and `windows-sys` directly.
+- **Small models.** Qwen3-0.6B may call tools poorly. If it does, the docs
+  should point to Qwen3-4B for agent use, rather than adding workarounds to
+  the parser.
+- **Windows shell.** PowerShell is more capable than `cmd`, but models are
+  trained mostly on POSIX shell commands. Revisit once there is experience
+  with real sessions.

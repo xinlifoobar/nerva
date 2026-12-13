@@ -199,7 +199,8 @@ pub enum LayerCacheSpec {
 - **Thinking**: the template already honours `enable_thinking=false`, which we
   pass today.
 - **Tool calls**: LFM3 writes them as XML (`<tool_call><function=NAME>
-  <parameter=K>…`). Parsing them is the server's job, outside this work.
+  <parameter=K>…`). Parsing them is outside this work; see
+  [tool-use.md](tool-use.md#parsing-tool-calls).
 
 ## LFM3-1.7B
 
