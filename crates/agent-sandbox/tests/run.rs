@@ -97,10 +97,17 @@ fn read_pid(path: &Path) -> u32 {
 
 /// A script that starts a grandchild that would outlive its parent, writes
 /// the grandchild's pid to `pid.txt`, then waits for a minute.
+///
+/// The Windows script calls .NET directly, not cmdlets: loading a cmdlet's
+/// module can take tens of seconds on a CI runner, which would make the
+/// timing assertions test PowerShell rather than the sandbox. The grandchild
+/// inherits stdout, as a real background process would.
 fn orphaning_script() -> &'static str {
     if cfg!(windows) {
-        "$p = Start-Process -PassThru -NoNewWindow ping -ArgumentList '-n','60','127.0.0.1'; \
-         Set-Content pid.txt $p.Id; Start-Sleep 60"
+        "$i = [Diagnostics.ProcessStartInfo]::new('ping', '-n 60 127.0.0.1'); \
+         $i.UseShellExecute = $false; $p = [Diagnostics.Process]::Start($i); \
+         [IO.File]::WriteAllText('pid.txt', [string]$p.Id); \
+         [Threading.Thread]::Sleep(60000)"
     } else {
         "sleep 60 & echo $! > pid.txt; wait"
     }
@@ -204,11 +211,12 @@ async fn runs_in_a_directory_inside_the_root() {
     let dir = TempDir::new("cwd");
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     std::fs::write(dir.path().join("sub").join("marker.txt"), "x").unwrap();
-    let mut cmd = shell(if cfg!(windows) {
-        "Get-ChildItem -Name"
+    // `cmd`, not a PowerShell cmdlet: see `orphaning_script`.
+    let mut cmd = if cfg!(windows) {
+        program("cmd", &["/C", "dir", "/B"])
     } else {
-        "ls"
-    });
+        shell("ls")
+    };
     cmd.cwd = Some("sub".into());
     let out = sandbox(&dir, Duration::from_secs(30))
         .run(&cmd, never())
