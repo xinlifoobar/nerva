@@ -86,8 +86,11 @@ pub(crate) struct Group {
 impl Group {
     fn signal(&self, signal: libc::c_int) -> io::Result<()> {
         // SAFETY: `killpg` only sends a signal. `pgid` is the group `setsid`
-        // created for our child; a pid is not reused while it is still a
-        // process group id in use.
+        // created for our child, and the kernel does not reuse it while any
+        // process is still in the group. Once the leader is reaped and the
+        // group is empty, the id could in principle be recycled before the
+        // final kill; that window is a few microseconds at the end of `run`,
+        // and a recycled id would have to belong to a new group leader.
         if unsafe { libc::killpg(self.pgid, signal) } == -1 {
             let err = io::Error::last_os_error();
             // An empty group is already as dead as we want it.
