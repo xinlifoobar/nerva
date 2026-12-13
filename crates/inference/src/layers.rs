@@ -6,7 +6,6 @@ use rayon::prelude::*;
 
 use crate::cache::Cache;
 use crate::error::Result;
-use crate::models::Scratch;
 use crate::ops::cpu;
 use crate::weights::{ModelSource, Tensor};
 
@@ -83,6 +82,96 @@ pub(crate) fn embed(embd: &Matrix, token: u32, out: &mut [f32]) {
         &embd.bytes()[token as usize * row_bytes..],
         out,
     );
+}
+
+/// The buffers an attention block works in.
+///
+/// Lives here, with the attention code, rather than in the model that owns
+/// the whole [`Scratch`](crate::models::Scratch).
+#[derive(Debug)]
+pub(crate) struct AttnScratch {
+    /// Queries, `[n_heads][head_dim]`.
+    pub(crate) q: Vec<f32>,
+    /// Keys of this position, `[n_kv_heads][head_dim]`.
+    pub(crate) k: Vec<f32>,
+    /// Values of this position, `[n_kv_heads][head_dim]`.
+    pub(crate) v: Vec<f32>,
+    /// The block's output per head, `[n_heads][head_dim]`.
+    pub(crate) heads: Vec<f32>,
+    /// One row of scores per query head.
+    pub(crate) scores: Vec<f32>,
+    /// One output gate per query head; empty unless the architecture gates
+    /// attention heads.
+    pub(crate) head_gate: Vec<f32>,
+}
+
+impl AttnScratch {
+    /// Buffers for attention of these widths over at most `max_positions`
+    /// cached positions.
+    pub(crate) fn new(
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_positions: usize,
+    ) -> Self {
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        AttnScratch {
+            q: vec![0.0; q_dim],
+            k: vec![0.0; kv_dim],
+            v: vec![0.0; kv_dim],
+            heads: vec![0.0; q_dim],
+            scores: vec![0.0; n_heads * max_positions],
+            head_gate: Vec::new(),
+        }
+    }
+
+    /// Adds one output gate per query head.
+    pub(crate) fn with_head_gate(mut self, n_heads: usize) -> Self {
+        self.head_gate = vec![0.0; n_heads];
+        self
+    }
+}
+
+/// The buffers a gated feed-forward block works in: one segment for a dense
+/// layer, one per chosen expert for an MoE layer.
+#[derive(Debug)]
+pub(crate) struct FfnScratch {
+    /// The gate branch.
+    pub(crate) gate: Vec<f32>,
+    /// The up branch.
+    pub(crate) up: Vec<f32>,
+}
+
+impl FfnScratch {
+    /// Buffers for `blocks` gated blocks of `intermediate_size` each: one
+    /// block for a dense layer, `n_experts_used` for an MoE layer.
+    pub(crate) fn new(blocks: usize, intermediate_size: usize) -> Self {
+        FfnScratch {
+            gate: vec![0.0; blocks * intermediate_size],
+            up: vec![0.0; blocks * intermediate_size],
+        }
+    }
+}
+
+/// The buffers a short convolution block works in; empty unless the
+/// architecture has convolution layers.
+#[derive(Debug, Default)]
+pub(crate) struct ConvScratch {
+    /// The input projection: B, C and x.
+    pub(crate) bcx: Vec<f32>,
+    /// The convolution's output, one value per channel.
+    pub(crate) out: Vec<f32>,
+}
+
+impl ConvScratch {
+    /// Buffers for a convolution over `channels` channels.
+    pub(crate) fn new(channels: usize) -> Self {
+        ConvScratch {
+            bcx: vec![0.0; 3 * channels],
+            out: vec![0.0; channels],
+        }
+    }
 }
 
 /// Scaled dot-product attention of one token over `n_positions` cached
@@ -237,9 +326,9 @@ impl Ffn {
         })
     }
 
-    /// Runs the block on `x`, into `out`. `gate` and `up` are scratch buffers
-    /// of the intermediate width.
-    pub(crate) fn forward(&self, x: &[f32], gate: &mut [f32], up: &mut [f32], out: &mut [f32]) {
+    /// Runs the block on `x`, into `out`, through `s`.
+    pub(crate) fn forward(&self, x: &[f32], s: &mut FfnScratch, out: &mut [f32]) {
+        let FfnScratch { gate, up } = s;
         matvecs(x, [(&self.gate, &mut *gate), (&self.up, &mut *up)]);
         swiglu(gate, up);
         matvec(&self.down, gate, out);
@@ -280,15 +369,15 @@ pub(crate) fn attend(
     start: usize,
     n_kv_heads: usize,
     head_dim: usize,
-    s: &mut Scratch,
+    s: &mut AttnScratch,
 ) {
-    // Destructured so the shared buffers are borrowed one by one: `attention`
-    // reads `q` while it writes `scores` and `attn`.
-    let Scratch {
+    // Destructured so the buffers are borrowed one by one: `attention` reads
+    // `q` while it writes `scores` and `heads`.
+    let AttnScratch {
         q,
         k,
         v,
-        attn,
+        heads,
         scores,
         ..
     } = s;
@@ -302,7 +391,7 @@ pub(crate) fn attend(
         head_dim,
         pos + 1 - start,
         scores,
-        attn,
+        heads,
     );
 }
 

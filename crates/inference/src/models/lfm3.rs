@@ -185,10 +185,10 @@ impl Lfm3 {
         matvecs(
             &s.xn,
             [
-                (&a.q, &mut s.q),
-                (&a.k, &mut s.k),
-                (&a.v, &mut s.v),
-                (&a.gate, &mut s.head_gate),
+                (&a.q, &mut s.attn.q),
+                (&a.k, &mut s.attn.k),
+                (&a.v, &mut s.attn.v),
+                (&a.gate, &mut s.attn.head_gate),
             ],
         );
         // Full layers rotate only the pairs `rope_freqs` lets through, with
@@ -201,28 +201,28 @@ impl Lfm3 {
             ),
             _ => (c.rope_theta, Some(&self.rope_freqs[..]), 0),
         };
-        layers::qk_norm_rope(&mut s.q, hd, &a.q_norm, eps, pos, theta, factors);
-        layers::qk_norm_rope(&mut s.k, hd, &a.k_norm, eps, pos, theta, factors);
-        layers::attend(cache, l, pos, start, c.n_kv_heads, hd, s);
-        layers::gate_heads(&mut s.attn, &s.head_gate);
-        matvec(&a.o, &s.attn, &mut s.out);
+        layers::qk_norm_rope(&mut s.attn.q, hd, &a.q_norm, eps, pos, theta, factors);
+        layers::qk_norm_rope(&mut s.attn.k, hd, &a.k_norm, eps, pos, theta, factors);
+        layers::attend(cache, l, pos, start, c.n_kv_heads, hd, &mut s.attn);
+        layers::gate_heads(&mut s.attn.heads, &s.attn.head_gate);
+        matvec(&a.o, &s.attn.heads, &mut s.out);
     }
 }
 
 /// The short convolution block of layer `l`, from `s.xn` into
 /// `s.out`: `out_proj(C ⊙ conv(B ⊙ x))`.
 fn short_conv(l: usize, conv: &ShortConv, cache: &mut Cache, s: &mut Scratch) {
-    matvec(&conv.in_proj, &s.xn, &mut s.bcx);
-    let (b, rest) = s.bcx.split_at_mut(s.xn.len());
+    matvec(&conv.in_proj, &s.xn, &mut s.conv.bcx);
+    let (b, rest) = s.conv.bcx.split_at_mut(s.xn.len());
     let (c, x) = rest.split_at(b.len());
     for (b, x) in b.iter_mut().zip(x) {
         *b *= x;
     }
-    layers::short_conv(b, cache.conv_state_mut(l), &conv.conv, &mut s.conv);
-    for (y, c) in s.conv.iter_mut().zip(c) {
+    layers::short_conv(b, cache.conv_state_mut(l), &conv.conv, &mut s.conv.out);
+    for (y, c) in s.conv.out.iter_mut().zip(c) {
         *y *= c;
     }
-    matvec(&conv.out_proj, &s.conv, &mut s.out);
+    matvec(&conv.out_proj, &s.conv.out, &mut s.out);
 }
 
 impl Model for Lfm3 {
@@ -351,7 +351,7 @@ impl Model for Lfm3 {
 
             // Feed-forward block (SwiGLU), with norms before and after.
             cpu::rms_norm(&s.x, &layer.ffn_norm, eps, &mut s.xn);
-            layer.ffn.forward(&s.xn, &mut s.gate, &mut s.up, &mut s.out);
+            layer.ffn.forward(&s.xn, &mut s.ffn, &mut s.out);
             cpu::rms_norm_inplace(&mut s.out, &layer.post_ffw_norm, eps);
             add(&mut s.x, &s.out);
         }

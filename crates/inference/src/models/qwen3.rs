@@ -174,22 +174,38 @@ impl Model for Qwen3 {
             matvecs(
                 &s.xn,
                 [
-                    (&layer.q, &mut s.q),
-                    (&layer.k, &mut s.k),
-                    (&layer.v, &mut s.v),
+                    (&layer.q, &mut s.attn.q),
+                    (&layer.k, &mut s.attn.k),
+                    (&layer.v, &mut s.attn.v),
                 ],
             );
             let hd = c.head_dim;
-            layers::qk_norm_rope(&mut s.q, hd, &layer.q_norm, eps, pos, c.rope_theta, None);
-            layers::qk_norm_rope(&mut s.k, hd, &layer.k_norm, eps, pos, c.rope_theta, None);
+            layers::qk_norm_rope(
+                &mut s.attn.q,
+                hd,
+                &layer.q_norm,
+                eps,
+                pos,
+                c.rope_theta,
+                None,
+            );
+            layers::qk_norm_rope(
+                &mut s.attn.k,
+                hd,
+                &layer.k_norm,
+                eps,
+                pos,
+                c.rope_theta,
+                None,
+            );
             // Every layer attends over every past position.
-            layers::attend(cache, l, pos, 0, c.n_kv_heads, hd, s);
-            matvec(&layer.o, &s.attn, &mut s.out);
+            layers::attend(cache, l, pos, 0, c.n_kv_heads, hd, &mut s.attn);
+            matvec(&layer.o, &s.attn.heads, &mut s.out);
             add(&mut s.x, &s.out);
 
             // Feed-forward block (SwiGLU).
             cpu::rms_norm(&s.x, &layer.ffn_norm, eps, &mut s.xn);
-            layer.ffn.forward(&s.xn, &mut s.gate, &mut s.up, &mut s.out);
+            layer.ffn.forward(&s.xn, &mut s.ffn, &mut s.out);
             add(&mut s.x, &s.out);
         }
 
