@@ -5,13 +5,14 @@
 //! deterministic and can be compared with llama.cpp.
 
 use std::error::Error;
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
 use std::ops::ControlFlow;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use inference::{Engine, GenerateParams, Sampler, Tokenizer};
+use inference::{Engine, GenerateParams, Model, Qwen3Moe, RouteTrace, Sampler, Tokenizer};
 
 const USAGE: &str = "\
 usage: generate <model.gguf> <tokenizer.json> <prompt> [options]
@@ -23,8 +24,12 @@ options:
   --seed S          random seed for sampling (default 0)
   --ctx N           context length in tokens, prompt included (default 2048)
   --threads N       compute threads (default: half the logical CPUs)
+  --route-counts F  write each (layer, expert) use count to F, as JSON
+  --route-trace F   write every token's routing to F, as JSON Lines
 
-Generation also stops at the model's EOS token, <|im_end|> or <|endoftext|>.";
+Generation also stops at the model's EOS token, <|im_end|> or <|endoftext|>.
+The two routing options need a Mixture-of-Experts model; they report the
+architecture otherwise.";
 
 /// Tokens that end a reply or document, by name. The model's own EOS token
 /// is added to these.
@@ -41,6 +46,8 @@ struct Args {
     seed: u64,
     ctx: usize,
     threads: Option<usize>,
+    route_counts: Option<String>,
+    route_trace: Option<String>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -57,6 +64,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         seed: 0,
         ctx: 2048,
         threads: None,
+        route_counts: None,
+        route_trace: None,
     };
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
@@ -68,6 +77,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--top-p" => a.top_p = value.parse().map_err(|_| bad())?,
             "--seed" => a.seed = value.parse().map_err(|_| bad())?,
             "--ctx" => a.ctx = value.parse().map_err(|_| bad())?,
+            "--route-counts" => a.route_counts = Some(value.clone()),
+            "--route-trace" => a.route_trace = Some(value.clone()),
             "--threads" => match value.parse() {
                 Ok(n) if n > 0 => a.threads = Some(n),
                 _ => return Err(bad()),
@@ -87,11 +98,37 @@ fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
 }
 
+/// A model to run, and the trace attached to it if one was asked for.
+type Loaded = (Arc<dyn Model>, Option<Arc<RouteTrace>>);
+
+/// The model to run, and the trace attached to it if either routing option
+/// was given.
+///
+/// A trace is attached to the model, so a traced run loads the MoE
+/// architecture itself rather than going through [`inference::load_file`],
+/// which would only give `Arc<dyn Model>`. A file of some other
+/// architecture therefore fails here, naming it, instead of generating with
+/// the routing options silently doing nothing.
+fn load_model(a: &Args) -> Result<Loaded, Box<dyn Error>> {
+    if a.route_counts.is_none() && a.route_trace.is_none() {
+        return Ok((inference::load_file(&a.model)?, None));
+    }
+    let model = Qwen3Moe::load(&a.model)?;
+    let c = model.config();
+    let mut trace = RouteTrace::new(c.n_layers, c.n_experts);
+    if a.route_trace.is_some() {
+        trace = trace.with_detail();
+    }
+    let trace = Arc::new(trace);
+    let model = model.with_route_trace(trace.clone());
+    Ok((Arc::new(model), Some(trace)))
+}
+
 fn run(a: &Args) -> Result<(), Box<dyn Error>> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(a.threads.unwrap_or_else(default_threads))
         .build_global()?;
-    let model = inference::load_file(&a.model)?;
+    let (model, trace) = load_model(a)?;
     let tokenizer = Arc::new(Tokenizer::from_file(&a.tokenizer)?);
     let mut sampler = Sampler::new(a.temperature, a.top_p, a.seed)?;
     let params = GenerateParams {
@@ -143,6 +180,16 @@ fn run(a: &Args) -> Result<(), Box<dyn Error>> {
         out.tokens.len(),
         out.stop
     );
+    if let Some(trace) = &trace {
+        if let Some(path) = &a.route_counts {
+            trace.write_counts(&mut BufWriter::new(File::create(path)?))?;
+            eprintln!("routing counts written to {path}");
+        }
+        if let Some(path) = &a.route_trace {
+            trace.write_detail(&mut BufWriter::new(File::create(path)?))?;
+            eprintln!("routing trace written to {path}");
+        }
+    }
     if let Some(first) = first_text {
         let prefill = (first - start).as_secs_f64();
         let decode = (end - first).as_secs_f64();
@@ -190,6 +237,7 @@ mod tests {
         let a = parse_args(&args(&["m.gguf", "t.json", "Hi"])).unwrap();
         assert_eq!((a.max_tokens, a.temperature, a.top_p), (128, 0.0, 1.0));
         assert_eq!((a.seed, a.ctx, a.prompt.as_str()), (0, 2048, "Hi"));
+        assert_eq!((a.route_counts, a.route_trace), (None, None));
 
         let a = parse_args(&args(&[
             "m.gguf",
