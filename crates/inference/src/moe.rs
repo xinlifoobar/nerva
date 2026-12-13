@@ -11,9 +11,9 @@
 //! expert's own matrix is an entry of it ([`Tensor::entry`]).
 
 use crate::error::{Error, Result};
-use crate::layers::{self, Matrix, matvec, swiglu};
+use crate::layers::{self, Ffn, Matrix, matvec, swiglu};
 use crate::ops::cpu;
-use crate::weights::{ModelSource, TensorType};
+use crate::weights::ModelSource;
 
 /// Smallest positive normal `f16` (2^-14), the floor llama.cpp clamps the sum
 /// of the chosen gate weights to before dividing by it. Kept the same so our
@@ -57,22 +57,15 @@ impl MoeScratch {
     }
 }
 
-/// One expert's three projections.
-#[derive(Debug)]
-struct Expert {
-    gate: Matrix,
-    up: Matrix,
-    down: Matrix,
-}
-
 /// One MoE feed-forward block: a layer's router and experts.
 #[derive(Debug)]
 pub(crate) struct MoeFfn {
     /// Router, `[n_experts, hidden_size]`.
     router: Matrix,
-    /// Every expert, in file order. Each matrix points into the stacked
-    /// tensor it came from, so splitting them costs no weight memory.
-    experts: Vec<Expert>,
+    /// Every expert, in file order. An expert is the same SwiGLU block a
+    /// dense layer has; each of its matrices points into the stacked tensor
+    /// it came from, so splitting them costs no weight memory.
+    experts: Vec<Ffn>,
     n_experts_used: usize,
     n_ff_exp: usize,
 }
@@ -102,7 +95,7 @@ impl MoeFfn {
         let down = src.require_tensor(&n("ffn_down_exps"), &[n_experts, h, n_ff_exp])?;
         let experts = (0..n_experts)
             .map(|e| {
-                Ok(Expert {
+                Ok(Ffn {
                     gate: gate.entry(e)?,
                     up: up.entry(e)?,
                     down: down.entry(e)?,
@@ -118,15 +111,7 @@ impl MoeFfn {
     }
 
     /// Runs the block on `x`, into `out`.
-    ///
-    /// Returns the chosen experts, best first, and the gate weight of each,
-    /// so a caller can record what was routed where.
-    pub(crate) fn forward<'s>(
-        &self,
-        x: &[f32],
-        s: &'s mut MoeScratch,
-        out: &mut [f32],
-    ) -> (&'s [usize], &'s [f32]) {
+    pub(crate) fn forward(&self, x: &[f32], s: &mut MoeScratch, out: &mut [f32]) {
         let (k, n_ff) = (self.n_experts_used, self.n_ff_exp);
         let chosen = &mut s.chosen[..k];
         let weights = &mut s.weights[..k];
@@ -144,17 +129,17 @@ impl MoeFfn {
         // every row of all of them.
         let gate = &mut s.gate[..k * n_ff];
         let up = &mut s.up[..k * n_ff];
-        let mut mats = Vec::with_capacity(2 * k);
-        for ((&e, gate), up) in chosen
-            .iter()
-            .zip(gate.chunks_exact_mut(n_ff))
-            .zip(up.chunks_exact_mut(n_ff))
-        {
-            let expert = &self.experts[e];
-            mats.push(as_matmul(&expert.gate, x, gate));
-            mats.push(as_matmul(&expert.up, x, up));
-        }
-        cpu::matvecs(x, &mut mats);
+        layers::matvecs_dyn(
+            x,
+            chosen
+                .iter()
+                .zip(gate.chunks_exact_mut(n_ff))
+                .zip(up.chunks_exact_mut(n_ff))
+                .flat_map(|((&e, gate), up)| {
+                    let expert = &self.experts[e];
+                    [(&expert.gate, gate), (&expert.up, up)]
+                }),
+        );
 
         for (gate, up) in gate.chunks_exact_mut(n_ff).zip(up.chunks_exact(n_ff)) {
             swiglu(gate, up);
@@ -178,19 +163,7 @@ impl MoeFfn {
                 *o += w * d;
             }
         }
-        (chosen, weights)
     }
-}
-
-/// A weight matrix as [`cpu::matvecs`] takes it, with the shape check
-/// [`matvec`] does.
-fn as_matmul<'a>(
-    m: &'a Matrix,
-    x: &[f32],
-    out: &'a mut [f32],
-) -> (TensorType, &'a [u8], &'a mut [f32]) {
-    debug_assert_eq!(m.shape(), [out.len(), x.len()]);
-    (m.dtype(), m.bytes(), out)
 }
 
 /// Writes the indices of the `chosen.len()` largest values of `probs` into

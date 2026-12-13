@@ -28,6 +28,26 @@ pub(crate) fn matvecs<const N: usize>(x: &[f32], mats: [(&Matrix, &mut [f32]); N
     cpu::matvecs(x, &mut mats);
 }
 
+/// [`matvecs`] for a list of matrices built at run time, such as one pair per
+/// expert a router chose.
+///
+/// Takes an iterator rather than an array because the count is a run-time
+/// value; it collects the matrices the kernel's own shape needs, so callers
+/// do not handle raw types and bytes.
+pub(crate) fn matvecs_dyn<'a, I>(x: &[f32], mats: I)
+where
+    I: IntoIterator<Item = (&'a Matrix, &'a mut [f32])>,
+{
+    let mut mats: Vec<_> = mats
+        .into_iter()
+        .map(|(m, out)| {
+            debug_assert_eq!(m.shape(), [out.len(), x.len()]);
+            (m.dtype(), m.bytes(), out)
+        })
+        .collect();
+    cpu::matvecs(x, &mut mats);
+}
+
 /// `x += y`, the residual connection.
 pub(crate) fn add(x: &mut [f32], y: &[f32]) {
     for (a, b) in x.iter_mut().zip(y) {
@@ -194,9 +214,12 @@ pub(crate) fn lm_head(
 /// The gated feed-forward block, `down · (silu(gate · x) ⊙ (up · x))`.
 #[derive(Debug)]
 pub(crate) struct Ffn {
-    gate: Matrix,
-    up: Matrix,
-    down: Matrix,
+    /// `[intermediate, hidden]`.
+    pub(crate) gate: Matrix,
+    /// `[intermediate, hidden]`.
+    pub(crate) up: Matrix,
+    /// `[hidden, intermediate]`.
+    pub(crate) down: Matrix,
 }
 
 impl Ffn {
