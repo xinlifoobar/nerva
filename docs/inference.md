@@ -312,7 +312,8 @@ and a test builds a model from an in-memory source to keep it that way.
 | `ops::cpu` | matmul (including quantised), RMSNorm, RoPE (with optional per-pair frequency factors), softmax, SiLU, sigmoid. Scalar reference kernels, plus SIMD dot products in `ops::cpu::simd` that are tested against them |
 | `ops::cuda` | GPU kernels, behind the `cuda` feature (from M3) |
 | `cache` | `Cache`: per-layer state for one sequence, allocated from each model's `LayerCacheSpec`s (`Full`, `Sliding`, `Conv`). Contiguous KV buffers, no paging |
-| `moe` | Router, top-k selection and the experts a token runs; `RouteTrace` records what was routed where. Expert placement and caching join it from M4 |
+| `moe` | Router, top-k selection and the experts a token runs. Expert placement and caching join it from M4 |
+| `trace` | `RouteTrace`: how often each expert was used, and optionally every token's choice. Observation, so it is apart from `moe`; the counts warm M4's expert cache |
 | `sampler` | Greedy first, then temperature and top-p |
 | `engine` | Single-sequence generate loop with streaming output |
 

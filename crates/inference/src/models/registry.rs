@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::gguf::GgufFile;
 use crate::weights::ModelSource;
 
-use crate::moe::RouteTrace;
+use crate::trace::RouteTrace;
 
 use super::Model;
 use super::lfm3::Lfm3;
