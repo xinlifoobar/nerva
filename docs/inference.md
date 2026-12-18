@@ -337,7 +337,7 @@ and a test builds a model from an in-memory source to keep it that way.
 | `chat` | API-independent chat types: `Message`, `Role`, `GenerateRequest`, `GenerateResponse`, `StopReason`, `Usage`. The IR of [inference-server.md](inference-server.md#ir); its JSON form and the endpoint `harness-core` calls are in `inference-server` |
 | `chat_template` | `ChatTemplate`: render a conversation into a prompt with the model's Jinja template (`tokenizer.chat_template`). See [inference-server.md](inference-server.md#chat-template) |
 | `ops::cpu` | matmul (including quantised), RMSNorm, RoPE (with optional per-pair frequency factors), softmax, SiLU, sigmoid. Scalar reference kernels, plus SIMD dot products in `ops::cpu::simd` that are tested against them |
-| `ops::cuda` | GPU kernels, behind the `cuda` feature (from M3) |
+| `ops::cuda` | `Cuda`: the device, its context and stream, device information, and compiling a kernel source to a callable function with NVRTC. The kernels themselves join it through M3. Behind the `cuda` feature, which is off by default |
 | `cache` | `Cache`: per-layer state for one sequence, allocated from each model's `LayerCacheSpec`s (`Full`, `Sliding`, `Conv`). Contiguous KV buffers, no paging |
 | `moe` | Router, top-k selection and the experts a token runs. Expert placement and caching join it from M4 |
 | `trace` | `RouteTrace`: how often each expert was used, and optionally every token's choice. Observation, so it is apart from `moe`; the counts warm M4's expert cache |
@@ -355,7 +355,7 @@ Following the project's rule of few dependencies:
 | `tokenizers` | BPE tokenizer. Writing our own is possible later but not needed now |
 | `rayon` | Work-stealing thread pool for matvec rows and attention heads. No Rust crate has fast GGUF block-quantised kernels (only ggml in C, or all of candle), so the kernels themselves are ours |
 | `minijinja`, `minijinja-contrib` | Models' Jinja chat templates; `contrib` adds the Python string methods Hugging Face templates call |
-| `cudarc` | CUDA driver, cuBLAS and NVRTC bindings. Optional, behind `cuda` |
+| `cudarc` | CUDA driver and NVRTC bindings. Optional, behind `cuda`, with no cuBLAS until a dense bf16 GEMM needs it. Only the kernel launch is `unsafe` in its safe API, so the crate keeps one scoped `#[allow(unsafe_code)]` instead of many |
 
 The GGUF header is a simple binary layout, so we parse it ourselves instead of
 adding a crate.
@@ -371,7 +371,29 @@ Windows is a first-class target, alongside Linux.
   builds and tests on CI machines without a GPU or the CUDA toolkit.
 - **Kernels compile at runtime with NVRTC.** This avoids running `nvcc` from
   `build.rs`, which is a common source of Windows build problems. Dense bf16
-  GEMM uses cuBLAS.
+  GEMM will use cuBLAS.
+- **Rust kernels were measured and not taken.** Writing the kernels in Rust
+  with NVIDIA's `cuda-oxide` codegen backend was the preferred outcome: they
+  would share types and tests with `ops::cpu` instead of living as CUDA C
+  strings. A spike built the same quantised matvec (`Q4_0 x Q8_0`, 4096 rows
+  of 2048) three ways on an RTX 4050 — `cudarc` + NVRTC CUDA C, `cudarc` +
+  `cuda-oxide` PTX, and NVIDIA's own `cuda-core` host with a `cuda-oxide`
+  kernel. Kernel time (0.091 to 0.097 ms) and accuracy (6.104e-5 against the
+  scalar CPU reference, bit-exact single-threaded with FMA contraction off)
+  were the same in all three, so the choice came down to cost, and the
+  benefit did not materialise: `cuda-oxide`'s safe kernel API indexes one
+  output element per *thread*, while a quantised matvec reduces across a
+  thread block and writes one element per *block*, which `#[launch_contract]`
+  rejects outright. Without the contract, every shared-memory access is
+  `unsafe` again — three `unsafe` blocks in the Rust kernel against one, at
+  the launch, in the `cudarc` host. Against that stood a CUDA 13 toolkit, an
+  LLVM install, vcpkg and libffi, a GPU-less build that no longer works, and
+  a rustc-plugin codegen backend that would pin the whole workspace's
+  toolchain to whatever `cuda-oxide` supports. It is also self-described as
+  an early-stage v0.1.0 alpha. Worth revisiting once it is past alpha and
+  either the contracted API can express a per-block reduction, or the engine
+  has kernels that fit one output per thread (element-wise, RMSNorm, the
+  sampler).
 - **CPU kernels use `std::arch`.** The main hot path is a 4-bit dot product.
   Today it has an AVX2+FMA+F16C version, picked at run time, with a scalar
   fallback. AVX-512 and AVX-VNNI are later work. On CPUs with performance and

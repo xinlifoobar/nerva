@@ -129,6 +129,17 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+`inference`'s `cuda` feature is off by default, so those four never build it.
+CI checks it separately, and so should you when you touch it:
+
+```bash
+cargo check -p inference --features cuda --all-targets
+```
+
+It needs no GPU and no CUDA toolkit: `cudarc` loads the driver at run time.
+The tests that do need a GPU are `#[ignore]`d; run them with
+`cargo test -p inference --features cuda -- --ignored`.
+
 - Unit tests go in a `#[cfg(test)] mod tests` next to the code they test.
 - Integration tests go in `crates/<crate>/tests/`.
 - Tests must be deterministic and must not need network access or model weights.

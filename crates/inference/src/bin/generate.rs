@@ -24,8 +24,13 @@ options:
   --seed S          random seed for sampling (default 0)
   --ctx N           context length in tokens, prompt included (default 2048)
   --threads N       compute threads (default: half the logical CPUs)
+  --device D        cpu or cuda (default cpu)
   --route-counts F  write each (layer, expert) use count to F, as JSON
   --route-trace F   write every token's routing to F, as JSON Lines
+
+--device cuda needs the binary to be built with the `cuda` feature. It opens
+the GPU and reports what it is; the kernels themselves still run on the CPU
+until the GPU ones land, so the output is the same either way.
 
 Generation also stops at the model's EOS token, <|im_end|> or <|endoftext|>.
 The two routing options need a Mixture-of-Experts model; they report the
@@ -34,6 +39,13 @@ architecture otherwise.";
 /// Tokens that end a reply or document, by name. The model's own EOS token
 /// is added to these.
 const STOP_TOKENS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
+
+/// Where the kernels run.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Device {
+    Cpu,
+    Cuda,
+}
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -46,6 +58,7 @@ struct Args {
     seed: u64,
     ctx: usize,
     threads: Option<usize>,
+    device: Device,
     route_counts: Option<String>,
     route_trace: Option<String>,
 }
@@ -64,6 +77,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         seed: 0,
         ctx: 2048,
         threads: None,
+        device: Device::Cpu,
         route_counts: None,
         route_trace: None,
     };
@@ -77,6 +91,13 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--top-p" => a.top_p = value.parse().map_err(|_| bad())?,
             "--seed" => a.seed = value.parse().map_err(|_| bad())?,
             "--ctx" => a.ctx = value.parse().map_err(|_| bad())?,
+            "--device" => {
+                a.device = match value.as_str() {
+                    "cpu" => Device::Cpu,
+                    "cuda" => Device::Cuda,
+                    _ => return Err(bad()),
+                }
+            }
             "--route-counts" => a.route_counts = Some(value.clone()),
             "--route-trace" => a.route_trace = Some(value.clone()),
             "--threads" => match value.parse() {
@@ -96,6 +117,33 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 /// (8 to 12 threads), while all 22 threads were about 25% slower.
 fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
+}
+
+/// Opens the GPU and reports it on stderr, so that a `--device cuda` run says
+/// which device it got and how much of its memory is free.
+///
+/// The kernels still run on the CPU: this checks the device is usable before
+/// a run starts, rather than part-way through one.
+#[cfg(feature = "cuda")]
+fn open_cuda() -> Result<(), Box<dyn Error>> {
+    let cuda = inference::ops::cuda::Cuda::new(0)?;
+    let (major, minor) = cuda.compute_capability()?;
+    let (free, total) = cuda.memory()?;
+    const GIB: f64 = (1u64 << 30) as f64;
+    eprintln!(
+        "CUDA device 0: {} (compute {major}.{minor}), {:.1} of {:.1} GiB free",
+        cuda.name()?,
+        free as f64 / GIB,
+        total as f64 / GIB,
+    );
+    Ok(())
+}
+
+/// Without the feature there is no CUDA code in this binary at all, so the
+/// flag reports that instead of failing later for an unrelated-looking reason.
+#[cfg(not(feature = "cuda"))]
+fn open_cuda() -> Result<(), Box<dyn Error>> {
+    Err("built without the `cuda` feature; rebuild with --features cuda".into())
 }
 
 /// A model to run, and the trace attached to it if one was asked for.
@@ -141,6 +189,9 @@ fn run(a: &Args) -> Result<(), Box<dyn Error>> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(a.threads.unwrap_or_else(default_threads))
         .build_global()?;
+    if a.device == Device::Cuda {
+        open_cuda()?;
+    }
     let (model, trace) = load_model(a)?;
     let counts_file = route_file(&a.route_counts)?;
     let trace_file = route_file(&a.route_trace)?;
@@ -258,6 +309,7 @@ mod tests {
         assert_eq!((a.max_tokens, a.temperature, a.top_p), (128, 0.0, 1.0));
         assert_eq!((a.seed, a.ctx, a.prompt.as_str()), (0, 2048, "Hi"));
         assert_eq!((a.route_counts, a.route_trace), (None, None));
+        assert_eq!(a.device, Device::Cpu);
 
         let a = parse_args(&args(&[
             "m.gguf",
@@ -275,10 +327,13 @@ mod tests {
             "64",
             "--threads",
             "3",
+            "--device",
+            "cuda",
         ]))
         .unwrap();
         assert_eq!((a.max_tokens, a.temperature, a.top_p), (5, 0.7, 0.9));
         assert_eq!((a.seed, a.ctx, a.threads), (42, 64, Some(3)));
+        assert_eq!(a.device, Device::Cuda);
     }
 
     #[test]
@@ -289,6 +344,7 @@ mod tests {
             &["m.gguf", "t.json", "Hi", "--seed", "x"],
             &["m.gguf", "t.json", "Hi", "--bogus", "1"],
             &["m.gguf", "t.json", "Hi", "--threads", "0"],
+            &["m.gguf", "t.json", "Hi", "--device", "gpu"],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
         }
