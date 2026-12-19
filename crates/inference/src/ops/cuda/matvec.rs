@@ -321,6 +321,34 @@ mod tests {
         assert!(matches!(e, Error::Cuda(_)), "{e:?}");
     }
 
+    /// Building one operator per weight matrix is a load-time cost a model
+    /// pays once, not 253 NVRTC compiles.
+    ///
+    /// Qwen3-4B `Q4_0` has 253 `Q4_0` matrices and one compile measured
+    /// 40.2 ms, so without `Cuda`'s cache this loop would take over ten
+    /// seconds. The bound is deliberately loose -- a quarter of that -- so it
+    /// fails on a return to per-instance compiling and not on a slow machine.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn many_operators_share_one_compile() {
+        const MATRICES: usize = 253;
+        let (rows, cols) = (1, QK);
+        let w = weight(rows, cols, 5);
+        let cuda = Cuda::new(0).expect("device 0");
+
+        let start = std::time::Instant::now();
+        let built: Vec<_> = (0..MATRICES)
+            .map(|_| Matvec::new(&cuda, TensorType::Q4_0, &w, rows, cols).expect("upload"))
+            .collect();
+        let elapsed = start.elapsed();
+
+        assert_eq!(built.len(), MATRICES);
+        assert!(
+            elapsed < std::time::Duration::from_millis(2_500),
+            "{MATRICES} operators took {elapsed:?}; a compile each would be about 10 s"
+        );
+    }
+
     /// Shapes are checked against the uploaded matrix, not trusted.
     #[test]
     #[ignore = "needs a CUDA device"]
@@ -423,7 +451,9 @@ extern "C" __global__ void probe_fetch_vec4(
             shared_mem_bytes: 0,
         };
         let nb = n_blocks as i32;
-        let mut time = |name: &str, src: &str, fname: &str| {
+        // `&'static str`: `Cuda::kernel` keys its compile cache on the
+        // source's address, which only identifies it for a literal.
+        let mut time = |name: &str, src: &'static str, fname: &'static str| {
             let f = cuda.kernel(src, fname).expect("compile");
             let runs = 20;
             // One warm launch, then a timed batch with a single sync.
