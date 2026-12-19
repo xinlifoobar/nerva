@@ -310,6 +310,113 @@ impl Attention {
     /// kernel cannot tell the difference, which is the point: residency is a
     /// question of who wrote the buffers, not of what the kernel does.
     fn launch(&self, io: &mut Io, n_positions: usize, out: &mut [f32]) -> Result<()> {
+        let Io {
+            q,
+            keys,
+            values,
+            scores,
+            out: out_dev,
+            ..
+        } = io;
+        self.dispatch(q, keys, values, scores, out_dev, n_positions)?;
+        self.stream.memcpy_dtoh(out_dev, out).map_err(err)?;
+        // The copy is queued on the stream, so `out` is only filled once the
+        // stream has drained.
+        self.stream.synchronize().map_err(err)?;
+        Ok(())
+    }
+
+    /// [`append`](Self::append) for a query that is already on the device,
+    /// writing an output that is too: no readback, and **no synchronise**.
+    ///
+    /// This is the entry point a resident step uses. `q` is handed to the
+    /// kernel directly rather than copied into the buffer `append` uploads
+    /// into — on the device there is nothing to copy it for. `k` and `v` are
+    /// copied device to device into the cache, which is not overhead but the
+    /// operation itself: appending a position *is* writing it into the cache.
+    ///
+    /// `q` and `out` hold `n_heads * head_dim` floats; `k` and `v` hold one
+    /// position, `n_kv_heads * head_dim` floats. `pos` must be at most the
+    /// number of positions already written, as in `append`.
+    pub fn append_dev(
+        &self,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        pos: usize,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let heads = self.n_heads * self.head_dim;
+        let kv_stride = self.n_kv_heads * self.head_dim;
+        if q.len() != heads || out.len() != heads {
+            return Err(Error::Cuda(format!(
+                "attention is [{} heads, {} dim], called with q of {} and out of {}",
+                self.n_heads,
+                self.head_dim,
+                q.len(),
+                out.len()
+            )));
+        }
+        if k.len() != kv_stride || v.len() != kv_stride {
+            return Err(Error::Cuda(format!(
+                "one position is {kv_stride} floats, got {} keys and {} values",
+                k.len(),
+                v.len()
+            )));
+        }
+        if pos >= self.max_positions {
+            return Err(Error::Cuda(format!(
+                "position {pos} is outside 0..{}",
+                self.max_positions
+            )));
+        }
+
+        let mut io = self
+            .io
+            .lock()
+            .map_err(|_| Error::Cuda("the attention buffers are poisoned".into()))?;
+        let io = &mut *io;
+        if pos > io.filled {
+            return Err(Error::Cuda(format!(
+                "position {pos} would leave a hole: the device holds {}",
+                io.filled
+            )));
+        }
+
+        let at = pos * kv_stride;
+        self.stream
+            .memcpy_dtod(k, &mut io.keys.slice_mut(at..at + kv_stride))
+            .map_err(err)?;
+        self.stream
+            .memcpy_dtod(v, &mut io.values.slice_mut(at..at + kv_stride))
+            .map_err(err)?;
+        io.filled = pos + 1;
+
+        let Io {
+            keys,
+            values,
+            scores,
+            ..
+        } = io;
+        self.dispatch(q, keys, values, scores, out, pos + 1)
+    }
+
+    /// Queues the kernel over the first `n_positions` of `keys` and `values`.
+    ///
+    /// Takes every buffer as an argument rather than reading them off `Io`,
+    /// so that the resident path can pass its own `q` and `out` while the
+    /// host path passes `Io`'s. The kernel cannot tell the difference, which
+    /// is the point: residency is a question of who owns the buffers, not of
+    /// what the kernel does.
+    fn dispatch(
+        &self,
+        q: &CudaSlice<f32>,
+        keys: &CudaSlice<f32>,
+        values: &CudaSlice<f32>,
+        scores: &mut CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        n_positions: usize,
+    ) -> Result<()> {
         let n_kv_heads = i32::try_from(self.n_kv_heads)
             .map_err(|_| Error::Cuda(format!("{} kv heads is too many", self.n_kv_heads)))?;
         let head_dim = i32::try_from(self.head_dim)
@@ -324,11 +431,11 @@ impl Attention {
         };
         let mut launch = self.stream.launch_builder(&self.kernel);
         launch
-            .arg(&io.q)
-            .arg(&io.keys)
-            .arg(&io.values)
-            .arg(&mut io.scores)
-            .arg(&mut io.out)
+            .arg(q)
+            .arg(keys)
+            .arg(values)
+            .arg(scores)
+            .arg(out)
             .arg(&n_kv_heads)
             .arg(&head_dim)
             .arg(&positions);
@@ -348,11 +455,6 @@ impl Attention {
         unsafe {
             launch.launch(cfg).map_err(err)?;
         }
-
-        self.stream.memcpy_dtoh(&io.out, out).map_err(err)?;
-        // The copy is queued on the stream, so `out` is only filled once the
-        // stream has drained.
-        self.stream.synchronize().map_err(err)?;
         Ok(())
     }
 }

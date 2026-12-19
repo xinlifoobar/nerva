@@ -169,6 +169,38 @@ impl Embed {
             .map_err(|_| Error::Cuda("the embed buffers are poisoned".into()))?;
         let io = &mut *io;
 
+        self.run_dev(token, &mut io.out)?;
+
+        self.stream.memcpy_dtoh(&io.out, out).map_err(err)?;
+        // The copy is queued on the stream, so `out` is only filled once the
+        // stream has drained.
+        self.stream.synchronize().map_err(err)?;
+        Ok(())
+    }
+
+    /// [`run`](Self::run) writing into a buffer that is already on the device:
+    /// no readback, and **no synchronise**.
+    ///
+    /// This is the entry point a resident step uses, and the one operation
+    /// here that never had an upload to remove: `token` is a kernel argument,
+    /// so a call was already a launch and a readback. What goes is the
+    /// readback and the synchronise.
+    ///
+    /// `out` must be `hidden` long.
+    pub fn run_dev(&self, token: u32, out: &mut CudaSlice<f32>) -> Result<()> {
+        if out.len() != self.hidden {
+            return Err(Error::Cuda(format!(
+                "the embedding is {} wide, called with {} floats",
+                self.hidden,
+                out.len()
+            )));
+        }
+        if token as usize >= self.n_tokens {
+            return Err(Error::Cuda(format!(
+                "token {token} is past the {} rows of this embedding",
+                self.n_tokens
+            )));
+        }
         let token = i32::try_from(token)
             .map_err(|_| Error::Cuda(format!("token {token} is past what the kernel takes")))?;
         let n_blocks = i32::try_from(self.n_blocks)
@@ -179,29 +211,20 @@ impl Embed {
             shared_mem_bytes: 0,
         };
         let mut launch = self.stream.launch_builder(&self.kernel);
-        launch
-            .arg(&self.rows)
-            .arg(&mut io.out)
-            .arg(&token)
-            .arg(&n_blocks);
+        launch.arg(&self.rows).arg(out).arg(&token).arg(&n_blocks);
         // SAFETY: the kernel takes exactly these four parameters, in this
         // order and with these types: `rows` the packed matrix it reads,
         // `out` the `hidden` floats it writes, then the scalars `token` and
         // `n_blocks`. `rows` was uploaded at `n_tokens * n_blocks *
         // Q4_0_BYTES` and `token < n_tokens` was checked above, so the row
-        // offset stays inside it; `io.out` was allocated at `hidden ==
-        // n_blocks * QK` and each thread writes the 32 floats of its own
+        // offset stays inside it; `out` was checked to be `hidden ==
+        // n_blocks * QK` long and each thread writes the 32 floats of its own
         // block, guarded by `b < n_blocks`. It uses no `__shared__`, hence
         // the zero.
         #[allow(unsafe_code)]
         unsafe {
             launch.launch(cfg).map_err(err)?;
         }
-
-        self.stream.memcpy_dtoh(&io.out, out).map_err(err)?;
-        // The copy is queued on the stream, so `out` is only filled once the
-        // stream has drained.
-        self.stream.synchronize().map_err(err)?;
         Ok(())
     }
 }

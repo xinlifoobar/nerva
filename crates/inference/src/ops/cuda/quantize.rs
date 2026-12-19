@@ -130,8 +130,49 @@ impl Quantize {
             .map_err(|_| Error::Cuda("the quantise buffers are poisoned".into()))?;
         let io = &mut *io;
 
-        self.stream.memcpy_htod(x, &mut io.x).map_err(err)?;
+        let Io {
+            x: x_dev,
+            scale: scale_dev,
+            quant: quant_dev,
+        } = io;
+        self.stream.memcpy_htod(x, x_dev).map_err(err)?;
+        self.run_dev(x_dev, scale_dev, quant_dev)?;
 
+        self.stream.memcpy_dtoh(&io.scale, scale).map_err(err)?;
+        self.stream.memcpy_dtoh(&io.quant, quant).map_err(err)?;
+        // The copies are queued on the stream, so the outputs are only filled
+        // once the stream has drained.
+        self.stream.synchronize().map_err(err)?;
+        Ok(())
+    }
+
+    /// [`run`](Self::run) over buffers that are already on the device: no
+    /// copies, and **no synchronise**.
+    ///
+    /// This is the entry point that makes the kernel worth having. The
+    /// outputs are the caller's, so they can be the very buffers
+    /// [`Matvec::matvec_dev`](super::matvec::Matvec::matvec_dev) reads,
+    /// and the quantised activation never leaves the device between the two
+    /// launches.
+    pub fn run_dev(
+        &self,
+        x: &CudaSlice<f32>,
+        scale: &mut CudaSlice<u16>,
+        quant: &mut CudaSlice<u32>,
+    ) -> Result<()> {
+        if x.len() != self.n
+            || scale.len() != self.n_blocks
+            || quant.len() != self.n_blocks * QK / 4
+        {
+            return Err(Error::Cuda(format!(
+                "a vector of {} is {} blocks, called with {} floats, {} scales and {} words",
+                self.n,
+                self.n_blocks,
+                x.len(),
+                scale.len(),
+                quant.len()
+            )));
+        }
         let n_blocks = i32::try_from(self.n_blocks)
             .map_err(|_| Error::Cuda(format!("{} blocks is too many", self.n_blocks)))?;
         let cfg = LaunchConfig {
@@ -140,16 +181,12 @@ impl Quantize {
             shared_mem_bytes: 0,
         };
         let mut launch = self.stream.launch_builder(&self.kernel);
-        launch
-            .arg(&io.x)
-            .arg(&mut io.scale)
-            .arg(&mut io.quant)
-            .arg(&n_blocks);
+        launch.arg(x).arg(scale).arg(quant).arg(&n_blocks);
         // SAFETY: the kernel takes exactly these four parameters, in this
         // order and with these types: `x` the `n` floats it reads, `scale`
         // the `n_blocks` halves it writes, `quant` the `n_blocks * 8` words
-        // it writes, then the scalar `n_blocks`. All three buffers were
-        // allocated at those lengths in `new`, and the kernel indexes at
+        // it writes, then the scalar `n_blocks`. All three were checked to be
+        // those lengths just above, and the kernel indexes at
         // `blockIdx.x * blockDim.x + threadIdx.x` guarded by `b < n_blocks`,
         // so the grid covering more threads than blocks is handled there. It
         // uses no `__shared__`, hence the zero.
@@ -157,12 +194,6 @@ impl Quantize {
         unsafe {
             launch.launch(cfg).map_err(err)?;
         }
-
-        self.stream.memcpy_dtoh(&io.scale, scale).map_err(err)?;
-        self.stream.memcpy_dtoh(&io.quant, quant).map_err(err)?;
-        // The copies are queued on the stream, so the outputs are only filled
-        // once the stream has drained.
-        self.stream.synchronize().map_err(err)?;
         Ok(())
     }
 }
