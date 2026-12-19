@@ -1,0 +1,334 @@
+# How to measure this engine
+
+What to measure, how to measure it so the number is not a lie, and what other projects do.
+Written after M3.2, when the GPU LM head came out ~4% slower than the CPU path and nothing
+in the crate could say why.
+
+The crate's design is [inference.md](inference.md); how `ops/` is organised is
+[inference-kernels.md](inference-kernels.md).
+
+## Start by re-measuring, not by explaining
+
+The M3.2 figures were, over 96 tokens on Qwen3-30B-A3B `Q4_0`, alternating on a warm page
+cache:
+
+| | decode (tokens/s) |
+|---|---|
+| CPU | 9.15 / 9.18 / 9.38 |
+| GPU | 9.04 / **8.32** / 9.20 |
+
+Two of the three GPU runs sit inside the CPU's range. The 8.32 is one outlier pulling the
+mean down. vLLM's own benchmark README, on far more controlled hardware, states that
+**changes of around 5% are still meaningful** — i.e. anything smaller is not resolvable,
+and a laptop part drifting under its power cap moves by more than that within a single
+run.
+
+So the honest reading of "~4% slower" is **not measurably different**. Explaining a
+difference that has not been shown to exist is unbounded work. If that number matters,
+re-measure it properly first: more repetitions, interleaved within one process, with the
+throttle state logged. Only then ask where the time goes.
+
+## Nothing here can be timed with one host clock
+
+All timing today is one `Instant` pair in
+[crates/inference/src/bin/generate.rs](../crates/inference/src/bin/generate.rs) around the
+whole run, split at the first sampled token. A kernel launch and an async copy both return
+before the work is done, so a host clock around them measures *enqueue*, not execution.
+That is why the current numbers cannot separate the activation upload, the kernel, the
+logits readback and the stream synchronise.
+
+### The attribution recipe
+
+Record events on the stream around each phase, and a host `Instant` around the whole
+block. cudarc's own test at `src/driver/safe/launch.rs` is the reference pattern:
+
+```rust
+use cudarc::driver::sys;
+
+// `record_event` creates the event and records it on the stream in one call.
+let e0 = stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+//   upload the quantised activation
+let e1 = stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+//   launch the kernel
+let e2 = stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+//   copy the logits back
+let e3 = stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+stream.synchronize()?;
+
+let upload_ms   = e0.elapsed_ms(&e1)?;
+let kernel_ms   = e1.elapsed_ms(&e2)?;
+let readback_ms = e2.elapsed_ms(&e3)?;
+```
+
+**The flag is not optional.** `CudaContext::new_event(None)` reads, verbatim in
+cudarc 0.19.10:
+
+```rust
+let flags = flags.unwrap_or(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
+```
+
+An event created that way cannot be used for elapsed time, so the obvious first attempt
+fails for a reason that looks like a driver problem. Pass `CU_EVENT_DEFAULT` explicitly.
+
+Three more verified properties of the API, all of it safe — event timing costs no `unsafe`
+under the workspace's `unsafe_code = "deny"`:
+
+- **`elapsed_ms` blocks.** Its body calls `self.synchronize()?` then `end.synchronize()?`
+  before reading the delta. Calling it inside the decode loop stalls the pipeline. To
+  avoid that, harvest step *N*'s timings at the top of step *N+1*, gated on
+  `try_is_complete()`.
+- **`try_is_complete()` returns `Ok(true)` for an event that has never been recorded.**
+  Its doc says so. A poll-one-step-late scheme must therefore track whether the events
+  were ever recorded, or the first step reports a garbage interval.
+- `elapsed_ms` returns `CUDA_ERROR_INVALID_CONTEXT` if the two events belong to different
+  contexts, and the resolution is about 0.5 µs, taken from the GPU clock — which is why
+  device events are immune to the WDDM submission jitter that a host span on Windows
+  picks up.
+
+**The number that names the culprit** is the host-measured span minus the sum of the three
+device spans. That remainder is launch submission, time blocked in the synchronise, and
+any host-side staging for pageable memory. A large device sum means the GPU work is the
+cost; a large remainder means it is not, and no amount of kernel tuning will help.
+
+## The one rule
+
+**Everything that happens once is paid before the clock starts. Everything that must be
+cold is made cold again every iteration.** Two separate disciplines; four projects
+implement both independently.
+
+| | Paid before the clock | Re-cooled every iteration |
+|---|---|---|
+| `llama-bench` | warmup with a **full-length** prompt, not one token; KV cache cleared inside the loop before the clock; `-d` prefill excluded from the window | — |
+| Triton `do_bench` | one call, then a speed-estimation phase that doubles as warmup | a **256 MB** buffer zeroed before every timed iteration, so L2 holds none of the input |
+| ggml `test-backend-ops perf` | one discarded `graph_compute` | inputs re-randomised between iterations, outside the clock |
+| vLLM | 10 discarded warmup iterations; engine construction outside the timer | warmup uses **seed + 1**, and a unique `cache_salt` per request, so no cache is primed with the measured workload |
+| PyTorch | `skip_first` / `wait` for the model; `Timer` runs `max(n/100, 2)` untimed iterations | — |
+
+A naming trap worth knowing: PyTorch's `schedule(warmup=...)` warms up **the profiler**,
+not the model — CUPTI's first buffer allocation would otherwise be charged to the first
+ops. `skip_first` and `wait` are the model's warmup.
+
+## The cold-cache trap, and the structural fix
+
+A cold-versus-warm comparison on this project once produced an apparent decode speedup of
++34% and prefill +174%. Neither existed. The CPU runs were cold — first read of a 17 GB
+GGUF through `mmap` — and the GPU runs that followed inherited a warm page cache. The first
+read of the file costs more than every kernel in the engine put together.
+
+`llama.cpp` does not defend against this with a flag. It is structural: model load happens
+once per configuration, **outside every timed window**, and the loader pushes the kernel to
+populate the mapping during load — `MAP_POPULATE` and `POSIX_MADV_WILLNEED` on Linux,
+**`PrefetchVirtualMemory` on Windows** — instead of letting pages fault lazily during the
+first decode. Then warmup runs a full-length prompt. `llama-bench`'s result table has **no
+load-time column at all**.
+
+The rules that follow:
+
+- Never let the first read of the model file fall inside a measured region.
+- If load time is reported, report it as its own metric with the cache state named. Never
+  fold it into tokens/s.
+- Alternate the configurations being compared within one session, on a warm cache. Running
+  all of A then all of B measures the machine's temperature as much as the code.
+
+## Sizing a measurement
+
+**Derive the iteration count; do not pick one.** Two independent implementations of the
+same idea:
+
+- **Triton `do_bench(warmup=25, rep=100)`** — those arguments are *milliseconds of wall
+  budget, not counts*. It times five calls, then derives the warmup and repeat counts from
+  the measured speed, so a fast kernel gets thousands of repetitions and a slow one gets a
+  handful, each costing the same wall time.
+- **ggml `eval_perf`** — targets 100 GFLOP of arithmetic on a device, or 32 GB of memory
+  traffic for ops that report no FLOPs, and divides by the per-op cost. It then appends the
+  op to the graph that many times, so **launch overhead is amortised rather than
+  measured**, and loops until at least one wall-clock second has accumulated.
+
+**Report a distribution, not a number.** `do_bench`'s idiomatic call asks for quantiles
+`[0.5, 0.2, 0.8]` — the median resists the single iteration where a clock boost dropped,
+and the pair gives the spread needed to tell a 3% win from noise. `llama-bench` reports
+`mean ± sample stddev` over 5 repetitions by default and keeps the raw per-repetition
+array in its JSON.
+
+**Print the configuration beside the result.** Every column of `llama-bench`'s table except
+the last is a configuration key — model, size, params, backend, layers offloaded, thread
+count, test. That is what makes a number comparable later, and what its comparison script
+joins on. A number without its spread and its parameters is not reproducible.
+
+## Where the mat-vec kernel's ceiling is
+
+A `Q4_0` matvec reads every weight exactly once and reuses nothing:
+
+- 167 MiB read per call, ≈311 M weights ⇒ arithmetic intensity **≈3.6 op/byte**.
+- The RTX 4050 Laptop's ridge point is **≈63 op/byte**. The kernel sits about 17× to the
+  left of it. **No configuration of this kernel is compute-bound.**
+- Hard floor: 175 MB ÷ 192 GB/s ≈ **0.91 ms** per call. At a realistic 80–85% of spec,
+  **≈1.07–1.14 ms**.
+
+So if a measured kernel time lands in that band, the kernel is finished and further tuning
+is wasted effort. The metric that settles it is
+`gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed`: above ~80% with SM throughput low
+means DRAM-bound and near the roof. DRAM throughput *well below* peak with nothing else
+saturated is the opposite diagnosis — not a bandwidth problem but too few bytes in flight,
+which for a matvec means too few blocks or uncoalesced loads.
+
+## Why there is no per-op instrumentation
+
+ggml had per-tensor timing — `GGML_PERF`, with `perf_runs` and `perf_cycles` on every
+tensor — and **deleted it** in PR #8017. It was not replaced by better hot-path
+instrumentation; it was replaced by a coarse `llama_perf_*` API plus a separate harness
+that runs one op in isolation. The reason generalises: instrumenting every node either
+costs the thing you are measuring, or forces barriers that destroy the overlap you are
+trying to measure.
+
+This crate's equivalent, when it is needed, is not a span per op. It is:
+
+- a `profiling` cargo feature and a plain accumulator owned by the decode loop —
+  `struct StepTimings { upload_ns, kernel_ns, readback_ns, sync_ns }` — filled from the
+  event pairs above, compiled out otherwise;
+- a `benches/` target for single kernels, gated `#[cfg(feature = "cuda")]` with a fallback
+  `fn main() {}`. criterion, not divan: `iter_custom(|iters| -> Duration)` is the hook that
+  lets a closure return its own event-measured duration, and divan has no equivalent.
+  Note that `cargo bench` uses `profile.bench`, which inherits `release` — tuning
+  `[profile.release]` alone changes nothing — and that criterion runs bench bodies once
+  under `cargo test`, which the `#[cfg]` guard also covers.
+
+Neither is built. This section is here so that when one is, it is not designed from
+scratch.
+
+**Do not set `target-cpu=native`.** It would not change the explicit `#[target_feature]`
+AVX2 kernels at all, but it *would* autovectorise the scalar reference those kernels and
+the GPU kernels are tested against — making the baseline dishonest while appearing to
+change nothing. Record `RUSTFLAGS` alongside any number.
+
+## Comparing the CPU and GPU mat-vec
+
+The question M3.3 onwards keeps asking is "is this op worth offloading?", and it is
+answered wrongly more easily than it is answered at all. Three things have to be fixed
+before a number means anything.
+
+**Fix the scope first.** Two numbers for the same kernel differ by a lot:
+
+| Scope | Spans | Answers |
+|---|---|---|
+| Kernel only | `e1 → e2` of the recipe above | Is the kernel itself done? Compare against the roofline band, not against the CPU |
+| What a token pays | quantise + upload + launch + readback + synchronise | Should this op run on the GPU at all? Compare against the CPU |
+
+Quoting the first against a CPU number is the same error as the cold/warm mix-up that the
+note opens with: it compares a part against a whole and finds a speedup that the model
+never sees. **Only the second scope may be compared to the CPU.**
+
+**Fix what "the CPU path" means.** It is the `#[target_feature]` AVX2 kernels at the
+thread count the product uses — not `ops::cpu`'s scalar reference, which exists to define
+the numerics for the differential tests and is far slower. Benchmarking against the scalar
+one manufactures a win. This is the same trap as `target-cpu=native` above, from the other
+side.
+
+**Then predict before measuring.** A `Q4_0` matvec is DRAM-bound on *both* sides — 3.6
+op/byte is below any current ridge point, host or device — so to first order the
+comparison is a memory-bandwidth ratio, and the floor on each side is the same division:
+
+```
+167 MiB of weights  ÷  that side's achieved bandwidth
+```
+
+The GPU's spec figure is in the roofline section; the host's is not known here and should
+be measured, not assumed. If the two floors are within each other's noise, no kernel work
+will separate them and the measurement is the answer.
+
+What the GPU pays on top, at vocab 151936 and hidden 2048:
+
+| Transfer | Size | Note |
+|---|---|---|
+| Weights, VRAM → SM | 167 MiB | resident; no PCIe traffic per call |
+| Logits, device → host | **594 KiB** | `151936 × 4 B`, every call |
+| Activation, host → device | 2.1 KiB | `2048/32 × 34 B` |
+
+The readback is **~280× the upload**, which inverts the usual intuition that the input
+transfer is the one to worry about: the LM head's output is vocab-sized and its input is
+one hidden state. Any attempt to pin host memory for these two buffers has to treat them
+differently, for the write-combining reason in the last section.
+
+**Mechanics.** criterion's `iter_custom(|iters| -> Duration)` is what lets the GPU arm
+return an event-measured duration while the CPU arm uses criterion's own timer, so both
+arms land in one report. Alternate the two arms on a warm page cache, per the one rule
+above. Assert the two agree to `ops::testing::assert_close` before timing either — a
+kernel that is wrong is also, usually, fast.
+
+## Appendix: the external profilers, not installed
+
+Deliberately not a dependency, and not installed. Recorded so that reaching for one later
+is a decision with a known cost.
+
+**Nsight Systems** — the timeline that shows CUDA API calls, kernels and memory copies on
+separate rows, which is the same host-versus-device split the event recipe gives, but
+without touching the code:
+
+```powershell
+nsys profile -t cuda,nvtx -o lmhead --force-overwrite true --stats true target\release\generate.exe <model.gguf> <tokenizer.json> "prompt"
+```
+
+```powershell
+nsys stats --report cuda_gpu_kern_sum --report cuda_gpu_mem_time_sum --format csv -o . lmhead.nsys-rep
+```
+
+```powershell
+nsys analyze lmhead.nsys-rep
+```
+
+`nsys analyze` runs an expert system whose **"Asynchronous memcpy with pageable memory"**
+rule finds transfers that behave synchronously because the host buffer is not pinned —
+which is the single most likely explanation for an unexplained gap here, so run it first.
+Its "GPU Starvation" rule defaults to a 500 ms threshold and will never fire on a 1 ms
+kernel; lower it. Note that `cudaStreamSynchronize` is among the calls Nsight skips by
+default, so put an NVTX range around the synchronise if it is a suspect.
+
+**Nsight Compute** — for the one question of whether the kernel is at the memory roof:
+
+```powershell
+ncu -o matvec_ncu -k regex:matvec -s 20 -c 5 --section SpeedOfLight --section MemoryWorkloadAnalysis target\release\generate.exe <model.gguf> <tokenizer.json> "prompt"
+```
+
+`-s 20 -c 5` skips the warmup launches, which matters more here than usual: the first
+launch includes NVRTC compiling the kernel and the driver loading the module.
+
+Both need elevation on Windows: the `nsys` CLI must run as administrator, and `ncu` needs
+GPU performance counters enabled (NVIDIA App → System → Advanced → Developer → Manage GPU
+Performance Counters) or an elevated prompt. `ncu` also locks SM clocks by default; if a
+run is killed it can leave them locked, which `ncu --clock-control reset` undoes.
+
+For clock stability, `nvidia-smi -lgc MIN,MAX` is the current mechanism —
+`--applications-clocks` is deprecated. Log throttling throughout with
+`nvidia-smi --query-gpu=clocks_throttle_reasons.active,clocks.current.sm,clocks.current.memory,temperature.gpu,power.draw --format=csv -l 1`;
+`sw_power_cap` going active during a sustained memory-bound loop on a laptop part is the
+expected failure mode, and it will make a later run look slower for reasons unrelated to
+the code.
+
+## What is verified, and what is not
+
+Verified against cudarc 0.19.10's own source in this machine's registry: the
+`CU_EVENT_DISABLE_TIMING` default in `new_event`, that `elapsed_ms` synchronises both
+events internally, that `try_is_complete` returns `Ok(true)` for an unrecorded event, the
+`sys::CUevent_flags::CU_EVENT_DEFAULT` spelling, and the `record_event` pattern. Verified
+by measurement on this machine: NVRTC's default target being `compute_52` and `__dp4a`
+failing to compile under it (see [inference-kernels.md](inference-kernels.md)), and the
+decode figures in the first table.
+
+**Not verified, and load-bearing if used:**
+
+- **192 GB/s** spec memory bandwidth for the RTX 4050 Laptop comes from third-party spec
+  databases, not an NVIDIA page. Every roofline figure above scales with it.
+- **This machine's host memory bandwidth has not been measured at all.** The CPU side of
+  the comparison above has no floor until it is, and a DDR generation read off a spec
+  sheet is not a substitute for an achieved figure.
+- Practical PCIe 4.0 x8 throughput, pinned versus pageable, on a laptop part. The
+  11–13 GB/s pinned / 3–8 GB/s pageable range is inferred from the link rate and
+  third-party reports, not documented. Measure before relying on it.
+- Whether `nvidia-smi -lgc` works on this GeForce laptop part. Ada qualifies by
+  architecture, but NVIDIA documents only limited support across the GeForce brand.
+- Whether `nvidia-smi dmon` works here at all; its man page scopes PCIe throughput
+  reporting to Linux for GeForce products.
+- `cudarc`'s `alloc_pinned` uses `CU_MEMHOSTALLOC_WRITECOMBINED`. That is right for a
+  buffer the CPU writes and the GPU reads, such as the activation upload, and **wrong for
+  the logits readback**, which the CPU then reads — write-combined memory is slow to read
+  back without streaming loads. Worth measuring before anyone "optimises" by pinning it.
