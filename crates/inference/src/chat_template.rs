@@ -119,6 +119,7 @@ impl ChatTemplate {
                     Role::System => "system",
                     Role::User => "user",
                     Role::Assistant => "assistant",
+                    Role::Tool => "tool",
                 };
                 context! { role => role, content => &m.content }
             })
@@ -208,10 +209,7 @@ mod tests {
     }
 
     fn msg(role: Role, content: &str) -> Message {
-        Message {
-            role,
-            content: content.into(),
-        }
+        Message::text(role, content)
     }
 
     const REPLY: &str = "<|im_start|>assistant\n<think>\n\n</think>\n\n";

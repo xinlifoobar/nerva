@@ -135,10 +135,7 @@ impl Session {
         text: &str,
         on_text: impl FnMut(&str),
     ) -> Result<Reply, ProviderError> {
-        let user = Message {
-            role: Role::User,
-            content: text.to_owned(),
-        };
+        let user = Message::text(Role::User, text);
         let resp = self
             .provider
             .generate_stream(&self.request(&user), on_text)
@@ -160,16 +157,18 @@ impl Session {
 
     /// The request for the next turn: system prompt, history, then `user`.
     fn request(&self, user: &Message) -> GenerateRequest {
-        let system = self.config.system.as_ref().map(|s| Message {
-            role: Role::System,
-            content: s.clone(),
-        });
+        let system = self
+            .config
+            .system
+            .as_ref()
+            .map(|s| Message::text(Role::System, s.clone()));
         GenerateRequest {
             messages: system
                 .into_iter()
                 .chain(self.history.iter().cloned())
                 .chain([user.clone()])
                 .collect(),
+            tools: Vec::new(),
             max_tokens: self.config.max_tokens,
             sampling: self.config.sampling,
             stop: Vec::new(),
@@ -251,10 +250,7 @@ mod tests {
     }
 
     fn msg(role: Role, content: &str) -> Message {
-        Message {
-            role,
-            content: content.into(),
-        }
+        Message::text(role, content)
     }
 
     #[test]

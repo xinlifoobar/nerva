@@ -96,10 +96,7 @@ fn request(max_tokens: u32) -> Value {
 
 fn prompt_tokens() -> u32 {
     let prompt = template()
-        .render(&[Message {
-            role: Role::User,
-            content: "Hi".into(),
-        }])
+        .render(&[Message::text(Role::User, "Hi")])
         .unwrap();
     tokenizer().encode(&prompt).unwrap().len() as u32
 }
@@ -470,10 +467,8 @@ async fn ir_stream_matches_the_whole_reply() {
 fn breaking_emit_cancels_generation() {
     let generator = generator(256);
     let req = inference::chat::GenerateRequest {
-        messages: vec![Message {
-            role: Role::User,
-            content: "Hi".into(),
-        }],
+        messages: vec![Message::text(Role::User, "Hi")],
+        tools: Vec::new(),
         max_tokens: 16,
         sampling: inference::chat::SamplingParams {
             temperature: 0.0,

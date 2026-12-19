@@ -62,6 +62,9 @@ fn is_false(b: &bool) -> bool {
 
 impl IrRequest {
     /// The body that asks `model` for `req`.
+    ///
+    /// The wire format does not carry tools or tool calls yet (milestone T3
+    /// in `docs/tool-use.md`), so those parts of `req` are left out.
     pub fn new(model: impl Into<String>, req: &GenerateRequest) -> Self {
         IrRequest {
             model: model.into(),
@@ -77,6 +80,7 @@ impl IrRequest {
     pub fn to_ir(&self) -> GenerateRequest {
         GenerateRequest {
             messages: self.messages.iter().map(Message::from).collect(),
+            tools: Vec::new(),
             max_tokens: self.max_tokens,
             sampling: self.sampling.into(),
             stop: self.stop.clone(),
@@ -105,14 +109,11 @@ impl From<&Message> for MessageJson {
 
 impl From<&MessageJson> for Message {
     fn from(m: &MessageJson) -> Self {
-        Message {
-            role: m.role.into(),
-            content: m.content.clone(),
-        }
+        Message::text(m.role.into(), m.content.clone())
     }
 }
 
-/// A [`Role`] as JSON: `"system"`, `"user"` or `"assistant"`.
+/// A [`Role`] as JSON: `"system"`, `"user"`, `"assistant"` or `"tool"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RoleJson {
@@ -122,6 +123,8 @@ pub enum RoleJson {
     User,
     /// [`Role::Assistant`].
     Assistant,
+    /// [`Role::Tool`].
+    Tool,
 }
 
 impl From<Role> for RoleJson {
@@ -130,6 +133,7 @@ impl From<Role> for RoleJson {
             Role::System => RoleJson::System,
             Role::User => RoleJson::User,
             Role::Assistant => RoleJson::Assistant,
+            Role::Tool => RoleJson::Tool,
         }
     }
 }
@@ -140,6 +144,7 @@ impl From<RoleJson> for Role {
             RoleJson::System => Role::System,
             RoleJson::User => Role::User,
             RoleJson::Assistant => Role::Assistant,
+            RoleJson::Tool => Role::Tool,
         }
     }
 }
@@ -511,15 +516,10 @@ mod tests {
     fn request() -> GenerateRequest {
         GenerateRequest {
             messages: vec![
-                Message {
-                    role: Role::System,
-                    content: "Be brief.".into(),
-                },
-                Message {
-                    role: Role::User,
-                    content: "Hi".into(),
-                },
+                Message::text(Role::System, "Be brief."),
+                Message::text(Role::User, "Hi"),
             ],
+            tools: Vec::new(),
             max_tokens: 8,
             sampling: SamplingParams {
                 temperature: 0.5,
@@ -551,6 +551,14 @@ mod tests {
     }
 
     #[test]
+    fn tool_role_round_trips() {
+        let m: MessageJson =
+            serde_json::from_value(json!({ "role": "tool", "content": "42" })).unwrap();
+        assert_eq!(Message::from(&m), Message::text(Role::Tool, "42"));
+        assert_eq!(serde_json::to_value(&m).unwrap()["role"], "tool");
+    }
+
+    #[test]
     fn omitted_fields_take_ir_defaults() {
         let body: IrRequest = serde_json::from_value(json!({
             "model": "m",
@@ -577,10 +585,7 @@ mod tests {
     #[test]
     fn response_json_round_trips() {
         let resp = GenerateResponse {
-            message: Message {
-                role: Role::Assistant,
-                content: "Hello".into(),
-            },
+            message: Message::text(Role::Assistant, "Hello"),
             stop_reason: StopReason::StopSequence("\n".into()),
             usage: Usage {
                 input_tokens: 3,

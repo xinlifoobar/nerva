@@ -1,6 +1,9 @@
 # Tool use design
 
-> **Status:** T1 (`agent-sandbox`) is implemented; the rest is design only.
+> **Status:** T1 (`agent-sandbox`) is implemented. T2 is in progress: the
+> IR types (`ToolSpec`, `ToolCall`, `Role::Tool` and the new message and
+> request fields) are in `inference::chat`; nothing renders or produces them
+> yet. The rest is design only.
 > See [Milestones](#milestones).
 
 This document describes how Nerva becomes an agent: a model that can call
