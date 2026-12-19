@@ -9,6 +9,7 @@
 pub mod cpu;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod placement;
 
 // The quantised block layout, as llama.cpp defines it. These describe the
 // bytes on disk, so they belong to neither backend.

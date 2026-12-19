@@ -11,9 +11,7 @@ pub mod qwen3moe;
 mod registry;
 mod scratch;
 
-pub use registry::{load, load_file, load_traced, load_traced_file};
-#[cfg(feature = "cuda")]
-pub use registry::{load_cuda, load_cuda_file};
+pub use registry::{load, load_file, load_on, load_on_file, load_traced, load_traced_file};
 pub use scratch::Scratch;
 
 use std::path::Path;
@@ -21,6 +19,7 @@ use std::path::Path;
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::{Error, Result};
 use crate::gguf::GgufFile;
+use crate::ops::placement::Device;
 use crate::weights::ModelSource;
 
 /// What callers need to know about a loaded model, whatever its architecture.
@@ -72,6 +71,21 @@ pub trait Model: Send + Sync {
     {
         Self::from_source(&GgufFile::open(path)?)
     }
+
+    /// Moves whatever of this architecture can run on `device` there.
+    ///
+    /// Required rather than provided, deliberately. Each architecture has a
+    /// different set of blocks and only it knows which of them a device can
+    /// take: LFM3's layers are a `Mixer` enum where a convolution has no
+    /// attention to place at all. A default of "place nothing" would let a new
+    /// architecture compile and silently run on the host, which is the failure
+    /// llama.cpp avoids by making `load_arch_tensors` a pure virtual.
+    ///
+    /// Blocks whose weights the device's kernels cannot read stay on the host;
+    /// see [`ops::placement::Placement::place`](crate::ops::placement::Placement::place).
+    /// Called by [`load_on`] while the model is still owned, before it is
+    /// shared as `Arc<dyn Model>`.
+    fn place(&mut self, device: &Device) -> Result<()>;
 
     /// Architecture name, vocabulary size, context length and EOS token.
     fn info(&self) -> &ModelInfo;

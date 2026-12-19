@@ -9,6 +9,7 @@ use crate::load::{self, Matrix};
 use crate::models::meta::{Meta, check_grouping, size};
 use crate::models::{Model, ModelInfo, Scratch};
 use crate::ops::cpu;
+use crate::ops::placement::Device;
 use crate::weights::ModelSource;
 
 /// What a layer mixes tokens with.
@@ -169,18 +170,6 @@ impl Lfm3 {
         &self.config
     }
 
-    /// Moves this model's LM head onto `cuda`, as [`crate::models::load_cuda`] does.
-    ///
-    /// Consumes and returns the model so that a device can only be attached
-    /// before it is shared, the same shape as the
-    /// builders the other architectures use. The upload and the
-    /// kernel compile happen here, not per token.
-    #[cfg(feature = "cuda")]
-    pub fn with_cuda(mut self, cuda: &crate::ops::cuda::Cuda) -> Result<Self> {
-        self.output.upload(cuda)?;
-        Ok(self)
-    }
-
     /// Attention of the token at `pos` over the positions its layer reads,
     /// from `s.xn` into `s.out`.
     fn attention(
@@ -239,6 +228,10 @@ fn short_conv(l: usize, conv: &ShortConv, cache: &mut Cache, s: &mut Scratch) {
 }
 
 impl Model for Lfm3 {
+    fn place(&mut self, device: &Device) -> Result<()> {
+        self.output.place(device)
+    }
+
     fn from_source(src: &impl ModelSource) -> Result<Self> {
         let config = Lfm3Config::from_source(src)?;
         let c = &config;
