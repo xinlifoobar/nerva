@@ -4,7 +4,8 @@
 > IR types (`ToolSpec`, `ToolCall`, `Role::Tool` and the new message and
 > request fields) are in `inference::chat`, and `ChatTemplate::render`
 > renders them, matching `transformers` for Qwen3 and LFM3
-> (`scripts/inference/chat_template_fixtures.py`). Nothing parses calls yet.
+> (`scripts/inference/chat_template_fixtures.py`), and `inference::tool_call`
+> detects and parses both call formats; the server does not use it yet.
 > The rest is design only.
 > See [Milestones](#milestones).
 
