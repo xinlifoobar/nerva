@@ -54,7 +54,12 @@ struct Io {
 /// this covers `Q4_0` (18 = 2 + 16) and `Q8_0` (34 = 2 + 32) both. The quants
 /// come out as `u32` because that is what the kernel loads them as; the bytes
 /// keep their order, which is what makes the kernel's nibble masks correct.
-fn split_blocks(packed: &[u8], stride: usize) -> (Vec<u16>, Vec<u32>) {
+///
+/// Visible to the rest of `ops::cuda` because it defines the layout every
+/// kernel here reads: [`quantize`](super::quantize)'s kernel writes these two
+/// arrays directly on the device, and its test checks that against this
+/// function's output on the host's own packed bytes.
+pub(super) fn split_blocks(packed: &[u8], stride: usize) -> (Vec<u16>, Vec<u32>) {
     let blocks = packed.len() / stride;
     let mut scales = Vec::with_capacity(blocks);
     let mut quants = Vec::with_capacity(blocks * (stride - 2) / 4);
