@@ -201,6 +201,60 @@ AVX2 kernels at all, but it *would* autovectorise the scalar reference those ker
 the GPU kernels are tested against — making the baseline dishonest while appearing to
 change nothing. Record `RUSTFLAGS` alongside any number.
 
+## Comparing the CPU and GPU mat-vec
+
+The question M3.3 onwards keeps asking is "is this op worth offloading?", and it is
+answered wrongly more easily than it is answered at all. Three things have to be fixed
+before a number means anything.
+
+**Fix the scope first.** Two numbers for the same kernel differ by a lot:
+
+| Scope | Spans | Answers |
+|---|---|---|
+| Kernel only | `e1 → e2` of the recipe above | Is the kernel itself done? Compare against the roofline band, not against the CPU |
+| What a token pays | quantise + upload + launch + readback + synchronise | Should this op run on the GPU at all? Compare against the CPU |
+
+Quoting the first against a CPU number is the same error as the cold/warm mix-up that the
+note opens with: it compares a part against a whole and finds a speedup that the model
+never sees. **Only the second scope may be compared to the CPU.**
+
+**Fix what "the CPU path" means.** It is the `#[target_feature]` AVX2 kernels at the
+thread count the product uses — not `ops::cpu`'s scalar reference, which exists to define
+the numerics for the differential tests and is far slower. Benchmarking against the scalar
+one manufactures a win. This is the same trap as `target-cpu=native` above, from the other
+side.
+
+**Then predict before measuring.** A `Q4_0` matvec is DRAM-bound on *both* sides — 3.6
+op/byte is below any current ridge point, host or device — so to first order the
+comparison is a memory-bandwidth ratio, and the floor on each side is the same division:
+
+```
+167 MiB of weights  ÷  that side's achieved bandwidth
+```
+
+The GPU's spec figure is in the roofline section; the host's is not known here and should
+be measured, not assumed. If the two floors are within each other's noise, no kernel work
+will separate them and the measurement is the answer.
+
+What the GPU pays on top, at vocab 151936 and hidden 2048:
+
+| Transfer | Size | Note |
+|---|---|---|
+| Weights, VRAM → SM | 167 MiB | resident; no PCIe traffic per call |
+| Logits, device → host | **594 KiB** | `151936 × 4 B`, every call |
+| Activation, host → device | 2.1 KiB | `2048/32 × 34 B` |
+
+The readback is **~280× the upload**, which inverts the usual intuition that the input
+transfer is the one to worry about: the LM head's output is vocab-sized and its input is
+one hidden state. Any attempt to pin host memory for these two buffers has to treat them
+differently, for the write-combining reason in the last section.
+
+**Mechanics.** criterion's `iter_custom(|iters| -> Duration)` is what lets the GPU arm
+return an event-measured duration while the CPU arm uses criterion's own timer, so both
+arms land in one report. Alternate the two arms on a warm page cache, per the one rule
+above. Assert the two agree to `ops::testing::assert_close` before timing either — a
+kernel that is wrong is also, usually, fast.
+
 ## Appendix: the external profilers, not installed
 
 Deliberately not a dependency, and not installed. Recorded so that reaching for one later
@@ -264,6 +318,9 @@ decode figures in the first table.
 
 - **192 GB/s** spec memory bandwidth for the RTX 4050 Laptop comes from third-party spec
   databases, not an NVIDIA page. Every roofline figure above scales with it.
+- **This machine's host memory bandwidth has not been measured at all.** The CPU side of
+  the comparison above has no floor until it is, and a DDR generation read off a spec
+  sheet is not a substitute for an achieved figure.
 - Practical PCIe 4.0 x8 throughput, pinned versus pageable, on a laptop part. The
   11–13 GB/s pinned / 3–8 GB/s pageable range is inferred from the link rate and
   third-party reports, not documented. Measure before relying on it.
