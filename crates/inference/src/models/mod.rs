@@ -12,6 +12,8 @@ mod registry;
 mod scratch;
 
 pub use registry::{load, load_file, load_traced, load_traced_file};
+#[cfg(feature = "cuda")]
+pub use registry::{load_cuda, load_cuda_file};
 pub use scratch::Scratch;
 
 use std::path::Path;
@@ -88,13 +90,30 @@ pub trait Model: Send + Sync {
 
     /// Runs the token at `cache.len()`, writes its `vocab_size` logits, and
     /// advances the cache by one.
-    fn step(&self, token: u32, cache: &mut Cache, s: &mut Scratch, logits: &mut [f32]);
+    ///
+    /// Returns an error only for a failure of the device a block runs on;
+    /// the arithmetic itself cannot fail. On error the cache has not been
+    /// advanced for this token, but see [`forward`](Model::forward) for what
+    /// that means part-way through a sequence.
+    fn step(
+        &self,
+        token: u32,
+        cache: &mut Cache,
+        s: &mut Scratch,
+        logits: &mut [f32],
+    ) -> Result<()>;
 
     /// Runs `tokens` through the model, continuing after the tokens already in
     /// `cache`, and appends them to the cache.
     ///
     /// Returns the logits of every input position, row-major
-    /// `[tokens.len()][vocab_size]`. Nothing is added to the cache on error.
+    /// `[tokens.len()][vocab_size]`.
+    ///
+    /// An invalid token or a cache too small to hold the sequence is
+    /// reported before any layer runs, leaving the cache untouched. A device
+    /// failure part-way cannot be: a step changes cache and mixer state in
+    /// place, so the tokens before the failing one stay in the cache, and
+    /// the caller has to drop the sequence rather than retry it.
     ///
     /// Provided: it drives [`step`](Model::step), so the rules a forward pass
     /// obeys are written once. An architecture implements `step` and
@@ -116,11 +135,12 @@ pub trait Model: Send + Sync {
         // Run the steps on a rayon worker, so the many small parallel calls
         // inside each step fork from the pool instead of each being injected
         // into it from outside.
-        rayon::scope(|_| {
+        rayon::scope(|_| -> Result<()> {
             for (&token, out) in tokens.iter().zip(logits.chunks_exact_mut(vocab_size)) {
-                self.step(token, cache, &mut s, out);
+                self.step(token, cache, &mut s, out)?;
             }
-        });
+            Ok(())
+        })?;
         Ok(logits)
     }
 }

@@ -5,13 +5,16 @@
 //! compile at run time with NVRTC rather than from `build.rs`, so no `nvcc`
 //! has to run during the build; see `docs/inference.md` for why.
 //!
-//! Everything here needs the `cuda` feature, which is off by default.
+//! Everything here needs the `cuda` feature, which is off by default. The
+//! kernels themselves live in the submodules, one per block of the model.
+
+pub mod lm_head;
 
 use std::fmt;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaFunction, CudaStream};
-use cudarc::nvrtc::compile_ptx;
+use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
 
 use crate::error::{Error, Result};
 
@@ -66,10 +69,26 @@ impl Cuda {
     /// Compiles CUDA C `source` with NVRTC and loads the `__global__`
     /// function called `name` from it.
     ///
+    /// The PTX is generated for this device's own compute capability.
+    /// NVRTC's default is `compute_52`, two generations below what the
+    /// kernels need: under it `__dp4a` and the bf16 intrinsics do not even
+    /// compile, and the driver has to raise the PTX at module load. Asking
+    /// the device rather than taking an argument keeps the caller from
+    /// having to know what card it is on, and keeps a wrong answer from
+    /// being possible.
+    ///
     /// The returned function keeps the loaded module alive, so the caller
     /// only has to hold on to the function.
     pub fn function(&self, source: &str, name: &str) -> Result<CudaFunction> {
-        let ptx = compile_ptx(source).map_err(err)?;
+        let (major, minor) = self.compute_capability()?;
+        let opts = CompileOptions {
+            // `CompileOptions::arch` is a `&'static str`, so the architecture
+            // goes through the free-form list instead; cudarc spells the
+            // flag the same way.
+            options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+            ..Default::default()
+        };
+        let ptx = compile_ptx_with_opts(source, opts).map_err(err)?;
         let module = self.context.load_module(ptx).map_err(err)?;
         module.load_function(name).map_err(err)
     }
@@ -104,6 +123,20 @@ mod tests {
         let (free, total) = cuda.memory().expect("memory");
         assert!(free <= total && total > 0);
         cuda.function(NOOP, "noop").expect("compile and load");
+    }
+
+    /// The default NVRTC target is `compute_52`, so a kernel using an
+    /// instruction newer than that is the test: it compiles only because
+    /// [`Cuda::function`] asks the device what it is.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn compiles_for_the_device_not_the_default_target() {
+        const DP4A: &str = r#"extern "C" __global__ void d(const int *a, int *o) {
+            *o = __dp4a(a[0], a[1], 0);
+        }"#;
+        let cuda = Cuda::new(0).expect("device 0");
+        cuda.function(DP4A, "d")
+            .expect("sm_61+ instruction must compile");
     }
 
     #[test]

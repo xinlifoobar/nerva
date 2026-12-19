@@ -337,7 +337,8 @@ and a test builds a model from an in-memory source to keep it that way.
 | `chat` | API-independent chat types: `Message`, `Role`, `GenerateRequest`, `GenerateResponse`, `StopReason`, `Usage`. The IR of [inference-server.md](inference-server.md#ir); its JSON form and the endpoint `harness-core` calls are in `inference-server` |
 | `chat_template` | `ChatTemplate`: render a conversation into a prompt with the model's Jinja template (`tokenizer.chat_template`). See [inference-server.md](inference-server.md#chat-template) |
 | `ops::cpu` | matmul (including quantised), RMSNorm, RoPE (with optional per-pair frequency factors), softmax, SiLU, sigmoid. Scalar reference kernels, plus SIMD dot products in `ops::cpu::simd` that are tested against them |
-| `ops::cuda` | `Cuda`: the device, its context and stream, device information, and compiling a kernel source to a callable function with NVRTC. The kernels themselves join it through M3. Behind the `cuda` feature, which is off by default |
+| `ops::cuda` | `Cuda`: the device, its context and stream, device information, and compiling a kernel source to a callable function with NVRTC for the device's own compute capability. One submodule per block that has moved to the GPU. Behind the `cuda` feature, which is off by default |
+| `ops::cuda::lm_head` | `LmHead`: a `Q4_0` LM head in device memory with its kernel. The weight is uploaded and the kernel compiled when the model loads; per token it quantises the activation to `Q8_0`, copies it over, launches one block per output row and reads the logits back |
 | `cache` | `Cache`: per-layer state for one sequence, allocated from each model's `LayerCacheSpec`s (`Full`, `Sliding`, `Conv`). Contiguous KV buffers, no paging |
 | `moe` | Router, top-k selection and the experts a token runs. Expert placement and caching join it from M4 |
 | `trace` | `RouteTrace`: how often each expert was used, and optionally every token's choice. Observation, so it is apart from `moe`; the counts warm M4's expert cache |
@@ -371,7 +372,39 @@ Windows is a first-class target, alongside Linux.
   builds and tests on CI machines without a GPU or the CUDA toolkit.
 - **Kernels compile at runtime with NVRTC.** This avoids running `nvcc` from
   `build.rs`, which is a common source of Windows build problems. Dense bf16
-  GEMM will use cuBLAS.
+  GEMM will use cuBLAS. `Cuda::function` asks the device for its compute
+  capability and compiles for that: NVRTC's own default is `compute_52`, under
+  which `__dp4a` and the bf16 intrinsics do not compile at all.
+- **A GPU block is attached after the model is built, not during.**
+  `Model::from_source` takes no device. Instead each architecture has a
+  `with_cuda` builder that the registry calls, the same shape as
+  `with_route_trace`, and the shared `layers::Head` holds the one
+  implementation so the architectures do not repeat it. The weights are
+  already memory-mapped by then, so uploading from there costs nothing extra.
+- **`Model::step` returns `Result`.** A CPU matvec cannot fail; a device one
+  can. The consequence is in `forward`: a failure part-way through a sequence
+  leaves the tokens before it in the cache, because a step changes cache and
+  mixer state in place, so the caller has to drop the sequence rather than
+  retry it.
+- **The LM head on the GPU is not yet faster, and was not expected to be by
+  much.** Measured on an RTX 4050 Laptop against the AVX2 + 11-thread CPU path,
+  alternating runs on a warm page cache, Qwen3-30B-A3B `Q4_0`, 96 tokens:
+  decode 9.15 / 9.18 / 9.38 tokens/s on the CPU against 9.04 / 8.32 / 9.20 on
+  the GPU, and prefill a wash at 4.8-5.7 either way. The head is about a tenth
+  of what a decode step reads, so a tenth was the ceiling, and the per-token
+  cost of copying the activation over, synchronising and reading 150k logits
+  back spends it. The point of this step is a correct kernel and the plumbing
+  under it, not the number; the speedup has to come from M3.3 onward, when the
+  hidden state stays on the device between blocks instead of crossing PCIe
+  twice per token. Measure cold and warm runs separately: the first read of a
+  17 GB file through `mmap` costs more than everything here put together, and
+  comparing a cold run against a warm one shows a speedup that is not real.
+- **GPU logits are not bit-identical to CPU logits.** One CUDA block computes
+  one output row, its threads splitting that row's blocks and folding the
+  partial sums pairwise, so the additions happen in a different order than the
+  CPU's left-to-right loop; NVRTC also contracts the two scalings into an FMA.
+  Both paths quantise the activation identically, so the difference is
+  rounding alone: under `1e-5` relative on a 2048-long row.
 - **Rust kernels were measured and not taken.** Writing the kernels in Rust
   with NVIDIA's `cuda-oxide` codegen backend was the preferred outcome: they
   would share types and tests with `ops::cpu` instead of living as CUDA C
@@ -418,6 +451,6 @@ because a Qwen3 dense model and Qwen3 MoE share everything except the FFN block.
 | **M0.5: GGUF inspection** ✅ | `gguf` header parser and the `gguf-dump` tool: metadata, tensor table, hex dump of any tensor | `gguf-dump` reads real GGUF files and matches llama.cpp's view of them |
 | **M1: dense MVP** ✅ | `Q4_0`/`Q8_0` kernels, fast CPU path | Qwen3-4B generates text on the CPU; quantised output matches llama.cpp within tolerance |
 | **M2: MoE on CPU** ✅ | Replace the FFN with router + experts; record routing traces | Qwen3-30B-A3B generates text on the CPU; routing traces are saved for analysis |
-| **M3: CUDA** | Attention, router, LM head and KV cache on the GPU; experts stay on the CPU | Same outputs as M2, faster prefill and decode |
+| **M3: CUDA** | Attention, router, LM head and KV cache on the GPU; experts stay on the CPU. The LM head runs there and matches the CPU to rounding, but is not yet faster; attention and the KV cache are next | Same outputs as M2, faster prefill and decode |
 | **M4: hot-expert cache** | Frequency-based admission, background promotion, warm start from M2 routing statistics | Measured speedup over M3 |
 | **M5: SSD tier** | Explicit SSD reads, prefetching, models larger than RAM | A model that does not fit in RAM runs |

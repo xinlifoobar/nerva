@@ -28,9 +28,12 @@ options:
   --route-counts F  write each (layer, expert) use count to F, as JSON
   --route-trace F   write every token's routing to F, as JSON Lines
 
---device cuda needs the binary to be built with the `cuda` feature. It opens
-the GPU and reports what it is; the kernels themselves still run on the CPU
-until the GPU ones land, so the output is the same either way.
+--device cuda needs the binary to be built with the `cuda` feature. It reports
+which GPU it got, then runs the LM head there; every other block still runs on
+the CPU. The model's output.weight must be Q4_0, which is the only type the
+kernel reads. Logits differ from a CPU run in the last few digits, because the
+kernel sums a row in a different order. It cannot be combined with the routing
+options.
 
 Generation also stops at the model's EOS token, <|im_end|> or <|endoftext|>.
 The two routing options need a Mixture-of-Experts model; they report the
@@ -119,13 +122,14 @@ fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
 }
 
-/// Opens the GPU and reports it on stderr, so that a `--device cuda` run says
-/// which device it got and how much of its memory is free.
+/// Opens the GPU, reports it on stderr, and loads the model with its LM head
+/// on it. Every other block still runs on the CPU.
 ///
-/// The kernels still run on the CPU: this checks the device is usable before
-/// a run starts, rather than part-way through one.
+/// The device is opened before the file is read so that an unusable one is
+/// reported at once rather than after a long load. The device itself is not
+/// kept: the uploaded weight and the kernel hold the context alive.
 #[cfg(feature = "cuda")]
-fn open_cuda() -> Result<(), Box<dyn Error>> {
+fn load_model_cuda(a: &Args) -> Result<Loaded, Box<dyn Error>> {
     let cuda = inference::ops::cuda::Cuda::new(0)?;
     let (major, minor) = cuda.compute_capability()?;
     let (free, total) = cuda.memory()?;
@@ -136,13 +140,18 @@ fn open_cuda() -> Result<(), Box<dyn Error>> {
         free as f64 / GIB,
         total as f64 / GIB,
     );
-    Ok(())
+    if a.route_counts.is_some() || a.route_trace.is_some() {
+        // There is no traced-and-on-a-device loader: attaching either needs
+        // the concrete architecture, and the registry does one at a time.
+        return Err("--device cuda cannot be combined with the routing options".into());
+    }
+    Ok((inference::load_cuda_file(&a.model, &cuda)?, None))
 }
 
 /// Without the feature there is no CUDA code in this binary at all, so the
 /// flag reports that instead of failing later for an unrelated-looking reason.
 #[cfg(not(feature = "cuda"))]
-fn open_cuda() -> Result<(), Box<dyn Error>> {
+fn load_model_cuda(_: &Args) -> Result<Loaded, Box<dyn Error>> {
     Err("built without the `cuda` feature; rebuild with --features cuda".into())
 }
 
@@ -189,10 +198,11 @@ fn run(a: &Args) -> Result<(), Box<dyn Error>> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(a.threads.unwrap_or_else(default_threads))
         .build_global()?;
-    if a.device == Device::Cuda {
-        open_cuda()?;
-    }
-    let (model, trace) = load_model(a)?;
+    let (model, trace) = if a.device == Device::Cuda {
+        load_model_cuda(a)?
+    } else {
+        load_model(a)?
+    };
     let counts_file = route_file(&a.route_counts)?;
     let trace_file = route_file(&a.route_trace)?;
     let tokenizer = Arc::new(Tokenizer::from_file(&a.tokenizer)?);

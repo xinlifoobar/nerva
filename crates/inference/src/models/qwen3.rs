@@ -2,7 +2,7 @@
 
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::Result;
-use crate::layers::{self, Attn, AttnConfig, Ffn, add, matvec};
+use crate::layers::{self, Attn, AttnConfig, Ffn, Head, add};
 use crate::load::{self, Matrix};
 use crate::models::meta::{Meta, check_grouping};
 use crate::models::{Model, ModelInfo, Scratch};
@@ -76,13 +76,25 @@ pub struct Qwen3 {
     embd: Matrix,
     layers: Vec<Layer>,
     output_norm: Vec<f32>,
-    output: Matrix,
+    output: Head,
 }
 
 impl Qwen3 {
     /// The model's hyperparameters.
     pub fn config(&self) -> &Qwen3Config {
         &self.config
+    }
+
+    /// Moves this model's LM head onto `cuda`, as [`crate::models::load_cuda`] does.
+    ///
+    /// Consumes and returns the model so that a device can only be attached
+    /// before it is shared, the same shape as the
+    /// builders the other architectures use. The upload and the
+    /// kernel compile happen here, not per token.
+    #[cfg(feature = "cuda")]
+    pub fn with_cuda(mut self, cuda: &crate::ops::cuda::Cuda) -> Result<Self> {
+        self.output.upload(cuda)?;
+        Ok(self)
     }
 }
 
@@ -132,7 +144,7 @@ impl Model for Qwen3 {
             embd,
             layers,
             output_norm,
-            output,
+            output: Head::new(output),
         })
     }
 
@@ -157,7 +169,13 @@ impl Model for Qwen3 {
         )
     }
 
-    fn step(&self, token: u32, cache: &mut Cache, s: &mut Scratch, logits: &mut [f32]) {
+    fn step(
+        &self,
+        token: u32,
+        cache: &mut Cache,
+        s: &mut Scratch,
+        logits: &mut [f32],
+    ) -> Result<()> {
         let c = &self.config;
         let pos = cache.len();
         let eps = c.rms_norm_eps;
@@ -179,7 +197,8 @@ impl Model for Qwen3 {
         }
 
         cpu::rms_norm(&s.x, &self.output_norm, eps, &mut s.xn);
-        matvec(&self.output, &s.xn, logits);
+        self.output.matvec(&s.xn, logits)?;
         cache.advance(1);
+        Ok(())
     }
 }

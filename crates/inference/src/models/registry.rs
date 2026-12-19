@@ -36,6 +36,34 @@ pub fn load_file(path: impl AsRef<Path>) -> Result<Arc<dyn Model>> {
     load(&GgufFile::open(path)?)
 }
 
+/// Loads a model with its LM head on `cuda`, choosing the architecture as
+/// [`load`] does.
+///
+/// Separate from [`load`] for the same reason [`load_traced`] is: attaching
+/// a device is the architecture's own builder, and `Arc<dyn Model>` has
+/// erased the type by the time `load` returns. The weight upload and the
+/// kernel compile happen inside, so a device that rejects either is reported
+/// here rather than on the first token.
+#[cfg(feature = "cuda")]
+pub fn load_cuda(src: &impl ModelSource, cuda: &crate::ops::cuda::Cuda) -> Result<Arc<dyn Model>> {
+    let arch: &str = src.require("general.architecture")?;
+    match arch {
+        "qwen3" => Ok(Arc::new(Qwen3::from_source(src)?.with_cuda(cuda)?)),
+        "qwen3moe" => Ok(Arc::new(Qwen3Moe::from_source(src)?.with_cuda(cuda)?)),
+        "lfm3" => Ok(Arc::new(Lfm3::from_source(src)?.with_cuda(cuda)?)),
+        _ => Err(Error::UnsupportedArchitecture(arch.into())),
+    }
+}
+
+/// Loads a model from a GGUF file onto `cuda`. See [`load_cuda`].
+#[cfg(feature = "cuda")]
+pub fn load_cuda_file(
+    path: impl AsRef<Path>,
+    cuda: &crate::ops::cuda::Cuda,
+) -> Result<Arc<dyn Model>> {
+    load_cuda(&GgufFile::open(path)?, cuda)
+}
+
 /// Loads a Mixture-of-Experts model with a [`RouteTrace`] attached, sized
 /// from its own configuration. `detail` also keeps every token's choice, not
 /// just the counts ([`RouteTrace::with_detail`]).

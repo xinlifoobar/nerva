@@ -16,6 +16,62 @@ pub(crate) fn matvec(m: &Matrix, x: &[f32], out: &mut [f32]) {
     cpu::matvec(m.dtype(), m.bytes(), x, out);
 }
 
+/// The LM head: the matrix that turns the final hidden state into logits,
+/// and the device it runs on.
+///
+/// Every architecture ends its step the same way, so the choice of where
+/// that matvec runs is made once, here, rather than in each of them. With no
+/// GPU attached this is a [`Matrix`] and a call to [`matvec`].
+pub(crate) struct Head {
+    weight: Matrix,
+    /// Set by [`Head::upload`]; `None` until then, and always `None` on a
+    /// model loaded without a device.
+    #[cfg(feature = "cuda")]
+    gpu: Option<crate::ops::cuda::lm_head::LmHead>,
+}
+
+impl Head {
+    /// A head that runs on the CPU.
+    pub(crate) fn new(weight: Matrix) -> Self {
+        Self {
+            weight,
+            #[cfg(feature = "cuda")]
+            gpu: None,
+        }
+    }
+
+    /// Moves the weight into device memory and compiles the kernel, so that
+    /// later calls to [`matvec`](Head::matvec) run there.
+    ///
+    /// Called while the model is being built, never per token: the upload is
+    /// the whole matrix, the largest one outside the experts.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn upload(&mut self, cuda: &crate::ops::cuda::Cuda) -> Result<()> {
+        let [rows, cols] = *self.weight.shape() else {
+            unreachable!("a Matrix is two-dimensional by construction")
+        };
+        self.gpu = Some(crate::ops::cuda::lm_head::LmHead::new(
+            cuda,
+            self.weight.dtype(),
+            self.weight.bytes(),
+            rows,
+            cols,
+        )?);
+        Ok(())
+    }
+
+    /// `out = head · x`, on the GPU if one was attached.
+    pub(crate) fn matvec(&self, x: &[f32], out: &mut [f32]) -> Result<()> {
+        debug_assert_eq!(self.weight.shape(), [out.len(), x.len()]);
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = &self.gpu {
+            return gpu.matvec(x, out);
+        }
+        cpu::matvec(self.weight.dtype(), self.weight.bytes(), x, out);
+        Ok(())
+    }
+}
+
 /// [`cpu::matvecs`] over model matrices, checking their shapes.
 pub(crate) fn matvecs<const N: usize>(x: &[f32], mats: [(&Matrix, &mut [f32]); N]) {
     let mut mats = mats.map(|(m, out)| {

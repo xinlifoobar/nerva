@@ -4,7 +4,7 @@
 
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::{Error, Result};
-use crate::layers::{self, Ffn, add, matvec, matvecs};
+use crate::layers::{self, Ffn, Head, add, matvec, matvecs};
 use crate::load::{self, Matrix};
 use crate::models::meta::{Meta, check_grouping, size};
 use crate::models::{Model, ModelInfo, Scratch};
@@ -160,13 +160,25 @@ pub struct Lfm3 {
     rope_freqs: Vec<f32>,
     layers: Vec<Layer>,
     output_norm: Vec<f32>,
-    output: Matrix,
+    output: Head,
 }
 
 impl Lfm3 {
     /// The model's hyperparameters.
     pub fn config(&self) -> &Lfm3Config {
         &self.config
+    }
+
+    /// Moves this model's LM head onto `cuda`, as [`crate::models::load_cuda`] does.
+    ///
+    /// Consumes and returns the model so that a device can only be attached
+    /// before it is shared, the same shape as the
+    /// builders the other architectures use. The upload and the
+    /// kernel compile happen here, not per token.
+    #[cfg(feature = "cuda")]
+    pub fn with_cuda(mut self, cuda: &crate::ops::cuda::Cuda) -> Result<Self> {
+        self.output.upload(cuda)?;
+        Ok(self)
     }
 
     /// Attention of the token at `pos` over the positions its layer reads,
@@ -307,7 +319,7 @@ impl Model for Lfm3 {
             rope_freqs,
             layers,
             output_norm,
-            output,
+            output: Head::new(output),
         })
     }
 
@@ -334,7 +346,13 @@ impl Model for Lfm3 {
         .with_short_conv(c.hidden_size)
     }
 
-    fn step(&self, token: u32, cache: &mut Cache, s: &mut Scratch, logits: &mut [f32]) {
+    fn step(
+        &self,
+        token: u32,
+        cache: &mut Cache,
+        s: &mut Scratch,
+        logits: &mut [f32],
+    ) -> Result<()> {
         let c = &self.config;
         let pos = cache.len();
         let eps = c.rms_norm_eps;
@@ -358,7 +376,8 @@ impl Model for Lfm3 {
         }
 
         cpu::rms_norm(&s.x, &self.output_norm, eps, &mut s.xn);
-        matvec(&self.output, &s.xn, logits);
+        self.output.matvec(&s.xn, logits)?;
         cache.advance(1);
+        Ok(())
     }
 }
