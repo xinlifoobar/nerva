@@ -1,0 +1,28 @@
+<|startoftext|><|im_start|>system
+<tools>
+{"name": "run_command", "description": "Run a shell command & return its output (stdout < 64 KiB). Don't use 'sudo'. Ünïcode.", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "The command line."}, "timeout": {"type": "integer"}}, "required": ["command"]}}
+</tools><|im_end|>
+<|im_start|>user
+What is in this directory?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=run_command>
+<parameter=command>
+ls
+</parameter>
+<parameter=timeout>
+5
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+<tool_response>
+Cargo.toml
+src
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think></think>A Rust crate: Cargo.toml and src.<|im_end|>
+<|im_start|>user
+Thanks<|im_end|>
+<|im_start|>assistant
+<think></think>

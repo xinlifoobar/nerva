@@ -96,7 +96,7 @@ impl Generator {
     pub fn prepare(&self, req: &GenerateRequest) -> Result<Prepared, GenerateError> {
         let prompt = self
             .template
-            .render(&req.messages)
+            .render(&req.messages, &req.tools)
             .map_err(GenerateError::Template)?;
         // The engine encodes the prompt again; checking here first turns an
         // oversized request into a clear client error before any compute.

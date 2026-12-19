@@ -96,7 +96,7 @@ fn request(max_tokens: u32) -> Value {
 
 fn prompt_tokens() -> u32 {
     let prompt = template()
-        .render(&[Message::text(Role::User, "Hi")])
+        .render(&[Message::text(Role::User, "Hi")], &[])
         .unwrap();
     tokenizer().encode(&prompt).unwrap().len() as u32
 }
