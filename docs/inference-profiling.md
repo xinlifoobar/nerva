@@ -155,6 +155,49 @@ the last is a configuration key — model, size, params, backend, layers offload
 count, test. That is what makes a number comparable later, and what its comparison script
 joins on. A number without its spread and its parameters is not reproducible.
 
+## Worked example: what a context sweep is for
+
+The question M3.3 opened with — is attention worth moving to the GPU? — is not answerable
+from one benchmark run, because **nothing in a decode step scales with context except
+attention**. So the degradation across a context sweep *is* attention's cost, with no
+instrumentation at all.
+
+Qwen3-0.6B `Q4_0`, 64 generated tokens at each prompt length, warm page cache, three runs
+per point:
+
+| Cached positions | Runs (decode tok/s) | Mean | Spread | ms/token |
+|---|---|---|---|---|
+| 77 | 48.0 / 39.5 / 43.6 | 43.70 | 22% | 22.88 |
+| 411 | 30.3 / 30.7 / 36.9 | 32.63 | 22% | 30.65 |
+| 1639 | 22.0 / 18.2 / 19.8 | 19.99 | 21% | 50.03 |
+| 3277 | 12.4 / 13.3 | 12.86 | 8% | 77.76 |
+
+A least-squares fit of time against position count separates the two:
+
+```
+ms/token = 22.55  +  0.01686 × positions
+           ^^^^^     ^^^^^^^
+           weights   attention
+```
+
+| Cached positions | Attention | Share of a decode step |
+|---|---|---|
+| 77 | 1.3 ms | **6%** |
+| 411 | 6.9 ms | 23% |
+| 1639 | 27.6 ms | 55% |
+| 3277 | 55.3 ms | **71%** |
+
+**The 96-token benchmark M3.2 was measured with was in the wrong regime entirely.** At that
+length attention is 6% of a step and no amount of work on it could have shown up; at 3277
+it is 71%. A measurement that does not sweep the parameter the cost depends on reports a
+number that is true and useless.
+
+Note the run-to-run spread: **about 22%** at the three shorter points, on a laptop, which
+is larger than most of the differences anyone will want to claim. The context effect
+survives it by an order of magnitude; a 20% kernel improvement would not. Report the
+spread, not the best run — and prefer a parameter sweep over a point comparison whenever
+there is a parameter to sweep.
+
 ## Where the mat-vec kernel's ceiling is
 
 A `Q4_0` matvec reads every weight exactly once and reuses nothing:
@@ -306,6 +349,41 @@ return an event-measured duration while the CPU arm uses criterion's own timer, 
 arms land in one report. Alternate the two arms on a warm page cache, per the one rule
 above. Assert the two agree to `ops::testing::assert_close` before timing either — a
 kernel that is wrong is also, usually, fast.
+
+## Every kernel, measured
+
+All three GPU kernels against the CPU path, on an idle machine, criterion's mean of 100
+samples. Every `cuda` arm is the **full per-token scope** — quantise or upload, launch,
+read back, synchronise — because that is the only scope comparable to a CPU arm. Every
+`cpu` arm is the real parallel path at the product's thread count.
+
+| Kernel | Shape | `cpu` | `cuda` | |
+|---|---|---|---|---|
+| `matvec_q4_0` | 151936 × 2048 | 5.36 ms | **1.79 ms** | GPU 3.0× |
+| `matvec_q4_0` | 4096 × 2048 | 246 µs | **112 µs** | GPU 2.2× |
+| `qk_norm_rope` | 16 heads × 128 | **20.9 µs** | 58.8 µs | CPU 2.8× |
+| `qk_norm_rope` | 32 heads × 128 | **40.5 µs** | 64.6 µs | CPU 1.6× |
+| `attention_decode` | 128 positions | **81.3 µs** | 209.0 µs | CPU 2.6× |
+| `attention_decode` | 512 positions | **329.4 µs** | 558.3 µs | CPU 1.7× |
+| `attention_decode` | 2048 positions | **1.145 ms** | 1.864 ms | CPU 1.6× |
+| `attention_decode` | 4096 positions | **2.280 ms** | 3.997 ms | CPU 1.8× |
+
+Run-to-run, the `cpu` arms move by about 10% on this laptop and the `cuda` arms by rather
+less, so treat a ratio inside 1.2× as a wash. These were all taken in one sitting; an
+earlier set taken while two other jobs were running put `qk_norm_rope` at 6× rather than
+2.8×, which is the whole argument for measuring on an idle machine and saying when you
+did not.
+
+**The pattern is not about which kernel is better written.** `matvec_q4_0` wins because
+its weight is *resident* — uploaded once at load, read from VRAM every call. The other two
+lose because their inputs cross PCIe every call. At 4096 positions `attention_decode`
+uploads 16.8 MB of KV cache per call, arithmetically about 1.7 ms of its measured 4.0 ms.
+
+So the ordering that matters is residency first, kernels second. And the arithmetic says
+residency alone is not enough for attention: take the 1.7 ms out and roughly 2.3 ms
+remains against the CPU's 2.28 ms — a wash, for the occupancy reason recorded in
+`docs/inference-kernels.md`. Two changes are needed, and the measurement is what says
+both rather than guessing either.
 
 ## Appendix: the external profilers, not installed
 

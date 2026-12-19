@@ -338,6 +338,9 @@ and a test builds a model from an in-memory source to keep it that way.
 | `chat_template` | `ChatTemplate`: render a conversation into a prompt with the model's Jinja template (`tokenizer.chat_template`). See [inference-server.md](inference-server.md#chat-template) |
 | `ops::cpu` | matmul (including quantised), RMSNorm, RoPE (with optional per-pair frequency factors), softmax, SiLU, sigmoid. Scalar reference kernels, plus SIMD dot products in `ops::cpu::simd` that are tested against them |
 | `ops::cuda` | `Cuda`: the device, its context and stream, device information, and compiling a kernel source to a callable function with NVRTC for the device's own compute capability. Kernel sources are `.cu` files under `ops/cuda/kernels/`, embedded with `include_str!`, with `kernels/common.cu` prepended to each by `Cuda::kernel`; see [inference-kernels.md](inference-kernels.md) for how this module is meant to grow. One submodule per block that has moved to the GPU. Behind the `cuda` feature, which is off by default |
+| `ops::cuda::qk_norm_rope` | `QkNormRope`: per-head RMS norm then NeoX RoPE, one block per head and one rotated pair per thread. Correct, and measured slower than the CPU: the op does too little per byte to pay for a round trip of its own |
+| `ops::cuda::attention` | `Attention`: decode-time attention, one block per query head. Two phases with different decompositions — over positions, then over output elements. Measured slower than eleven CPU threads at every context length, because the arm uploads the whole KV cache per call and because 13% occupancy is what batch-1 decode attention gives |
+| `ops::placement` | `Device`, the one handle the loaders take, and `Placement<C>`, where one operator runs. A weight the device's kernels cannot read leaves that operator on the host instead of failing the load |
 | `ops::cuda::matvec` | `Matvec`: a `Q4_0` matrix in device memory with its kernel. Nothing in it is specific to the LM head, which is just its only caller so far. The weight is uploaded and the kernel compiled when the model loads; per token it quantises the activation to `Q8_0`, copies it over, launches one block per output row and reads the logits back |
 | `cache` | `Cache`: per-layer state for one sequence, allocated from each model's `LayerCacheSpec`s (`Full`, `Sliding`, `Conv`). Contiguous KV buffers, no paging |
 | `moe` | Router, top-k selection and the experts a token runs. Expert placement and caching join it from M4 |
@@ -377,10 +380,16 @@ Windows is a first-class target, alongside Linux.
   which `__dp4a` and the bf16 intrinsics do not compile at all.
 - **A GPU block is attached after the model is built, not during.**
   `Model::from_source` takes no device. Instead each architecture has a
-  `with_cuda` builder that the registry calls, the same shape as
+  `with_device` builder that the registry calls, the same shape as
   `with_route_trace`, and the shared `layers::Head` holds the one
   implementation so the architectures do not repeat it. The weights are
   already memory-mapped by then, so uploading from there costs nothing extra.
+- **Placement is per operator, and a refusal is a fallback.** An operator holds
+  a `Placement<C>` rather than one `Option` per backend, so it cannot be in two
+  places at once and a new backend makes the compiler name every site that has
+  to handle it. A weight whose type a device's kernel cannot read leaves that
+  one operator on the host; before this, a single `Q8_0` block failed the whole
+  load with `--device cuda`.
 - **`Model::step` returns `Result`.** A CPU matvec cannot fail; a device one
   can. The consequence is in `forward`: a failure part-way through a sequence
   leaves the tokens before it in the cache, because a step changes cache and
@@ -456,6 +465,6 @@ because a Qwen3 dense model and Qwen3 MoE share everything except the FFN block.
 | **M0.5: GGUF inspection** ✅ | `gguf` header parser and the `gguf-dump` tool: metadata, tensor table, hex dump of any tensor | `gguf-dump` reads real GGUF files and matches llama.cpp's view of them |
 | **M1: dense MVP** ✅ | `Q4_0`/`Q8_0` kernels, fast CPU path | Qwen3-4B generates text on the CPU; quantised output matches llama.cpp within tolerance |
 | **M2: MoE on CPU** ✅ | Replace the FFN with router + experts; record routing traces | Qwen3-30B-A3B generates text on the CPU; routing traces are saved for analysis |
-| **M3: CUDA** | Attention, router, LM head and KV cache on the GPU; experts stay on the CPU. The LM head runs there and matches the CPU to rounding, but is not yet faster; attention and the KV cache are next | Same outputs as M2, faster prefill and decode |
+| **M3: CUDA** | Attention, router, LM head and KV cache on the GPU; experts stay on the CPU. Three kernels exist and match the CPU — LM head, `qk_norm_rope`, decode attention — and **none of them is yet faster end to end**. Measured: the matvec kernel alone is 3x the CPU, but attention loses 1.65-2.8x because its arm uploads the whole KV cache per call and because batch-1 decode gives 13% occupancy. A VRAM-resident cache is the precondition for any of it to pay, and flash-decoding's KV split is what the occupancy number asks for next | Same outputs as M2, faster prefill and decode |
 | **M4: hot-expert cache** | Frequency-based admission, background promotion, warm start from M2 routing statistics | Measured speedup over M3 |
 | **M5: SSD tier** | Explicit SSD reads, prefetching, models larger than RAM | A model that does not fit in RAM runs |
