@@ -55,5 +55,9 @@ harness = false
 name = "rms_norm"
 harness = false
 
+[[bench]]
+name = "elementwise"
+harness = false
+
 [lints]
 workspace = true
