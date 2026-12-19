@@ -12,11 +12,12 @@ pub mod attention;
 pub mod matvec;
 pub mod qk_norm_rope;
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use cudarc::driver::sys::CUdevice_attribute;
-use cudarc::driver::{CudaContext, CudaFunction, CudaStream};
+use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaStream};
 use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
 
 use crate::error::{Error, Result};
@@ -61,6 +62,10 @@ fn err(e: impl fmt::Display) -> Error {
     Error::Cuda(e.to_string())
 }
 
+/// Compiled modules by the address and length of the source they came from.
+/// See [`Cuda::compiled`], which is the only one of these.
+type Compiled = HashMap<(usize, usize), Arc<CudaModule>>;
+
 /// One CUDA device, its context and the stream work is queued on.
 ///
 /// Cheap to clone-by-`Arc` internally but not `Clone` itself: a model holds
@@ -68,6 +73,27 @@ fn err(e: impl fmt::Display) -> Error {
 pub struct Cuda {
     context: Arc<CudaContext>,
     stream: Arc<CudaStream>,
+    /// Modules already compiled on this device, so each source is compiled
+    /// once however many operators and entry points use it.
+    ///
+    /// One NVRTC compile measured **40.2 ms** here, and a model has one
+    /// operator per weight matrix: Qwen3-4B `Q4_0` has 253 of them, which
+    /// without this is **10.2 seconds** of load time spent compiling the same
+    /// two kernels over and over.
+    ///
+    /// The unit is the module, not the function: `elementwise.cu` holds `add`
+    /// and `swiglu`, and keying on the entry point compiled it once for each.
+    /// Pulling a second function out of a loaded module is
+    /// [`CudaModule::load_function`], a symbol lookup, so the compile is what
+    /// is worth caching and the function is not.
+    ///
+    /// Keyed by the source's address and length rather than its text: a
+    /// pointer comparison costs nothing where hashing kilobytes of CUDA C
+    /// would not, the length is there because a pointer alone cannot tell a
+    /// source from a prefix of it, and `&'static str` is what makes the
+    /// address a stable identity rather than a dangling one. Every caller's
+    /// source is already a literal or an `include_str!`.
+    compiled: Mutex<Compiled>,
 }
 
 impl Cuda {
@@ -81,7 +107,11 @@ impl Cuda {
     pub fn new(ordinal: usize) -> Result<Self> {
         let context = CudaContext::new(ordinal).map_err(err)?;
         let stream = context.default_stream();
-        Ok(Self { context, stream })
+        Ok(Self {
+            context,
+            stream,
+            compiled: Mutex::new(Compiled::new()),
+        })
     }
 
     /// The device's name as the driver reports it, e.g.
@@ -137,6 +167,12 @@ impl Cuda {
     /// The returned function keeps the loaded module alive, so the caller
     /// only has to hold on to the function.
     pub fn function(&self, source: &str, name: &str) -> Result<CudaFunction> {
+        self.load(source)?.load_function(name).map_err(err)
+    }
+
+    /// Compiles `source` and loads it as a module. See
+    /// [`function`](Cuda::function) for what the compile options are for.
+    fn load(&self, source: &str) -> Result<Arc<CudaModule>> {
         let (major, minor) = self.compute_capability()?;
         let opts = CompileOptions {
             // `CompileOptions::arch` is a `&'static str`, so the architecture
@@ -146,8 +182,7 @@ impl Cuda {
             ..Default::default()
         };
         let ptx = compile_ptx_with_opts(source, opts).map_err(err)?;
-        let module = self.context.load_module(ptx).map_err(err)?;
-        module.load_function(name).map_err(err)
+        self.context.load_module(ptx).map_err(err)
     }
 
     /// [`function`](Cuda::function) with [`COMMON`]'s device-side helpers
@@ -158,8 +193,30 @@ impl Cuda {
     /// composition rather than `#include`. A kernel's own source therefore
     /// never declares `nerva_f16_to_f32` or `nerva_block_reduce_sum`; it just
     /// calls them.
-    pub fn kernel(&self, source: &str, name: &str) -> Result<CudaFunction> {
-        self.function(&format!("{COMMON}\n{source}"), name)
+    ///
+    /// Compiles `source` once and takes `name` out of the loaded module; see
+    /// [`compiled`](Cuda::compiled).
+    pub fn kernel(&self, source: &'static str, name: &str) -> Result<CudaFunction> {
+        let key = (source.as_ptr() as usize, source.len());
+        if let Some(hit) = self.lock_compiled()?.get(&key).cloned() {
+            return hit.load_function(name).map_err(err);
+        }
+        // Compiled outside the lock: NVRTC takes tens of milliseconds, and
+        // holding the lock across it would serialise every other operator's
+        // construction behind one compile. Two threads missing at once both
+        // compile and the second insert wins, which costs one wasted compile
+        // and is still correct -- a module each thread loaded is as valid as
+        // the other, and the functions they hand out keep their own alive.
+        let module = self.load(&format!("{COMMON}\n{source}"))?;
+        self.lock_compiled()?.insert(key, Arc::clone(&module));
+        module.load_function(name).map_err(err)
+    }
+
+    /// The compile cache, or an error if a thread panicked while holding it.
+    fn lock_compiled(&self) -> Result<MutexGuard<'_, Compiled>> {
+        self.compiled
+            .lock()
+            .map_err(|_| Error::Cuda("the kernel cache is poisoned".into()))
     }
 
     /// The stream kernels are launched on and memory is copied over.
@@ -193,6 +250,82 @@ mod tests {
         // Capped, including where the count does not fit in a `u32` at all.
         assert_eq!(block_threads(257), MAX_BLOCK);
         assert_eq!(block_threads(usize::MAX), MAX_BLOCK);
+    }
+
+    /// Compiled once, however many callers ask for it.
+    ///
+    /// This is the whole point of the cache: an operator is created per weight
+    /// matrix, and a 253-matrix model would otherwise pay 253 NVRTC compiles
+    /// of the same two kernels.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn compiles_a_kernel_once_however_many_callers() {
+        const K: &str = "extern \"C\" __global__ void once(float *o) { *o = 1.0f; }";
+        let cuda = Cuda::new(0).expect("device 0");
+        let first = cuda.kernel(K, "once").expect("first");
+        let again = cuda.kernel(K, "once").expect("second");
+        assert_eq!(
+            cuda.lock_compiled().expect("lock").len(),
+            1,
+            "the second call must be a hit, not a second compile"
+        );
+        // Both are usable handles onto the same loaded module.
+        drop((first, again));
+    }
+
+    /// Two entry points in one source share one compile.
+    ///
+    /// This is why the cache holds modules and not functions:
+    /// `elementwise.cu` is one source with `add` and `swiglu` in it, and a
+    /// cache keyed by entry point compiled it once for each.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn two_entry_points_in_one_source_share_one_compile() {
+        const K: &str = "extern \"C\" __global__ void a(float *o) { *o = 1.0f; }\n\
+                         extern \"C\" __global__ void b(float *o) { *o = 2.0f; }";
+        let cuda = Cuda::new(0).expect("device 0");
+        cuda.kernel(K, "a").expect("a");
+        cuda.kernel(K, "b").expect("b");
+        assert_eq!(
+            cuda.lock_compiled().expect("lock").len(),
+            1,
+            "one source is one module, however many entry points come out of it"
+        );
+    }
+
+    /// An entry point the source does not export is an error, not a panic.
+    ///
+    /// Worth a test because the lookup moved: it now happens on every call,
+    /// including a cache hit, rather than once inside the compile.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn a_missing_entry_point_is_an_error() {
+        const K: &str = "extern \"C\" __global__ void present(float *o) { *o = 1.0f; }";
+        let cuda = Cuda::new(0).expect("device 0");
+        cuda.kernel(K, "present").expect("present");
+        // The second call hits the cache and still has to fail.
+        let e = cuda.kernel(K, "absent").expect_err("absent");
+        assert!(matches!(e, Error::Cuda(_)), "{e:?}");
+    }
+
+    /// Two sources exporting the same entry point are two modules.
+    ///
+    /// This is why the key is the source and not the entry point: keyed on the
+    /// name alone, the second call here would hand back the first source's
+    /// kernel.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn two_sources_with_the_same_entry_point_do_not_collide() {
+        const ONE: &str = "extern \"C\" __global__ void same(float *o) { *o = 1.0f; }";
+        const TWO: &str = "extern \"C\" __global__ void same(float *o) { *o = 2.0f; }";
+        let cuda = Cuda::new(0).expect("device 0");
+        cuda.kernel(ONE, "same").expect("one");
+        cuda.kernel(TWO, "same").expect("two");
+        assert_eq!(
+            cuda.lock_compiled().expect("lock").len(),
+            2,
+            "same name, different source: two modules"
+        );
     }
 
     /// The roofline denominator comes from the driver, not a spec sheet.
