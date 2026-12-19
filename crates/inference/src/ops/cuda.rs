@@ -11,6 +11,7 @@
 pub mod attention;
 pub mod matvec;
 pub mod qk_norm_rope;
+pub mod rms_norm;
 
 use std::collections::HashMap;
 use std::fmt;
