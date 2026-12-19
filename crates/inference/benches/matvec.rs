@@ -150,7 +150,20 @@ fn bench(c: &mut Criterion) {
     // The real LM head of Qwen3-30B-A3B, then one an order of magnitude
     // smaller, so a figure that is really a cache effect shows up as the two
     // disagreeing rather than as one plausible number.
-    for (rows, cols) in [(151_936usize, 2048usize), (4096, 2048)] {
+    for (rows, cols) in [
+        (151_936usize, 2048usize),
+        (4096, 2048),
+        // Qwen3-4B's own shapes, in the order a layer uses them: q, k/v,
+        // o, gate/up, down. These are what the resident path actually
+        // launches 253 times a token, and they are one to three orders
+        // smaller than the LM head above -- which is the point of listing
+        // them, since a kernel's achieved bandwidth is a function of how
+        // much there is to read.
+        (2560, 2560),
+        (1024, 2560),
+        (9728, 2560),
+        (2560, 9728),
+    ] {
         let bytes = DTYPE
             .bytes_for(rows * cols)
             .expect("a whole number of blocks");
@@ -181,5 +194,82 @@ fn bench(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench);
+/// What one matvec costs on the path the model actually runs: the activation
+/// already quantised and already on the device, the launch queued, and
+/// **nothing synchronised** until the batch ends.
+///
+/// This is the number `bench` above cannot give. Its `cuda` arm carries the
+/// per-call upload, readback and `synchronize()` that a host entry point has
+/// to do -- about 82 µs of fixed cost, which at these shapes is most of the
+/// measurement. Subtracting it does not work either: at 9728 × 2560 that
+/// arithmetic puts the kernel at 232 GB/s, above the device's 192 GB/s peak,
+/// which means the fixed cost is not a constant that can be subtracted.
+///
+/// `iter_custom` is what makes this honest. Criterion hands it an iteration
+/// count, it queues that many launches and synchronises **once**, so the
+/// drain amortises to nothing and what is left is per-launch: the kernel plus
+/// the submission. That is exactly what `models::qwen3_cuda` pays 253 times a
+/// token.
+#[cfg(feature = "cuda")]
+fn resident(c: &mut Criterion) {
+    use inference::ops::cuda::{Cuda, matvec::Matvec, quantize::Quantize};
+
+    let Ok(cuda) = Cuda::new(0) else {
+        eprintln!("no cuda device; skipping the resident group");
+        return;
+    };
+    let stream = cuda.stream().clone();
+
+    for (rows, cols) in [
+        (151_936usize, 2048usize),
+        (2560, 2560),
+        (1024, 2560),
+        (9728, 2560),
+        (2560, 9728),
+    ] {
+        let bytes = DTYPE
+            .bytes_for(rows * cols)
+            .expect("a whole number of blocks");
+        let w = weight(rows, cols, 2);
+        let (Ok(mat), Ok(quant)) = (
+            Matvec::new(&cuda, DTYPE, &w, rows, cols),
+            Quantize::new(&cuda, cols),
+        ) else {
+            eprintln!("cannot build {rows}x{cols}; skipping");
+            continue;
+        };
+
+        // Quantise the activation once, here: on the resident path it is
+        // produced by the block before, so its cost belongs to that block and
+        // not to this launch.
+        let x = stream.clone_htod(&values(cols, 1)).expect("x");
+        let mut xs = stream.alloc_zeros::<u16>(cols / 32).expect("scales");
+        let mut xq = stream.alloc_zeros::<u32>(cols / 4).expect("quants");
+        quant.run_dev(&x, &mut xs, &mut xq).expect("quantise");
+        let mut out = stream.alloc_zeros::<f32>(rows).expect("out");
+        stream.synchronize().expect("settle");
+
+        let mut group = c.benchmark_group(format!("matvec_dev/{rows}x{cols}"));
+        // Weight bytes per call, so criterion's throughput line is the
+        // achieved read bandwidth of the kernel itself.
+        group.throughput(Throughput::Bytes(bytes as u64));
+        group.bench_function("cuda/matvec_dev", |b| {
+            b.iter_custom(|iters| {
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    mat.matvec_dev(&xs, &xq, &mut out).expect("matvec_dev");
+                }
+                // The one drain of the whole batch.
+                stream.synchronize().expect("synchronise");
+                start.elapsed()
+            });
+        });
+        group.finish();
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn resident(_: &mut Criterion) {}
+
+criterion_group!(benches, bench, resident);
 criterion_main!(benches);
