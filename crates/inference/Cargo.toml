@@ -52,5 +52,9 @@ harness = false
 name = "elementwise"
 harness = false
 
+[[bench]]
+name = "embed"
+harness = false
+
 [lints]
 workspace = true
