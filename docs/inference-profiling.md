@@ -350,6 +350,41 @@ arms land in one report. Alternate the two arms on a warm page cache, per the on
 above. Assert the two agree to `ops::testing::assert_close` before timing either — a
 kernel that is wrong is also, usually, fast.
 
+## Every kernel, measured
+
+All three GPU kernels against the CPU path, on an idle machine, criterion's mean of 100
+samples. Every `cuda` arm is the **full per-token scope** — quantise or upload, launch,
+read back, synchronise — because that is the only scope comparable to a CPU arm. Every
+`cpu` arm is the real parallel path at the product's thread count.
+
+| Kernel | Shape | `cpu` | `cuda` | |
+|---|---|---|---|---|
+| `matvec_q4_0` | 151936 × 2048 | 5.36 ms | **1.79 ms** | GPU 3.0× |
+| `matvec_q4_0` | 4096 × 2048 | 246 µs | **112 µs** | GPU 2.2× |
+| `qk_norm_rope` | 16 heads × 128 | **20.9 µs** | 58.8 µs | CPU 2.8× |
+| `qk_norm_rope` | 32 heads × 128 | **40.5 µs** | 64.6 µs | CPU 1.6× |
+| `attention_decode` | 128 positions | **81.3 µs** | 209.0 µs | CPU 2.6× |
+| `attention_decode` | 512 positions | **329.4 µs** | 558.3 µs | CPU 1.7× |
+| `attention_decode` | 2048 positions | **1.145 ms** | 1.864 ms | CPU 1.6× |
+| `attention_decode` | 4096 positions | **2.280 ms** | 3.997 ms | CPU 1.8× |
+
+Run-to-run, the `cpu` arms move by about 10% on this laptop and the `cuda` arms by rather
+less, so treat a ratio inside 1.2× as a wash. These were all taken in one sitting; an
+earlier set taken while two other jobs were running put `qk_norm_rope` at 6× rather than
+2.8×, which is the whole argument for measuring on an idle machine and saying when you
+did not.
+
+**The pattern is not about which kernel is better written.** `matvec_q4_0` wins because
+its weight is *resident* — uploaded once at load, read from VRAM every call. The other two
+lose because their inputs cross PCIe every call. At 4096 positions `attention_decode`
+uploads 16.8 MB of KV cache per call, arithmetically about 1.7 ms of its measured 4.0 ms.
+
+So the ordering that matters is residency first, kernels second. And the arithmetic says
+residency alone is not enough for attention: take the 1.7 ms out and roughly 2.3 ms
+remains against the CPU's 2.28 ms — a wash, for the occupancy reason recorded in
+`docs/inference-kernels.md`. Two changes are needed, and the measurement is what says
+both rather than guessing either.
+
 ## Appendix: the external profilers, not installed
 
 Deliberately not a dependency, and not installed. Recorded so that reaching for one later
