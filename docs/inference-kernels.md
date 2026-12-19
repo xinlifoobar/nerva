@@ -147,6 +147,49 @@ parallel shape rather than a loop around this one.
 **Trigger:** the third `upload` body. Two is not enough — at two implementations a trait
 only moves the duplication, the same rule Stage 2 applies to kernels.
 
+## Launch geometry
+
+One table for every kernel, so the choices are comparable instead of buried one file at a
+time. Device limits, read from the driver: 20 SMs, warp 32, 1536 threads/SM, 1024
+threads/block cap, 49152 B shared per block.
+
+| | `matvec_q4_0` | `qk_norm_rope` | `attention_decode` |
+|---|---|---|---|
+| grid | `rows` | `n_heads` | `n_heads` |
+| block | `block_threads(n_blocks)` | `block_threads(head_dim / 2)` | `block_threads(head_dim)` |
+| a block owns | one output element and its row | one head's norm and rotations | one query head |
+| a thread owns | some of the row's quantised blocks | one NeoX pair | positions, then output elements |
+| reductions | 1 (sum) | 1 (sum, for the mean square) | 2 (max, then sum) |
+| barriers | inside the reduction | inside the reduction only | **plus one between the phases** |
+| scratch | `__shared__ red[NERVA_MAX_BLOCK]` | same | same, **plus scores in global** |
+
+Three rules are visible in that table and are the ones to apply to the next kernel.
+
+**A block per output row, never a thread.** Every kernel here reduces, and `__shared__`
+with `__syncthreads()` exists only inside a block. Whatever a reduction is over is what
+one block has to own.
+
+**Size the block to the work, with a floor of one warp.** `block_threads` is shared by all
+three; only what counts as an item differs. A fixed 256 once cost about 7% of decode at
+hidden 1024, and below 32 the rest of the warp is idle regardless.
+
+**A buffer whose size depends on the context length does not go in `__shared__`.**
+`attention_decode`'s scores would fit at 4096 positions and not at 32k. A context limit
+hidden inside a kernel is a latent bug, so they live in a global buffer sized once from
+`max_positions`.
+
+One departure worth reading, in `qk_norm_rope`: its two phases are **fused with no barrier
+between them**, because each thread rotates the pair it just normalised and there is no
+cross-thread dependency. The module comment says so, because an absent barrier is
+otherwise indistinguishable from a forgotten one. `attention_decode`'s two phases do need
+their barrier, because they decompose over different axes.
+
+**Occupancy is recorded, not optimised.** `attention_decode` launches 32 heads x 128
+threads = 4096 threads against a 30720-thread device, about 13%. Batch-1 decode attention
+is intrinsically low-parallelism; flash-decoding splits the KV length across blocks and
+combines in a second pass. The number is in the kernel comment and the split is not built,
+because the benchmark that would justify it is the one to write first.
+
 ## Rules that hold at every stage
 
 **Kernels compile at run time from `.cu` files embedded with `include_str!`.** NVRTC

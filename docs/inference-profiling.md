@@ -155,6 +155,49 @@ the last is a configuration key — model, size, params, backend, layers offload
 count, test. That is what makes a number comparable later, and what its comparison script
 joins on. A number without its spread and its parameters is not reproducible.
 
+## Worked example: what a context sweep is for
+
+The question M3.3 opened with — is attention worth moving to the GPU? — is not answerable
+from one benchmark run, because **nothing in a decode step scales with context except
+attention**. So the degradation across a context sweep *is* attention's cost, with no
+instrumentation at all.
+
+Qwen3-0.6B `Q4_0`, 64 generated tokens at each prompt length, warm page cache, three runs
+per point:
+
+| Cached positions | Runs (decode tok/s) | Mean | Spread | ms/token |
+|---|---|---|---|---|
+| 77 | 48.0 / 39.5 / 43.6 | 43.70 | 22% | 22.88 |
+| 411 | 30.3 / 30.7 / 36.9 | 32.63 | 22% | 30.65 |
+| 1639 | 22.0 / 18.2 / 19.8 | 19.99 | 21% | 50.03 |
+| 3277 | 12.4 / 13.3 | 12.86 | 8% | 77.76 |
+
+A least-squares fit of time against position count separates the two:
+
+```
+ms/token = 22.55  +  0.01686 × positions
+           ^^^^^     ^^^^^^^
+           weights   attention
+```
+
+| Cached positions | Attention | Share of a decode step |
+|---|---|---|
+| 77 | 1.3 ms | **6%** |
+| 411 | 6.9 ms | 23% |
+| 1639 | 27.6 ms | 55% |
+| 3277 | 55.3 ms | **71%** |
+
+**The 96-token benchmark M3.2 was measured with was in the wrong regime entirely.** At that
+length attention is 6% of a step and no amount of work on it could have shown up; at 3277
+it is 71%. A measurement that does not sweep the parameter the cost depends on reports a
+number that is true and useless.
+
+Note the run-to-run spread: **about 22%** at the three shorter points, on a laptop, which
+is larger than most of the differences anyone will want to claim. The context effect
+survives it by an order of magnitude; a 20% kernel improvement would not. Report the
+spread, not the best run — and prefer a parameter sweep over a point comparison whenever
+there is a parameter to sweep.
+
 ## Where the mat-vec kernel's ceiling is
 
 A `Q4_0` matvec reads every weight exactly once and reuses nothing:
