@@ -6,8 +6,9 @@
 > (`scripts/inference/chat_template_fixtures.py`); with real weights (run by
 > hand, not in CI), Qwen3-4B and LFM3-1.7B each return a parsed
 > `run_command` call over the IR endpoint. T5 (the agent loop in
-> `harness-core`) is implemented. The Messages API (T4) and the first tools
-> and CLI (T6) are design only.
+> `harness-core`) is implemented, and so are T6's tools (`read_file`,
+> `run_command` in `harness-plugin`). The Messages API (T4) and the CLI part
+> of T6 are design only.
 > See [Milestones](#milestones).
 
 This document describes how Nerva becomes an agent: a model that can call
