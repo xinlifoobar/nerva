@@ -162,11 +162,20 @@ A `Q4_0` matvec reads every weight exactly once and reuses nothing:
 - 167 MiB read per call, ≈311 M weights ⇒ arithmetic intensity **≈3.6 op/byte**.
 - The RTX 4050 Laptop's ridge point is **≈63 op/byte**. The kernel sits about 17× to the
   left of it. **No configuration of this kernel is compute-bound.**
-- Hard floor: 175 MB ÷ 192 GB/s ≈ **0.91 ms** per call. At a realistic 80–85% of spec,
-  **≈1.07–1.14 ms**.
+- Hard floor: 175 MB ÷ 192 GB/s ≈ **0.91 ms** per call.
 
-So if a measured kernel time lands in that band, the kernel is finished and further tuning
-is wasted effort. The metric that settles it is
+**Measured: 1.79 ms, or 97.7 GB/s — 50.9% of the roof.** So the kernel is *not* finished,
+and the band this section used to predict (1.07–1.14 ms, from a guessed 80–85% of spec)
+was optimistic by most of a factor of two. Corrected rather than deleted, because the guess
+is instructive: a roofline says what cannot be beaten, never what will be achieved, and
+only a measurement closes that gap.
+
+The most likely cause is in the kernel's own addressing, and it is the second diagnosis
+below rather than the first: thread `t` reads the weight at `wr + t · 18`, so adjacent
+threads land 18 bytes apart and no warp ever issues a contiguous 128-byte request. A
+`Q4_0` block being 18 bytes is what makes the natural one-thread-per-block decomposition
+uncoalesced. Confirming that is an `ncu` run, not an argument; the metric that settles it
+is
 `gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed`: above ~80% with SM throughput low
 means DRAM-bound and near the roof. DRAM throughput *well below* peak with nothing else
 saturated is the opposite diagnosis — not a bandwidth problem but too few bytes in flight,
@@ -193,8 +202,35 @@ This crate's equivalent, when it is needed, is not a span per op. It is:
   `[profile.release]` alone changes nothing — and that criterion runs bench bodies once
   under `cargo test`, which the `#[cfg]` guard also covers.
 
-Neither is built. This section is here so that when one is, it is not designed from
-scratch.
+The second is now built, as `benches/matvec.rs`; the first is not. What the bench turned
+into is worth recording, because it is not the two-arm comparison this section imagined:
+
+```rust
+/// One way to compute `out = W · x`, whatever it runs on.
+struct Arm { name: &'static str, run: Run }
+```
+
+A table of named arms over one shared input, each checked against the first for agreement
+before any is timed, with `Throughput::Bytes` set to the weight's size so criterion's
+throughput line *is* the achieved read bandwidth. The GPU will have several matvecs before
+long — a `Q8_0` sibling, and whatever the coalescing question above turns up — so the
+extension point had to be "add a row", not "add a branch". Two arms are absent and the
+reasons are instructive:
+
+- **`cpu/scalar`.** `ops::cpu::matvec` picks the AVX2 path at run time and
+  `ops::cpu::simd` is private, so the scalar reference is unreachable from a bench target.
+  Widening the API to reach it would be a public item that exists for a benchmark.
+- **A kernel-only arm.** It needs the CUDA events above recorded *inside* `Matvec`, which
+  is the `profiling` feature that is still not built. Until then every `cuda/*` arm times
+  the full scope, which is the only one comparable to a CPU arm anyway.
+
+**A tolerance that was quietly too tight.** `ops::testing::assert_close`'s
+`1e-5 * expected.abs().max(1.0)` passes the GPU unit tests because they reduce tens of
+terms. A real LM head row reduces `cols` of them, and summing the same products in two
+different orders diverges roughly as `sqrt(n)`: measured at `cols = 2048`, CPU against GPU,
+the worst relative disagreement was **5.6e-5** against a `1e-5` allowance. The bench scales
+its bound by `sqrt(cols)`, which is still four orders tighter than any wrong unpacking
+would land. A differential test that only ever ran on small shapes had not had to notice.
 
 **Do not set `target-cpu=native`.** It would not change the explicit `#[target_feature]`
 AVX2 kernels at all, but it *would* autovectorise the scalar reference those kernels and
@@ -232,9 +268,25 @@ comparison is a memory-bandwidth ratio, and the floor on each side is the same d
 167 MiB of weights  ÷  that side's achieved bandwidth
 ```
 
-The GPU's spec figure is in the roofline section; the host's is not known here and should
-be measured, not assumed. If the two floors are within each other's noise, no kernel work
-will separate them and the measurement is the answer.
+Both figures are now measured, and the result is the one finding here that changed a
+decision:
+
+| Shape | `cpu` | `cuda/matvec_q4_0` (full scope) | Ratio |
+|---|---|---|---|
+| 151936 × 2048 — the real LM head | 5.36 ms, 30.4 GiB/s | **1.79 ms, 91.0 GiB/s** | **3.0×** |
+| 4096 × 2048 — a q projection | 246 µs, 17.9 GiB/s | 112 µs, 39.2 GiB/s | 2.2× |
+
+**The kernel is three times faster than the CPU at the shape M3.2 shipped it for, in the
+full scope, and M3.2 still measured the whole model as ~4% slower.** Both numbers are
+right; they answer different questions. The isolated kernel reads a resident weight from
+VRAM, and the whole model reads 0.9 GB of expert weights per token through the host memory
+system either way, so the head's ~10% share could only ever have moved decode by a few
+per cent — and the per-token cost of crossing PCIe spent it.
+
+The lesson is the one this note opens with, now with a number attached: an op being faster
+in isolation says nothing about the model being faster, and the only thing that settles the
+second question is the end-to-end measurement. Keep both; quote neither for the other's
+question.
 
 What the GPU pays on top, at vocab 151936 and hidden 2048:
 
@@ -316,11 +368,18 @@ decode figures in the first table.
 
 **Not verified, and load-bearing if used:**
 
-- **192 GB/s** spec memory bandwidth for the RTX 4050 Laptop comes from third-party spec
-  databases, not an NVIDIA page. Every roofline figure above scales with it.
-- **This machine's host memory bandwidth has not been measured at all.** The CPU side of
-  the comparison above has no floor until it is, and a DDR generation read off a spec
-  sheet is not a substitute for an achieved figure.
+- ~~192 GB/s spec memory bandwidth, from third-party spec databases.~~ **Now from the
+  driver**: `Cuda::peak_bandwidth()` reads `CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE` and
+  `CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH` and applies the formula CUDA's own
+  `deviceQuery` prints, `clock · 2 · bus / 8` — the two because GDDR transfers on both
+  clock edges. This device reports **8001000 kHz × 96-bit ⇒ 192.0 GB/s**, so the spec
+  databases were right, and the number no longer rests on them.
+- ~~This machine's host memory bandwidth has not been measured at all.~~ **Now measured**
+  at **30.4 GiB/s (32.7 GB/s)** achieved, by `benches/matvec.rs`'s `cpu` arm on the
+  151936 × 2048 weight — the real path at the product's thread count, not a synthetic
+  probe. The same arm at 4096 × 2048 reports only 17.9 GiB/s, which is not a slower memory
+  but a 246 µs call in which rayon's fork and join are a visible share; a bandwidth figure
+  needs a working set large enough that the overhead disappears.
 - Practical PCIe 4.0 x8 throughput, pinned versus pageable, on a laptop part. The
   11–13 GB/s pinned / 3–8 GB/s pageable range is inferred from the link rate and
   third-party reports, not documented. Measure before relying on it.

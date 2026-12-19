@@ -22,5 +22,17 @@ minijinja-contrib.workspace = true
 rayon.workspace = true
 tokenizers.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+# Already a dependency; the bench builds Q4_0 blocks, whose scale is an f16.
+half.workspace = true
+
+# One target per operation, so a kernel PR adds a file rather than a branch.
+[[bench]]
+name = "matvec"
+harness = false
+
+
+
 [lints]
 workspace = true

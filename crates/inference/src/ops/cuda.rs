@@ -13,10 +13,37 @@ pub mod matvec;
 use std::fmt;
 use std::sync::Arc;
 
+use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{CudaContext, CudaFunction, CudaStream};
 use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
 
 use crate::error::{Error, Result};
+
+/// Most threads a kernel may be launched with, and the size a kernel declares
+/// its reduction scratch at.
+///
+/// `NERVA_MAX_BLOCK` in `kernels/common.cu` must hold the same value: a kernel
+/// sizes `__shared__ float red[NERVA_MAX_BLOCK]` from it while the launch
+/// width comes from here. `nerva_block_reduce_sum` halves the block each
+/// round, so a launch uses a power of two no larger than this.
+pub(super) const MAX_BLOCK: u32 = 256;
+
+/// Threads to give a block with `work_items` independent pieces of work: the
+/// smallest power of two that covers them, one warp at least and
+/// [`MAX_BLOCK`] at most.
+///
+/// A thread handles one item per round, so launching more threads than there
+/// are items leaves them with nothing to do and still pays for their rounds of
+/// the fold — a fixed 256 once cost about 7% of decode at hidden 1024. The
+/// floor of one warp is because below it the rest of the warp is idle anyway.
+///
+/// Every kernel here reduces within a block, so every one of them needs this;
+/// only what counts as an item differs. For [`matvec`] it is a quantised block
+/// of a row, for a head's output element.
+pub(super) fn block_threads(work_items: usize) -> u32 {
+    let want = u32::try_from(work_items).unwrap_or(MAX_BLOCK);
+    want.next_power_of_two().clamp(32, MAX_BLOCK)
+}
 
 /// Device-side helpers prepended to every kernel by [`Cuda::kernel`].
 ///
@@ -70,6 +97,27 @@ impl Cuda {
     /// tier has to fit in.
     pub fn memory(&self) -> Result<(usize, usize)> {
         self.context.mem_get_info().map_err(err)
+    }
+
+    /// Peak memory bandwidth in bytes per second, with the memory clock in
+    /// kHz and the bus width in bits it was derived from.
+    ///
+    /// `bytes/s = clock_khz · 1000 · 2 · bus_bits / 8` — the factor of two
+    /// because GDDR transfers on both clock edges, which is the same formula
+    /// CUDA's own `deviceQuery` sample prints.
+    ///
+    /// This exists because every roofline figure in
+    /// `docs/inference-profiling.md` scales with this number, and until now it
+    /// came from a third-party spec database rather than from the device. A
+    /// measured kernel is only "at the memory roof" relative to a roof worth
+    /// trusting.
+    pub fn peak_bandwidth(&self) -> Result<(u32, u32, f64)> {
+        let attr = |a| self.context.attribute(a).map_err(err);
+        let khz = attr(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)?;
+        let bits = attr(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?;
+        let (khz, bits) = (khz.unsigned_abs(), bits.unsigned_abs());
+        let bytes = f64::from(khz) * 1e3 * 2.0 * f64::from(bits) / 8.0;
+        Ok((khz, bits, bytes))
     }
 
     /// Compiles CUDA C `source` with NVRTC and loads the `__global__`
@@ -128,6 +176,37 @@ mod tests {
     /// Needs a real GPU and driver, so it is ignored like the real-model
     /// tests. Run it with
     /// `cargo test -p inference --features cuda -- --ignored`.
+    /// A launch is never wider than the work, never narrower than a warp,
+    /// and never wider than the scratch the kernels declare.
+    #[test]
+    fn block_threads_covers_the_work_without_idle_lanes() {
+        // Below a warp the rest of the warp is idle regardless.
+        assert_eq!(block_threads(1), 32);
+        assert_eq!(block_threads(32), 32);
+        // Rounded up to a power of two, because the fold halves the block.
+        assert_eq!(block_threads(33), 64);
+        assert_eq!(block_threads(64), 64);
+        assert_eq!(block_threads(80), 128);
+        // Capped, including where the count does not fit in a `u32` at all.
+        assert_eq!(block_threads(257), MAX_BLOCK);
+        assert_eq!(block_threads(usize::MAX), MAX_BLOCK);
+    }
+
+    /// The roofline denominator comes from the driver, not a spec sheet.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn reports_the_peak_memory_bandwidth() {
+        let cuda = Cuda::new(0).expect("device 0");
+        let (khz, bits, bytes) = cuda.peak_bandwidth().expect("attributes");
+        assert!(khz > 0 && bits > 0, "{khz} kHz, {bits} bits");
+        eprintln!(
+            "{} kHz x {bits}-bit => {:.1} GB/s ({:.1} GiB/s)",
+            khz,
+            bytes / 1e9,
+            bytes / f64::from(1u32 << 30)
+        );
+    }
+
     #[test]
     #[ignore = "needs a CUDA device"]
     fn opens_a_device_and_compiles_a_kernel() {
