@@ -13,6 +13,7 @@ pub mod elementwise;
 pub mod embed;
 pub mod matvec;
 pub mod qk_norm_rope;
+pub mod quantize;
 pub mod rms_norm;
 
 use std::collections::HashMap;

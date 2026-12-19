@@ -63,5 +63,9 @@ harness = false
 name = "embed"
 harness = false
 
+[[bench]]
+name = "quantize"
+harness = false
+
 [lints]
 workspace = true
