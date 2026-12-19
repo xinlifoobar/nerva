@@ -212,6 +212,56 @@ impl Matvec {
             .memcpy_htod(&io.x_quant, &mut io.xq_dev)
             .map_err(err)?;
 
+        let Io {
+            xs_dev,
+            xq_dev,
+            out: out_dev,
+            ..
+        } = io;
+        self.matvec_dev(xs_dev, xq_dev, out_dev)?;
+
+        self.stream.memcpy_dtoh(&io.out, out).map_err(err)?;
+        // The copy is queued on the stream, so `out` is only filled once the
+        // stream has drained.
+        self.stream.synchronize().map_err(err)?;
+        Ok(())
+    }
+
+    /// `out = W · x` for an `x` that is already quantised and already on the
+    /// device: no copies, and **no synchronise**.
+    ///
+    /// This is the entry point a resident step uses, and the only one here
+    /// whose signature is not the host one with device buffers substituted:
+    /// the activation arrives as [`Quantize`](super::quantize::Quantize)'s
+    /// two output arrays rather than as floats. That is deliberate. `matvec`
+    /// quantises on the host, which it cannot do when the host does not have
+    /// the vector, so on the device the quantise is a separate launch whose
+    /// outputs feed straight into this one.
+    ///
+    /// `x_scale` holds one f16 per block of a row and `x_quant` eight 32-bit
+    /// words each — exactly what `Quantize::run_dev` writes for a vector of
+    /// `cols`. `out` holds `rows` floats.
+    pub fn matvec_dev(
+        &self,
+        x_scale: &CudaSlice<u16>,
+        x_quant: &CudaSlice<u32>,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        if x_scale.len() != self.n_blocks
+            || x_quant.len() != self.n_blocks * QK / 4
+            || out.len() != self.rows
+        {
+            return Err(Error::Cuda(format!(
+                "weight is [{}, {}] = {} blocks a row, called with {} scales, {} words \
+                 and out of {}",
+                self.rows,
+                self.cols,
+                self.n_blocks,
+                x_scale.len(),
+                x_quant.len(),
+                out.len()
+            )));
+        }
         let n_blocks = i32::try_from(self.n_blocks)
             .map_err(|_| Error::Cuda(format!("{} blocks per row is too many", self.n_blocks)))?;
         let cfg = LaunchConfig {
@@ -228,27 +278,23 @@ impl Matvec {
         launch
             .arg(&self.w_scale)
             .arg(&self.w_quant)
-            .arg(&io.xs_dev)
-            .arg(&io.xq_dev)
-            .arg(&mut io.out)
+            .arg(x_scale)
+            .arg(x_quant)
+            .arg(out)
             .arg(&n_blocks);
         // SAFETY: the kernel takes exactly these six parameters, in this order
         // and with these types. `w_scale` holds one `u16` per block of
         // `rows * n_blocks` and `w_quant` four `u32` each, which is what the
-        // kernel indexes with `row * n_blocks + b`; `xs_dev` and `xq_dev` hold
-        // `n_blocks` of one `u16` and eight `u32` each, indexed by `b` alone.
-        // `out` holds one float per block of the grid, which is what it
-        // writes. `block_threads` gives a power of two no larger than the size
-        // the kernel's reduction buffer is declared at.
+        // kernel indexes with `row * n_blocks + b`; `x_scale` and `x_quant`
+        // were checked just above to hold `n_blocks` of one `u16` and eight
+        // `u32` each, indexed by `b` alone. `out` was checked to hold one
+        // float per block of the grid, which is what it writes.
+        // `block_threads` gives a power of two no larger than the size the
+        // kernel's reduction buffer is declared at.
         #[allow(unsafe_code)]
         unsafe {
             launch.launch(cfg).map_err(err)?;
         }
-
-        self.stream.memcpy_dtoh(&io.out, out).map_err(err)?;
-        // The copy is queued on the stream, so `out` is only filled once the
-        // stream has drained.
-        self.stream.synchronize().map_err(err)?;
         Ok(())
     }
 }

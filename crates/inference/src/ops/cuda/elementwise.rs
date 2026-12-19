@@ -128,9 +128,36 @@ impl Elementwise {
             .map_err(|_| Error::Cuda(format!("the {} buffers are poisoned", self.name)))?;
         let io = &mut *io;
 
-        self.stream.memcpy_htod(a, &mut io.a).map_err(err)?;
-        self.stream.memcpy_htod(b, &mut io.b).map_err(err)?;
+        let Io { a: a_dev, b: b_dev } = io;
+        self.stream.memcpy_htod(a, a_dev).map_err(err)?;
+        self.stream.memcpy_htod(b, b_dev).map_err(err)?;
+        self.run_dev(a_dev, b_dev)?;
 
+        self.stream.memcpy_dtoh(&io.a, a).map_err(err)?;
+        // The copy is queued on the stream, so `a` is only filled once the
+        // stream has drained.
+        self.stream.synchronize().map_err(err)?;
+        Ok(())
+    }
+
+    /// [`run`](Self::run) over buffers that are already on the device: no
+    /// copies, and **no synchronise**.
+    ///
+    /// This is the entry point a resident step uses. The launch is queued on
+    /// the stream and the caller synchronises once, at the end of the token.
+    ///
+    /// `a` is rewritten in place and must not be the same buffer as `b`; both
+    /// are exactly `n` long.
+    pub fn run_dev(&self, a: &mut CudaSlice<f32>, b: &CudaSlice<f32>) -> Result<()> {
+        if a.len() != self.n || b.len() != self.n {
+            return Err(Error::Cuda(format!(
+                "{} is over {} elements, called with {} and {}",
+                self.name,
+                self.n,
+                a.len(),
+                b.len()
+            )));
+        }
         let n = i32::try_from(self.n)
             .map_err(|_| Error::Cuda(format!("a vector of {} is too long", self.n)))?;
         let cfg = LaunchConfig {
@@ -139,23 +166,18 @@ impl Elementwise {
             shared_mem_bytes: 0,
         };
         let mut launch = self.stream.launch_builder(&self.kernel);
-        launch.arg(&mut io.a).arg(&io.b).arg(&n);
+        launch.arg(a).arg(b).arg(&n);
         // SAFETY: every entry point in `kernels/elementwise.cu` takes exactly
         // these three parameters, in this order and with these types: `a` the
         // `n` floats it reads and rewrites, `b` the `n` floats it reads, and
-        // the scalar `n`. Both buffers were allocated at `n`, and the kernel
-        // indexes at `blockIdx.x * blockDim.x + threadIdx.x` guarded by
+        // the scalar `n`. Both were checked to be `n` long just above, and the
+        // kernel indexes at `blockIdx.x * blockDim.x + threadIdx.x` guarded by
         // `i < n`, so the grid covering more than `n` threads is handled
         // there. It uses no `__shared__`, hence the zero.
         #[allow(unsafe_code)]
         unsafe {
             launch.launch(cfg).map_err(err)?;
         }
-
-        self.stream.memcpy_dtoh(&io.a, a).map_err(err)?;
-        // The copy is queued on the stream, so `a` is only filled once the
-        // stream has drained.
-        self.stream.synchronize().map_err(err)?;
         Ok(())
     }
 }

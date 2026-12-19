@@ -342,6 +342,139 @@ mod tests {
         cuda.kernel(USES_COMMON, "h").expect("compile and load");
     }
 
+    /// The point of every `*_dev` entry point: several operators chained on
+    /// the device with **one** synchronise at the end, and the same answer as
+    /// the host path.
+    ///
+    /// This is the capability the residency change needs and the thing no
+    /// single operator's own test can show. The chain here is a real one —
+    /// quantise the activation, multiply it by a weight, normalise the result,
+    /// add it back — run entirely in buffers this test allocates, with
+    /// nothing read back until the end.
+    ///
+    /// The per-call `synchronize()` the host entry points do is what this
+    /// avoids, and it measured as the dominant cost of every small kernel in
+    /// `ops::cuda`: `embed`, which has no upload at all, was still the slowest
+    /// of them.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn operators_chain_on_the_device_without_synchronising() {
+        use crate::ops::cpu;
+        use crate::ops::testing::values;
+        use crate::ops::{Q4_0_BYTES, QK};
+        use crate::weights::TensorType;
+        use attention::Attention;
+        use elementwise::Elementwise;
+        use matvec::Matvec;
+        use quantize::Quantize;
+        use rms_norm::RmsNorm;
+
+        // A square weight, so the matvec's output is the width the norm and
+        // the add then work at, as a projection back into the residual stream
+        // is.
+        let n = 256;
+        let w: Vec<u8> = (0..n * (n / QK) * Q4_0_BYTES)
+            .map(|i| {
+                if i % Q4_0_BYTES < 2 {
+                    // A finite f16 scale, varying per block.
+                    [0x00u8, 0x3c][i % 2]
+                } else {
+                    (i % 251) as u8
+                }
+            })
+            .collect();
+        let x = values(n, 7);
+        let norm = values(n, 11);
+        let eps = 1e-6f32;
+
+        // The host answer, computed with the CPU kernels.
+        let mut want = vec![0.0; n];
+        cpu::matvec(TensorType::Q4_0, &w, &x, &mut want);
+        let projected = want.clone();
+        let mut normed = vec![0.0; n];
+        cpu::rms_norm(&projected, &norm, eps, &mut normed);
+        for (a, b) in want.iter_mut().zip(&normed) {
+            *a += b;
+        }
+
+        let cuda = Cuda::new(0).expect("device 0");
+        let stream = cuda.stream().clone();
+        let quant = Quantize::new(&cuda, n).expect("quantise");
+        let mat = Matvec::new(&cuda, TensorType::Q4_0, &w, n, n).expect("matvec");
+        let rms = RmsNorm::new(&cuda, &norm, eps).expect("rms_norm");
+        let add = Elementwise::add(&cuda, n).expect("add");
+
+        // Buffers the test owns, standing in for a resident scratch.
+        let mut x_dev = stream.clone_htod(&x).expect("upload x");
+        let mut xs = stream.alloc_zeros::<u16>(n / QK).expect("scales");
+        let mut xq = stream.alloc_zeros::<u32>(n / QK * QK / 4).expect("quants");
+        let mut projected_dev = stream.alloc_zeros::<f32>(n).expect("projected");
+        let mut normed_dev = stream.alloc_zeros::<f32>(n).expect("normed");
+
+        // Four launches and two device-to-device dependencies, no copies to
+        // the host and no synchronise between them.
+        quant.run_dev(&x_dev, &mut xs, &mut xq).expect("quantise");
+        mat.matvec_dev(&xs, &xq, &mut projected_dev)
+            .expect("matvec");
+        rms.run_dev(&projected_dev, &mut normed_dev).expect("norm");
+        add.run_dev(&mut projected_dev, &normed_dev).expect("add");
+
+        // The one synchronise of the whole chain, as a step would do it.
+        let mut got = vec![0.0; n];
+        stream
+            .memcpy_dtoh(&projected_dev, &mut got)
+            .expect("readback");
+        stream.synchronize().expect("the one synchronise");
+
+        assert!(
+            want.iter().any(|v| v.abs() > 0.1),
+            "degenerate reference, so agreement would prove nothing"
+        );
+        for (i, (&g, &wv)) in got.iter().zip(&want).enumerate() {
+            // The matvec folds a row across a block, so the tolerance is the
+            // matvec's, not the chain's: the norm and the add add nothing to
+            // it.
+            let tol = 1e-4 * wv.abs().max(1.0);
+            assert!(
+                (g - wv).abs() <= tol,
+                "chained result differs at {i}: {g} vs {wv} (tolerance {tol:e})"
+            );
+        }
+
+        // `x_dev` is written by nothing here, but taking it mutably is what a
+        // resident scratch does; this keeps the binding honest rather than
+        // `let`-ing it immutable and implying the chain cannot write it.
+        let _ = &mut x_dev;
+
+        // And the attention operator's device entry point exists and agrees
+        // with its host one, which the chain above does not reach.
+        let (n_heads, n_kv_heads, head_dim) = (4, 2, 32);
+        let attn = Attention::new(&cuda, n_heads, n_kv_heads, head_dim, 8).expect("attention");
+        let q = values(n_heads * head_dim, 3);
+        let k = values(n_kv_heads * head_dim, 5);
+        let v = values(n_kv_heads * head_dim, 9);
+        let mut host_out = vec![0.0; n_heads * head_dim];
+        attn.append(&q, &k, &v, 0, &mut host_out).expect("append");
+
+        attn.reset().expect("reset");
+        let q_dev = stream.clone_htod(&q).expect("q");
+        let k_dev = stream.clone_htod(&k).expect("k");
+        let v_dev = stream.clone_htod(&v).expect("v");
+        let mut out_dev = stream.alloc_zeros::<f32>(n_heads * head_dim).expect("out");
+        attn.append_dev(&q_dev, &k_dev, &v_dev, 0, &mut out_dev)
+            .expect("append_dev");
+        let mut dev_out = vec![0.0; n_heads * head_dim];
+        stream
+            .memcpy_dtoh(&out_dev, &mut dev_out)
+            .expect("readback");
+        stream.synchronize().expect("synchronise");
+
+        assert_eq!(
+            dev_out, host_out,
+            "the device entry point must queue the same kernel over the same cache"
+        );
+    }
+
     #[test]
     #[ignore = "needs a CUDA device"]
     fn reports_a_kernel_that_does_not_compile() {

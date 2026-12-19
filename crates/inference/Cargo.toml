@@ -60,5 +60,9 @@ harness = false
 name = "quantize"
 harness = false
 
+[[bench]]
+name = "chain"
+harness = false
+
 [lints]
 workspace = true
