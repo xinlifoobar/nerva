@@ -1,11 +1,12 @@
 //! The elementwise binary operations a decode step runs, on the GPU:
 //! `a[i] = f(a[i], b[i])` over two equal-length vectors, in place in `a`.
 //!
-//! So far that is [`layers::add`](crate::layers::add)'s residual `x += y`.
-//! One type over all of them, because they differ in one line of device code
+//! That is [`layers::add`](crate::layers::add)'s residual `x += y` and
+//! [`layers::swiglu`](crate::layers::swiglu)'s `gate = silu(gate) ⊙ up`.
+//! One type over both, because they differ in one line of device code
 //! and in nothing else: same shape check, same launch geometry, same buffers,
 //! same lock. Which one an instance is, is fixed at construction by picking
-//! the entry point — see [`Elementwise::add`].
+//! the entry point — see [`Elementwise::add`] and [`Elementwise::swiglu`].
 //!
 //! Nothing here holds a weight. What an instance holds is the pair of device
 //! buffers and the compiled function, so that a call is two uploads, a launch
@@ -33,9 +34,9 @@ const BLOCK: u32 = 256;
 /// `Arc<dyn Model>` while `step` takes `&self`, so two threads stepping the
 /// same model would otherwise drive one stream through one set of buffers.
 struct Io {
-    /// The vector the kernel rewrites in place: the residual.
+    /// The vector the kernel rewrites in place: the residual, or the gate.
     a: CudaSlice<f32>,
-    /// The vector it reads: the block's output.
+    /// The vector it reads: the block's output, or the up projection.
     b: CudaSlice<f32>,
 }
 
@@ -67,6 +68,11 @@ impl Elementwise {
     /// `x += y` over `n` elements: the residual connection.
     pub fn add(cuda: &Cuda, n: usize) -> Result<Self> {
         Self::new(cuda, "add", n)
+    }
+
+    /// `gate = silu(gate) ⊙ up` over `n` elements: the FFN gate.
+    pub fn swiglu(cuda: &Cuda, n: usize) -> Result<Self> {
+        Self::new(cuda, "swiglu", n)
     }
 
     /// Compiles `name` out of the shared source and allocates its buffers.
@@ -103,7 +109,9 @@ impl Elementwise {
     /// exactly `n` long.
     ///
     /// `add`'s result is bit-identical to the CPU path: one `f32` addition per
-    /// element, and there is no order for the order to differ in.
+    /// element, and there is no order for the order to differ in. `swiglu`'s
+    /// is not: the device's `expf` and the host's `f32::exp` are each within
+    /// an ulp or two of the true value, but not of the same one.
     pub fn run(&self, a: &mut [f32], b: &[f32]) -> Result<()> {
         if a.len() != self.n || b.len() != self.n {
             return Err(Error::Cuda(format!(
@@ -175,7 +183,7 @@ mod tests {
         }
     }
 
-    /// The kernel against [`layers::add`] at `n`.
+    /// Both kernels against their CPU references at `n`.
     fn agrees_at(n: usize, seed: u32) {
         let a0 = values(n, seed);
         let b = values(n, seed ^ 0x9e37_79b9);
@@ -183,21 +191,30 @@ mod tests {
 
         let mut want = a0.clone();
         layers::add(&mut want, &b);
-        let mut got = a0;
+        let mut got = a0.clone();
         Elementwise::add(&cuda, n)
             .expect("compile")
             .run(&mut got, &b)
             .expect("launch");
         close("add", n, &got, &want);
+
+        let mut want = a0.clone();
+        layers::swiglu(&mut want, &b);
+        let mut got = a0;
+        Elementwise::swiglu(&cuda, n)
+            .expect("compile")
+            .run(&mut got, &b)
+            .expect("launch");
+        close("swiglu", n, &got, &want);
     }
 
     /// Needs a GPU, so it is ignored like the other device tests. Run it with
     /// `cargo test -p inference --features cuda -- --ignored`.
     #[test]
     #[ignore = "needs a CUDA device"]
-    fn matches_the_cpu_reference_at_model_widths() {
-        // Qwen3-4B's hidden size, which is the width the residual is added at,
-        // and its FFN width, where the same type will be used for the gate.
+    fn matches_the_cpu_references_at_model_widths() {
+        // Qwen3-4B's hidden size, where the residual is added, and its FFN
+        // width, where the gate runs.
         agrees_at(2560, 7);
         agrees_at(9728, 11);
     }
@@ -206,7 +223,7 @@ mod tests {
     /// of the block, and shorter than one block.
     #[test]
     #[ignore = "needs a CUDA device"]
-    fn matches_the_cpu_reference_at_awkward_lengths() {
+    fn matches_the_cpu_references_at_awkward_lengths() {
         // One element into a second block.
         agrees_at(257, 3);
         // Fewer elements than a warp.
@@ -224,5 +241,33 @@ mod tests {
         let mut a = values(1024, 1);
         let e = op.run(&mut a, &values(512, 2)).expect_err("must fail");
         assert!(matches!(e, Error::Cuda(_)), "{e:?}");
+    }
+
+    /// The two entry points are two kernels, not one looked up twice: a
+    /// `swiglu` instance must not be running an add. This is what the compile
+    /// cache's source-address key protects, from the other side.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn the_two_operations_differ() {
+        let n = 64;
+        let cuda = Cuda::new(0).expect("device 0");
+        let a0 = values(n, 1);
+        let b = values(n, 2);
+
+        let mut added = a0.clone();
+        Elementwise::add(&cuda, n)
+            .expect("compile")
+            .run(&mut added, &b)
+            .expect("launch");
+        let mut gated = a0;
+        Elementwise::swiglu(&cuda, n)
+            .expect("compile")
+            .run(&mut gated, &b)
+            .expect("launch");
+
+        assert!(
+            added.iter().zip(&gated).any(|(x, y)| (x - y).abs() > 1e-3),
+            "add and swiglu produced the same output"
+        );
     }
 }
