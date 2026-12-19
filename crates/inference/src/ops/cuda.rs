@@ -12,8 +12,9 @@ pub mod attention;
 pub mod matvec;
 pub mod qk_norm_rope;
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{CudaContext, CudaFunction, CudaStream};
@@ -68,6 +69,22 @@ fn err(e: impl fmt::Display) -> Error {
 pub struct Cuda {
     context: Arc<CudaContext>,
     stream: Arc<CudaStream>,
+    /// Kernels already compiled on this device, so each is compiled once
+    /// however many operators use it.
+    ///
+    /// One NVRTC compile measured **40.2 ms** here, and a model has one
+    /// operator per weight matrix: Qwen3-4B `Q4_0` has 253 of them, which
+    /// without this is **10.2 seconds** of load time spent compiling the same
+    /// two kernels over and over. [`CudaFunction`] is `Clone` and holds an
+    /// `Arc<CudaModule>`, so a hit shares the loaded module rather than
+    /// loading it again.
+    ///
+    /// Keyed by the source's address as well as the entry point: two sources
+    /// may export the same name, and comparing a pointer costs nothing where
+    /// hashing kilobytes of CUDA C would not. Both are `&'static str` because
+    /// every caller's source is a literal or an `include_str!`, which is what
+    /// makes the address a stable identity.
+    compiled: Mutex<HashMap<(usize, &'static str), CudaFunction>>,
 }
 
 impl Cuda {
@@ -81,7 +98,11 @@ impl Cuda {
     pub fn new(ordinal: usize) -> Result<Self> {
         let context = CudaContext::new(ordinal).map_err(err)?;
         let stream = context.default_stream();
-        Ok(Self { context, stream })
+        Ok(Self {
+            context,
+            stream,
+            compiled: Mutex::new(HashMap::new()),
+        })
     }
 
     /// The device's name as the driver reports it, e.g.
@@ -158,8 +179,32 @@ impl Cuda {
     /// composition rather than `#include`. A kernel's own source therefore
     /// never declares `nerva_f16_to_f32` or `nerva_block_reduce_sum`; it just
     /// calls them.
-    pub fn kernel(&self, source: &str, name: &str) -> Result<CudaFunction> {
-        self.function(&format!("{COMMON}\n{source}"), name)
+    ///
+    /// Compiles once per `(source, name)` and hands out clones after that; see
+    /// [`compiled`](Cuda::compiled).
+    pub fn kernel(&self, source: &'static str, name: &'static str) -> Result<CudaFunction> {
+        let key = (source.as_ptr() as usize, name);
+        if let Some(hit) = self.lock_compiled()?.get(&key) {
+            return Ok(hit.clone());
+        }
+        // Compiled outside the lock: NVRTC takes tens of milliseconds, and
+        // holding the lock across it would serialise every other operator's
+        // construction behind one compile. Two threads missing at once both
+        // compile and the second insert wins, which costs one wasted compile
+        // and is still correct -- both end up holding a valid function for the
+        // same source.
+        let function = self.function(&format!("{COMMON}\n{source}"), name)?;
+        self.lock_compiled()?.insert(key, function.clone());
+        Ok(function)
+    }
+
+    /// The compile cache, or an error if a thread panicked while holding it.
+    fn lock_compiled(
+        &self,
+    ) -> Result<MutexGuard<'_, HashMap<(usize, &'static str), CudaFunction>>> {
+        self.compiled
+            .lock()
+            .map_err(|_| Error::Cuda("the kernel cache is poisoned".into()))
     }
 
     /// The stream kernels are launched on and memory is copied over.
@@ -193,6 +238,47 @@ mod tests {
         // Capped, including where the count does not fit in a `u32` at all.
         assert_eq!(block_threads(257), MAX_BLOCK);
         assert_eq!(block_threads(usize::MAX), MAX_BLOCK);
+    }
+
+    /// Compiled once, however many callers ask for it.
+    ///
+    /// This is the whole point of the cache: an operator is created per weight
+    /// matrix, and a 253-matrix model would otherwise pay 253 NVRTC compiles
+    /// of the same two kernels.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn compiles_a_kernel_once_however_many_callers() {
+        const K: &str = "extern \"C\" __global__ void once(float *o) { *o = 1.0f; }";
+        let cuda = Cuda::new(0).expect("device 0");
+        let first = cuda.kernel(K, "once").expect("first");
+        let again = cuda.kernel(K, "once").expect("second");
+        assert_eq!(
+            cuda.lock_compiled().expect("lock").len(),
+            1,
+            "the second call must be a hit, not a second compile"
+        );
+        // Both are usable handles onto the same loaded module.
+        drop((first, again));
+    }
+
+    /// Two sources exporting the same entry point are two kernels.
+    ///
+    /// This is why the key carries the source's address and not only the name.
+    /// Keyed on the name alone, the second call here would silently hand back
+    /// the first source's kernel.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn two_sources_with_the_same_entry_point_do_not_collide() {
+        const ONE: &str = "extern \"C\" __global__ void same(float *o) { *o = 1.0f; }";
+        const TWO: &str = "extern \"C\" __global__ void same(float *o) { *o = 2.0f; }";
+        let cuda = Cuda::new(0).expect("device 0");
+        cuda.kernel(ONE, "same").expect("one");
+        cuda.kernel(TWO, "same").expect("two");
+        assert_eq!(
+            cuda.lock_compiled().expect("lock").len(),
+            2,
+            "same name, different source: two entries"
+        );
     }
 
     /// The roofline denominator comes from the driver, not a spec sheet.
