@@ -45,7 +45,7 @@ const STOP_TOKENS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
 
 /// Where the kernels run.
 #[derive(Debug, PartialEq, Clone, Copy)]
-enum Device {
+enum DeviceKind {
     Cpu,
     Cuda,
 }
@@ -61,7 +61,7 @@ struct Args {
     seed: u64,
     ctx: usize,
     threads: Option<usize>,
-    device: Device,
+    device: DeviceKind,
     route_counts: Option<String>,
     route_trace: Option<String>,
 }
@@ -80,7 +80,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         seed: 0,
         ctx: 2048,
         threads: None,
-        device: Device::Cpu,
+        device: DeviceKind::Cpu,
         route_counts: None,
         route_trace: None,
     };
@@ -96,8 +96,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--ctx" => a.ctx = value.parse().map_err(|_| bad())?,
             "--device" => {
                 a.device = match value.as_str() {
-                    "cpu" => Device::Cpu,
-                    "cuda" => Device::Cuda,
+                    "cpu" => DeviceKind::Cpu,
+                    "cuda" => DeviceKind::Cuda,
                     _ => return Err(bad()),
                 }
             }
@@ -122,30 +122,22 @@ fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
 }
 
-/// Opens the GPU, reports it on stderr, and loads the model with its LM head
-/// on it. Every other block still runs on the CPU.
+/// Opens the GPU, reports it on stderr, and loads the model onto it. Blocks
+/// whose weights the device's kernels cannot read stay on the CPU, as do the
+/// experts.
 ///
 /// The device is opened before the file is read so that an unusable one is
-/// reported at once rather than after a long load. The device itself is not
-/// kept: the uploaded weight and the kernel hold the context alive.
+/// reported at once rather than after a long load.
 #[cfg(feature = "cuda")]
 fn load_model_cuda(a: &Args) -> Result<Loaded, Box<dyn Error>> {
-    let cuda = inference::ops::cuda::Cuda::new(0)?;
-    let (major, minor) = cuda.compute_capability()?;
-    let (free, total) = cuda.memory()?;
-    const GIB: f64 = (1u64 << 30) as f64;
-    eprintln!(
-        "CUDA device 0: {} (compute {major}.{minor}), {:.1} of {:.1} GiB free",
-        cuda.name()?,
-        free as f64 / GIB,
-        total as f64 / GIB,
-    );
+    let device = inference::Device::cuda(0)?;
+    eprintln!("{}", device.describe()?);
     if a.route_counts.is_some() || a.route_trace.is_some() {
         // There is no traced-and-on-a-device loader: attaching either needs
         // the concrete architecture, and the registry does one at a time.
         return Err("--device cuda cannot be combined with the routing options".into());
     }
-    Ok((inference::load_cuda_file(&a.model, &cuda)?, None))
+    Ok((inference::load_on_file(&a.model, &device)?, None))
 }
 
 /// Without the feature there is no CUDA code in this binary at all, so the
@@ -198,7 +190,7 @@ fn run(a: &Args) -> Result<(), Box<dyn Error>> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(a.threads.unwrap_or_else(default_threads))
         .build_global()?;
-    let (model, trace) = if a.device == Device::Cuda {
+    let (model, trace) = if a.device == DeviceKind::Cuda {
         load_model_cuda(a)?
     } else {
         load_model(a)?
@@ -319,7 +311,7 @@ mod tests {
         assert_eq!((a.max_tokens, a.temperature, a.top_p), (128, 0.0, 1.0));
         assert_eq!((a.seed, a.ctx, a.prompt.as_str()), (0, 2048, "Hi"));
         assert_eq!((a.route_counts, a.route_trace), (None, None));
-        assert_eq!(a.device, Device::Cpu);
+        assert_eq!(a.device, DeviceKind::Cpu);
 
         let a = parse_args(&args(&[
             "m.gguf",
@@ -343,7 +335,7 @@ mod tests {
         .unwrap();
         assert_eq!((a.max_tokens, a.temperature, a.top_p), (5, 0.7, 0.9));
         assert_eq!((a.seed, a.ctx, a.threads), (42, 64, Some(3)));
-        assert_eq!(a.device, Device::Cuda);
+        assert_eq!(a.device, DeviceKind::Cuda);
     }
 
     #[test]

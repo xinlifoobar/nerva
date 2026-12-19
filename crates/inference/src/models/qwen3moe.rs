@@ -13,6 +13,7 @@ use crate::models::meta::{Meta, check_grouping};
 use crate::models::{Model, ModelInfo, Scratch};
 use crate::moe::MoeFfn;
 use crate::ops::cpu;
+use crate::ops::placement::Device;
 use crate::trace::RouteTrace;
 use crate::weights::ModelSource;
 
@@ -99,18 +100,6 @@ impl Qwen3Moe {
         &self.config
     }
 
-    /// Moves this model's LM head onto `cuda`, as [`crate::models::load_cuda`] does.
-    ///
-    /// Consumes and returns the model so that a device can only be attached
-    /// before it is shared, the same shape as
-    /// [`with_route_trace`](Qwen3Moe::with_route_trace). The upload and the
-    /// kernel compile happen here, not per token.
-    #[cfg(feature = "cuda")]
-    pub fn with_cuda(mut self, cuda: &crate::ops::cuda::Cuda) -> Result<Self> {
-        self.output.upload(cuda)?;
-        Ok(self)
-    }
-
     /// Records every layer's routing into `trace` as this model runs.
     ///
     /// The counts warm M4's expert cache, and the optional per-token detail
@@ -123,6 +112,10 @@ impl Qwen3Moe {
 }
 
 impl Model for Qwen3Moe {
+    fn place(&mut self, device: &Device) -> Result<()> {
+        self.output.place(device)
+    }
+
     fn from_source(src: &impl ModelSource) -> Result<Self> {
         let config = Qwen3MoeConfig::from_source(src)?;
         let c = &config;

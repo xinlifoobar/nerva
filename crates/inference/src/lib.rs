@@ -59,9 +59,11 @@ pub use error::{Error, Result};
 pub use models::lfm3::{LayerKind, Lfm3, Lfm3Config};
 pub use models::qwen3::{Qwen3, Qwen3Config};
 pub use models::qwen3moe::{Qwen3Moe, Qwen3MoeConfig};
-pub use models::{Model, ModelInfo, Scratch, load, load_file, load_traced, load_traced_file};
-#[cfg(feature = "cuda")]
-pub use models::{load_cuda, load_cuda_file};
+pub use models::{
+    Model, ModelInfo, Scratch, load, load_file, load_on, load_on_file, load_traced,
+    load_traced_file,
+};
+pub use ops::placement::Device;
 pub use sampler::Sampler;
 pub use tokenizer::Tokenizer;
 pub use trace::RouteTrace;

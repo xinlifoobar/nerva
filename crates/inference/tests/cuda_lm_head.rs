@@ -7,8 +7,7 @@
 //! `output.weight`.
 #![cfg(feature = "cuda")]
 
-use inference::ops::cuda::Cuda;
-use inference::{load_cuda_file, load_file};
+use inference::{Device, load_file, load_on_file};
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
@@ -26,8 +25,8 @@ fn logits_match_the_cpu_path() {
     let mut cache = cpu.new_cache(64);
     let want = cpu.forward(&tokens, &mut cache).expect("CPU forward");
 
-    let cuda = Cuda::new(0).expect("device 0");
-    let gpu = load_cuda_file(&path, &cuda).expect("load onto the device");
+    let device = Device::cuda(0).expect("device 0");
+    let gpu = load_on_file(&path, &device).expect("load onto the device");
     let mut cache = gpu.new_cache(64);
     let got = gpu.forward(&tokens, &mut cache).expect("GPU forward");
 
@@ -43,4 +42,30 @@ fn logits_match_the_cpu_path() {
     assert!(worst <= 1e-4, "largest difference {worst:e}");
     // The run has to have produced something for that bound to mean anything.
     assert!(want.iter().any(|v| v.abs() > 0.1), "degenerate logits");
+}
+
+/// A weight the device's kernel cannot read leaves that block on the host
+/// instead of failing the load.
+///
+/// Before `Placement`, `Matvec::new` refusing a non-`Q4_0` weight propagated
+/// out of `Model::place` and failed the whole model, so a `Q8_0` model could
+/// not be loaded with `--device cuda` at all. The logits must match the CPU
+/// path *exactly* here, not to rounding: nothing moved, so nothing reordered a
+/// sum.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn a_weight_the_kernel_cannot_read_stays_on_the_host() {
+    let path = format!("{DIR}/qwen3-tiny-q8_0.gguf");
+    let tokens = [1u32, 17, 200, 3, 99];
+
+    let cpu = load_file(&path).expect("load for the CPU");
+    let mut cache = cpu.new_cache(64);
+    let want = cpu.forward(&tokens, &mut cache).expect("CPU forward");
+
+    let device = Device::cuda(0).expect("device 0");
+    let gpu = load_on_file(&path, &device).expect("a Q8_0 head must not fail the load");
+    let mut cache = gpu.new_cache(64);
+    let got = gpu.forward(&tokens, &mut cache).expect("forward");
+
+    assert_eq!(want, got, "nothing moved to the device, so nothing changed");
 }

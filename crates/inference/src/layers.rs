@@ -8,6 +8,7 @@ use crate::cache::Cache;
 use crate::error::Result;
 use crate::load::{Matrix, blk, matrix, vector};
 use crate::ops::cpu;
+use crate::ops::placement::{Device, Placement};
 use crate::weights::ModelSource;
 
 /// `out = m · x`, checking the shapes in debug builds.
@@ -24,19 +25,30 @@ pub(crate) fn matvec(m: &Matrix, x: &[f32], out: &mut [f32]) {
 /// GPU attached this is a [`Matrix`] and a call to [`matvec`].
 pub(crate) struct Head {
     weight: Matrix,
-    /// Set by [`Head::upload`]; `None` until then, and always `None` on a
-    /// model loaded without a device.
-    #[cfg(feature = "cuda")]
-    gpu: Option<crate::ops::cuda::matvec::Matvec>,
+    /// Set by [`Head::place`]; [`Placement::Host`] until then, and on a model
+    /// loaded without a device.
+    ///
+    /// With no backend compiled in it is written and never read, which is the
+    /// truth rather than an oversight: the field exists so that `Head` is one
+    /// type in both builds.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    run: Placement<HeadOnDevice>,
 }
+
+/// What the head becomes on a CUDA device. A type alias so `Head` names one
+/// thing whether or not the feature is on; `Placement::Cuda` is the variant
+/// that disappears with it.
+#[cfg(feature = "cuda")]
+type HeadOnDevice = crate::ops::cuda::matvec::Matvec;
+#[cfg(not(feature = "cuda"))]
+type HeadOnDevice = std::convert::Infallible;
 
 impl Head {
     /// A head that runs on the CPU.
     pub(crate) fn new(weight: Matrix) -> Self {
         Self {
             weight,
-            #[cfg(feature = "cuda")]
-            gpu: None,
+            run: Placement::Host,
         }
     }
 
@@ -44,19 +56,27 @@ impl Head {
     /// later calls to [`matvec`](Head::matvec) run there.
     ///
     /// Called while the model is being built, never per token: the upload is
-    /// the whole matrix, the largest one outside the experts.
+    /// the whole matrix, the largest one outside the experts. A weight the
+    /// device's kernel cannot read leaves the head on the host rather than
+    /// failing the load; see [`Placement::place`].
     #[cfg(feature = "cuda")]
-    pub(crate) fn upload(&mut self, cuda: &crate::ops::cuda::Cuda) -> Result<()> {
+    pub(crate) fn place(&mut self, device: &Device) -> Result<()> {
         let [rows, cols] = *self.weight.shape() else {
             unreachable!("a Matrix is two-dimensional by construction")
         };
-        self.gpu = Some(crate::ops::cuda::matvec::Matvec::new(
-            cuda,
-            self.weight.dtype(),
-            self.weight.bytes(),
-            rows,
-            cols,
-        )?);
+        let (dtype, bytes) = (self.weight.dtype(), self.weight.bytes());
+        self.run.place(device, |cuda| {
+            if !HeadOnDevice::supports(dtype) {
+                return Ok(None);
+            }
+            HeadOnDevice::new(cuda, dtype, bytes, rows, cols).map(Some)
+        })
+    }
+
+    /// Without the feature there is no device to place anything on, so this
+    /// records the request and changes nothing.
+    #[cfg(not(feature = "cuda"))]
+    pub(crate) fn place(&mut self, _device: &Device) -> Result<()> {
         Ok(())
     }
 
@@ -64,7 +84,7 @@ impl Head {
     pub(crate) fn matvec(&self, x: &[f32], out: &mut [f32]) -> Result<()> {
         debug_assert_eq!(self.weight.shape(), [out.len(), x.len()]);
         #[cfg(feature = "cuda")]
-        if let Some(gpu) = &self.gpu {
+        if let Some(gpu) = self.run.on_device() {
             return gpu.matvec(x, out);
         }
         cpu::matvec(self.weight.dtype(), self.weight.bytes(), x, out);
