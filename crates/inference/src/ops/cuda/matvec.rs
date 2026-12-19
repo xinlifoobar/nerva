@@ -17,31 +17,9 @@ use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKern
 use super::{Cuda, err};
 use crate::error::{Error, Result};
 use crate::ops::cpu;
+use crate::ops::cuda::block_threads;
 use crate::ops::{Q4_0_BYTES, Q8_0_BYTES, QK};
 use crate::weights::TensorType;
-
-/// Most threads a block may be launched with, and the size the kernel
-/// declares its reduction scratch at.
-///
-/// `NERVA_MAX_BLOCK` in `kernels/common.cu` must hold the same value: the
-/// kernel sizes `__shared__ float red[NERVA_MAX_BLOCK]` from it while the
-/// launch width comes from here. The fold halves the block each round, so a
-/// launch uses a power of two no larger than this.
-const MAX_BLOCK: u32 = 256;
-
-/// Threads to give each row of `n_blocks` quantised blocks: the smallest
-/// power of two that covers them, one warp at least and [`MAX_BLOCK`] at
-/// most.
-///
-/// A thread handles one quantised block per round, so launching more threads
-/// than there are blocks leaves them with nothing to do and still pays for
-/// their rounds of the fold. With a vocabulary of 150k rows there is no
-/// shortage of blocks to keep the device busy, so a narrower block is
-/// strictly better than idle lanes.
-fn block_threads(n_blocks: usize) -> u32 {
-    let want = u32::try_from(n_blocks).unwrap_or(MAX_BLOCK);
-    want.next_power_of_two().clamp(32, MAX_BLOCK)
-}
 
 /// The kernel's own source. The device-side helpers it calls are prepended
 /// by [`Cuda::kernel`]; see `kernels/common.cu`.
@@ -144,6 +122,16 @@ impl Matvec {
         })
     }
 
+    /// Whether this kernel reads `dtype`.
+    ///
+    /// Asked before [`new`](Self::new) so a weight the kernel cannot unpack
+    /// leaves that one operator on the host instead of failing the whole
+    /// model load. `new` still refuses such a weight, so the check is a
+    /// courtesy to callers and not the safety net.
+    pub fn supports(dtype: TensorType) -> bool {
+        matches!(dtype, TensorType::Q4_0)
+    }
+
     /// `out = W · x`, with `x.len() == cols` and `out.len() == rows`.
     ///
     /// The result is not bit-identical to the CPU path: the threads of a
@@ -234,20 +222,6 @@ mod tests {
             }
         }
         w
-    }
-
-    #[test]
-    fn block_threads_covers_the_row_without_idle_lanes() {
-        // One warp is the floor even for a short row.
-        assert_eq!(block_threads(1), 32);
-        assert_eq!(block_threads(32), 32);
-        // Qwen3-0.6B's hidden size of 1024, then 2048 and 2560.
-        assert_eq!(block_threads(33), 64);
-        assert_eq!(block_threads(64), 64);
-        assert_eq!(block_threads(80), 128);
-        // Capped, so the kernel's reduction buffer is never overrun.
-        assert_eq!(block_threads(257), MAX_BLOCK);
-        assert_eq!(block_threads(usize::MAX), MAX_BLOCK);
     }
 
     /// The kernel against [`cpu::matvec`] on the same bytes, at a row length

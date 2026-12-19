@@ -40,6 +40,11 @@ cudarc = { version = "0.19", default-features = false, features = [
     "dynamic-loading",
     "cuda-12060",
 ] }
+# Benchmark harness for `inference`'s kernels. Default features bring rayon
+# (already here) and the report machinery; `html_reports` and `plotters` are
+# left out because the numbers are read from stdout and recorded in docs.
+# `cargo_bench_support` is what lets `cargo bench` drive it at all.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # HTTP server for inference-server. Only JSON and the tokio runtime are
 # needed; default features also pull in forms, query strings and tracing.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
