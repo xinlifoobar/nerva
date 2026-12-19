@@ -14,6 +14,9 @@ pub enum GenerateError {
         /// The server's context length.
         context_len: usize,
     },
+    /// The request has tools, but the model's chat template does not teach
+    /// a tool-call format this server can read.
+    ToolsUnsupported,
     /// The chat template could not render the conversation, for example
     /// because it raised an exception about the message order.
     Template(inference::Error),
@@ -22,12 +25,15 @@ pub enum GenerateError {
 }
 
 impl GenerateError {
-    /// Whether the request itself is at fault (it does not fit in the context
-    /// or the template refused it), as opposed to the engine failing. API
-    /// adapters report the first as a 4xx and the second as a 5xx.
+    /// Whether the request itself is at fault (it does not fit in the
+    /// context, asks for tools the model cannot use, or the template refused
+    /// it), as opposed to the engine failing. API adapters report the first
+    /// as a 4xx and the second as a 5xx.
     pub fn is_client_error(&self) -> bool {
         match self {
-            GenerateError::ContextTooLong { .. } | GenerateError::Template(_) => true,
+            GenerateError::ContextTooLong { .. }
+            | GenerateError::ToolsUnsupported
+            | GenerateError::Template(_) => true,
             GenerateError::Engine(_) => false,
         }
     }
@@ -45,6 +51,11 @@ impl fmt::Display for GenerateError {
                 "prompt is {prompt_tokens} tokens; with max_tokens {max_tokens} \
                  it exceeds the context length of {context_len} tokens"
             ),
+            GenerateError::ToolsUnsupported => write!(
+                f,
+                "this model's chat template has no tool-call format this server \
+                 can read, so the request cannot have tools"
+            ),
             GenerateError::Template(e) => e.fmt(f),
             GenerateError::Engine(e) => write!(f, "inference failed: {e}"),
         }
@@ -56,7 +67,7 @@ impl std::error::Error for GenerateError {
         match self {
             GenerateError::Engine(e) => Some(e),
             GenerateError::Template(e) => Some(e),
-            GenerateError::ContextTooLong { .. } => None,
+            GenerateError::ContextTooLong { .. } | GenerateError::ToolsUnsupported => None,
         }
     }
 }
