@@ -87,6 +87,64 @@ A `Backend` trait, a `Device` enum, an operator registry or capability table, `b
 one of them starts to look necessary, the thing to check first is whether the trigger for
 a stage above has actually fired.
 
+## Where the Rust-side seam goes
+
+The stages above are about kernels. The matching question on the Rust side — can the CPU
+and CUDA paths sit behind one trait? — has a shorter answer: yes, but not at the device,
+and what decides it is an asymmetry in the signatures rather than anybody's taste.
+
+`ops::cpu` is stateless free functions over host slices:
+
+```rust
+pub fn matvec(dtype: TensorType, w: &[u8], x: &[f32], out: &mut [f32])
+```
+
+The weight is an argument. A `Backend` trait would keep it one, and a CUDA implementation
+of that signature would have to copy `w` to the device on every call — undoing the one
+thing M3.2 is. `LmHead::new` uploads the weight, compiles the kernel and allocates both
+staging buffers, so that a token costs a quantise, a small copy and a launch.
+
+A `Tensor` is a cheap shared handle (`Arc<dyn AsRef<[u8]>>`, cloned without copying), so
+either side *could* hold its weight in `self`. The asymmetry is that only the GPU has a
+per-weight setup step whose result is worth keeping. That leaves a `Backend` trait with no
+good signature: pass the weight per call and the GPU redoes the setup every token; hold it
+in `self` and the thing is no longer a backend trait at all, but the per-operator type
+this crate already has. The difference is the execution model, not the API — host memory
+is already addressable, device memory has to be put somewhere and kept there.
+
+The arity differs too. `ops::cpu::matvecs` takes a slice of matrices because the MoE
+expert loop fuses them into one rayon pass; the GPU form of that is one launch with a grid
+dimension over experts, not a loop around a one-matrix call.
+
+So the unit of abstraction is an operator that owns its weights and knows where it runs,
+not a device. `layers::Head` is already that one: the three `models/` call sites write
+`self.output.matvec(&s.xn, logits)?` and cannot tell where it ran. It is simply not
+spelled as a trait, because there is one of it.
+
+**What the trait will be, when it arrives.** Not `Backend::matvec`. The body that repeats
+once `Attention` and `Router` exist is `upload` — build the device counterpart, store it
+in an `Option`, leave the CPU weights untouched — so the seam is a trait whose required
+method builds the device side and whose provided method is that body: the `Map1` shape
+from the table above, applied to offload rather than to dtype. The `#[cfg(feature =
+"cuda")]` attributes collapse with it; `Head` alone carries four.
+
+**A closed set of backends wants an enum, not `dyn`.** If dispatch ever does move to the
+op layer, every backend here is named in this crate's own `Cargo.toml`, so a match beats a
+vtable. ggml's `ggml_backend_i` is a function-pointer table because llama.cpp loads
+backends dynamically, and candle pays per-op dynamic dispatch for the same generality;
+neither constraint applies here.
+
+**One kernel per operation, not per caller.** `lm_head_q4_0`'s body mentions no LM head:
+it is a generic `Q4_0` mat-vec whose only per-caller inputs, `rows` and `n_blocks`, are
+launch parameters. The attention projections M3.3 needs are the same arithmetic at other
+shapes, so they get the same kernel, renamed `matvec_q4_0` — the CPU side already works
+this way, with `matvec` a one-matrix call into `matvecs`. What does earn a second kernel is
+a change of instantiation axis, as in vLLM's rule above: another dtype family, or prefill's
+mat-*mat*, which is a different parallel shape rather than a loop around this one.
+
+**Trigger:** the third `upload` body. Two is not enough — at two implementations a trait
+only moves the duplication, the same rule Stage 2 applies to kernels.
+
 ## Rules that hold at every stage
 
 **Kernels compile at run time from `.cu` files embedded with `include_str!`.** NVRTC
@@ -103,6 +161,20 @@ being self-contained. So `Cuda::kernel` prepends `kernels/common.cu` to each ker
 source. A consequence worth knowing when reading an NVRTC error: its line numbers are for
 the composed string, so a low line number is in `common.cu` and a high one is in the
 kernel.
+
+Composition costs an editor its jump to a helper's definition, so a kernel still writes
+the `#include` behind a guard that `common.cu` itself defines:
+
+```c
+#ifndef NERVA_COMMON_CU
+#include "common.cu"
+#endif
+```
+
+NVRTC never takes it — by then the prepended copy has defined `NERVA_COMMON_CU` — while an
+editor, `clangd` or `nvcc -ptx` pointed at the file alone follows it and resolves the
+helpers. Because the guard is defined by the very file the include names, the two paths
+cannot both fire.
 
 **The quantised block layout belongs to neither backend.** `QK`, `Q8_0_BYTES` and
 `Q4_0_BYTES` live in `ops/mod.rs`, because both backends decode the same GGUF bytes.

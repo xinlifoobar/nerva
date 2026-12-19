@@ -5,6 +5,11 @@
 // `#include` to reach this file with. `Cuda::kernel` prepends it to each
 // kernel's own source instead. Keep it free of `__global__` entry points: it
 // is compiled into every module.
+//
+// The guard below is what lets a kernel still write `#include "common.cu"` for
+// an editor's benefit: the prepended copy defines it, so the include compiles
+// to nothing under NVRTC. See lm_head.cu.
+#define NERVA_COMMON_CU 1
 
 // Threads a kernel may be launched with at most. The reduction scratch below
 // is indexed by `threadIdx.x`, so a caller sizes its `__shared__` array at

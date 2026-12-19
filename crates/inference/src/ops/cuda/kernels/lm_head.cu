@@ -9,6 +9,13 @@
 // common.cu, which `Cuda::kernel` prepends. The 18 and 34 below are
 // `ops::Q4_0_BYTES` and `ops::Q8_0_BYTES`.
 
+// Prepending is not an `#include`, so an editor opening this file alone would
+// see those three as undefined and offer no jump to them. This include gives it
+// one. NVRTC never takes it: the prepended copy has already defined the guard.
+#ifndef NERVA_COMMON_CU
+#include "common.cu"
+#endif
+
 extern "C" __global__ void lm_head_q4_0(
     const unsigned char* __restrict__ w,
     const unsigned char* __restrict__ xq,
