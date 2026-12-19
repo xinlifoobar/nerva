@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::Result;
-use crate::layers::{self, Attn, AttnConfig, add, matvec};
+use crate::layers::{self, Attn, AttnConfig, Head, add};
 use crate::load::{self, Matrix};
 use crate::models::meta::{Meta, check_grouping};
 use crate::models::{Model, ModelInfo, Scratch};
@@ -88,7 +88,7 @@ pub struct Qwen3Moe {
     embd: Matrix,
     layers: Vec<Layer>,
     output_norm: Vec<f32>,
-    output: Matrix,
+    output: Head,
     /// Where to record what each layer routed, if anybody asked.
     trace: Option<Arc<RouteTrace>>,
 }
@@ -97,6 +97,18 @@ impl Qwen3Moe {
     /// The model's hyperparameters.
     pub fn config(&self) -> &Qwen3MoeConfig {
         &self.config
+    }
+
+    /// Moves this model's LM head onto `cuda`, as [`crate::models::load_cuda`] does.
+    ///
+    /// Consumes and returns the model so that a device can only be attached
+    /// before it is shared, the same shape as
+    /// [`with_route_trace`](Qwen3Moe::with_route_trace). The upload and the
+    /// kernel compile happen here, not per token.
+    #[cfg(feature = "cuda")]
+    pub fn with_cuda(mut self, cuda: &crate::ops::cuda::Cuda) -> Result<Self> {
+        self.output.upload(cuda)?;
+        Ok(self)
     }
 
     /// Records every layer's routing into `trace` as this model runs.
@@ -156,7 +168,7 @@ impl Model for Qwen3Moe {
             embd,
             layers,
             output_norm,
-            output,
+            output: Head::new(output),
             trace: None,
         })
     }
@@ -189,7 +201,13 @@ impl Model for Qwen3Moe {
         )
     }
 
-    fn step(&self, token: u32, cache: &mut Cache, s: &mut Scratch, logits: &mut [f32]) {
+    fn step(
+        &self,
+        token: u32,
+        cache: &mut Cache,
+        s: &mut Scratch,
+        logits: &mut [f32],
+    ) -> Result<()> {
         let c = &self.config;
         let pos = cache.len();
         let eps = c.rms_norm_eps;
@@ -217,7 +235,8 @@ impl Model for Qwen3Moe {
         }
 
         cpu::rms_norm(&s.x, &self.output_norm, eps, &mut s.xn);
-        matvec(&self.output, &s.xn, logits);
+        self.output.matvec(&s.xn, logits)?;
         cache.advance(1);
+        Ok(())
     }
 }
