@@ -32,12 +32,39 @@ const KERNEL: &str = include_str!("kernels/matvec.cu");
 /// Uncontended in the single-sequence case, and a lock costs nothing beside
 /// a kernel.
 struct Io {
-    /// The activation quantised to `Q8_0`, host side.
+    /// The activation quantised to `Q8_0` in GGUF's packed layout, host side.
+    /// Split into the two buffers below before it is uploaded.
     xq: Vec<u8>,
-    /// The same bytes on the device.
-    xq_dev: CudaSlice<u8>,
+    /// One f16 scale per block, host side.
+    x_scale: Vec<u16>,
+    /// 32 `i8` quants per block as 8 words, host side. Apart from the scales
+    /// so the device can load them as aligned words; see the kernel.
+    x_quant: Vec<u32>,
+    /// The scales on the device.
+    xs_dev: CudaSlice<u16>,
+    /// The quants on the device.
+    xq_dev: CudaSlice<u32>,
     /// The logits the kernel writes.
     out: CudaSlice<f32>,
+}
+
+/// Splits GGUF's packed blocks into a scale array and a quant array.
+///
+/// `stride` is the packed block size and the scale is its first two bytes, so
+/// this covers `Q4_0` (18 = 2 + 16) and `Q8_0` (34 = 2 + 32) both. The quants
+/// come out as `u32` because that is what the kernel loads them as; the bytes
+/// keep their order, which is what makes the kernel's nibble masks correct.
+fn split_blocks(packed: &[u8], stride: usize) -> (Vec<u16>, Vec<u32>) {
+    let blocks = packed.len() / stride;
+    let mut scales = Vec::with_capacity(blocks);
+    let mut quants = Vec::with_capacity(blocks * (stride - 2) / 4);
+    for block in packed.chunks_exact(stride) {
+        scales.push(u16::from_le_bytes([block[0], block[1]]));
+        for word in block[2..].as_chunks::<4>().0 {
+            quants.push(u32::from_le_bytes(*word));
+        }
+    }
+    (scales, quants)
 }
 
 /// A `Q4_0` matrix held in device memory, with its kernel.
@@ -47,9 +74,12 @@ struct Io {
 pub struct Matvec {
     stream: std::sync::Arc<CudaStream>,
     kernel: CudaFunction,
-    /// The whole matrix, row-major `Q4_0` bytes. Read-only, so it is not
-    /// behind the lock.
-    weight: CudaSlice<u8>,
+    /// One f16 scale per block of the matrix, `rows * n_blocks` of them.
+    /// Read-only, so it is not behind the lock.
+    w_scale: CudaSlice<u16>,
+    /// The matrix's nibble pairs, four `u32` per block. Apart from the scales
+    /// so that every device load is aligned; see the kernel.
+    w_quant: CudaSlice<u32>,
     rows: usize,
     cols: usize,
     n_blocks: usize,
@@ -102,18 +132,25 @@ impl Matvec {
 
         let stream = cuda.stream().clone();
         let kernel = cuda.kernel(KERNEL, "matvec_q4_0")?;
-        let weight = stream.clone_htod(&w[..need]).map_err(err)?;
+        // Split once, here, because this is load time: the kernel then never
+        // issues an unaligned load, which measured worth more than everything
+        // else in it put together.
+        let (w_scale, w_quant) = split_blocks(&w[..need], Q4_0_BYTES);
+        let w_scale = stream.clone_htod(&w_scale).map_err(err)?;
+        let w_quant = stream.clone_htod(&w_quant).map_err(err)?;
         let io = Io {
             xq: vec![0; n_blocks * Q8_0_BYTES],
-            xq_dev: stream
-                .alloc_zeros::<u8>(n_blocks * Q8_0_BYTES)
-                .map_err(err)?,
+            x_scale: vec![0; n_blocks],
+            x_quant: vec![0; n_blocks * QK / 4],
+            xs_dev: stream.alloc_zeros::<u16>(n_blocks).map_err(err)?,
+            xq_dev: stream.alloc_zeros::<u32>(n_blocks * QK / 4).map_err(err)?,
             out: stream.alloc_zeros::<f32>(rows).map_err(err)?,
         };
         Ok(Self {
             stream,
             kernel,
-            weight,
+            w_scale,
+            w_quant,
             rows,
             cols,
             n_blocks,
@@ -156,8 +193,18 @@ impl Matvec {
         let io = &mut *io;
 
         cpu::quantize_q8_0(x, &mut io.xq);
+        // The split happens here rather than inside `quantize_q8_0`, whose
+        // packed layout the CPU path reads: two thousand bytes of shuffling
+        // per token, against the megabytes the kernel then reads without a
+        // single unaligned access.
+        let (scales, quants) = split_blocks(&io.xq, Q8_0_BYTES);
+        io.x_scale.copy_from_slice(&scales);
+        io.x_quant.copy_from_slice(&quants);
         self.stream
-            .memcpy_htod(&io.xq, &mut io.xq_dev)
+            .memcpy_htod(&io.x_scale, &mut io.xs_dev)
+            .map_err(err)?;
+        self.stream
+            .memcpy_htod(&io.x_quant, &mut io.xq_dev)
             .map_err(err)?;
 
         let n_blocks = i32::try_from(self.n_blocks)
@@ -174,16 +221,20 @@ impl Matvec {
         };
         let mut launch = self.stream.launch_builder(&self.kernel);
         launch
-            .arg(&self.weight)
+            .arg(&self.w_scale)
+            .arg(&self.w_quant)
+            .arg(&io.xs_dev)
             .arg(&io.xq_dev)
             .arg(&mut io.out)
             .arg(&n_blocks);
-        // SAFETY: the kernel takes exactly these four parameters, in this
-        // order and with these types. `weight` holds `rows * n_blocks`
-        // Q4_0 blocks and `xq_dev` holds `n_blocks` Q8_0 ones, which is what
-        // the indexing reads; `out` holds one float per block of the grid,
-        // which is what it writes. `block_threads` gives a power of two no
-        // larger than the size the kernel's reduction buffer is declared at.
+        // SAFETY: the kernel takes exactly these six parameters, in this order
+        // and with these types. `w_scale` holds one `u16` per block of
+        // `rows * n_blocks` and `w_quant` four `u32` each, which is what the
+        // kernel indexes with `row * n_blocks + b`; `xs_dev` and `xq_dev` hold
+        // `n_blocks` of one `u16` and eight `u32` each, indexed by `b` alone.
+        // `out` holds one float per block of the grid, which is what it
+        // writes. `block_threads` gives a power of two no larger than the size
+        // the kernel's reduction buffer is declared at.
         #[allow(unsafe_code)]
         unsafe {
             launch.launch(cfg).map_err(err)?;
@@ -283,5 +334,372 @@ mod tests {
             .matvec(&values(cols + QK, 1), &mut out)
             .expect_err("must fail");
         assert!(matches!(e, Error::Cuda(_)), "{e:?}");
+    }
+
+    /// SCRATCH: where the 50% of the memory roof goes.
+    ///
+    /// Three kernels over the same weight with the same decomposition, so the
+    /// bytes fetched are identical and only the work per byte differs.
+    #[test]
+    #[ignore = "scratch probe, needs a CUDA device"]
+    fn probe_where_the_bandwidth_goes() {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+
+        const ROWS: usize = 151_936;
+        const COLS: usize = 2048;
+        let n_blocks = COLS / QK;
+        let bytes = ROWS * n_blocks * Q4_0_BYTES;
+
+        let cuda = Cuda::new(0).expect("device 0");
+        let stream = cuda.stream().clone();
+        let w = weight(ROWS, COLS, 7);
+        let xq = vec![0u8; n_blocks * Q8_0_BYTES];
+        // Split layout: scales apart from quants, so every quant load is
+        // four-byte aligned. 16 nibble bytes per weight block and 32 quants
+        // per activation block are both multiples of four, which 18 and 34
+        // are not.
+        let blocks = ROWS * n_blocks;
+        let mut w_scale = vec![0u8; blocks * 2];
+        let mut w_quant = vec![0u8; blocks * 16];
+        for i in 0..blocks {
+            w_scale[i * 2..i * 2 + 2].copy_from_slice(&w[i * 18..i * 18 + 2]);
+            w_quant[i * 16..i * 16 + 16].copy_from_slice(&w[i * 18 + 2..i * 18 + 18]);
+        }
+        let mut x_scale = vec![0u8; n_blocks * 2];
+        let mut x_quant = vec![0u8; n_blocks * 32];
+        for i in 0..n_blocks {
+            x_scale[i * 2..i * 2 + 2].copy_from_slice(&xq[i * 34..i * 34 + 2]);
+            x_quant[i * 32..i * 32 + 32].copy_from_slice(&xq[i * 34 + 2..i * 34 + 34]);
+        }
+        let ws_dev = stream.clone_htod(&w_scale).expect("ws");
+        let wq_dev = stream.clone_htod(&w_quant).expect("wq");
+        let xs_dev = stream.clone_htod(&x_scale).expect("xs");
+        let xqs_dev = stream.clone_htod(&x_quant).expect("xq split");
+        let w_dev = stream.clone_htod(&w).expect("upload w");
+        let x_dev = stream.clone_htod(&xq).expect("upload x");
+        let mut out = stream.alloc_zeros::<f32>(ROWS).expect("out");
+
+        // Same loop, same strides, but only one byte of arithmetic per byte
+        // read: this is what the access pattern alone costs.
+        let fetch = r#"
+extern "C" __global__ void probe_fetch(
+    const unsigned char* __restrict__ w, const unsigned char* __restrict__ xq,
+    float* __restrict__ out, const int n_blocks)
+{
+    const unsigned char* wr = w + (size_t)blockIdx.x * (size_t)n_blocks * 18;
+    int acc = 0;
+    for (int b = threadIdx.x; b < n_blocks; b += blockDim.x) {
+        const unsigned char* wb = wr + (size_t)b * 18;
+        for (int i = 0; i < 18; ++i) { acc += wb[i]; }
+    }
+    __shared__ float red[NERVA_MAX_BLOCK];
+    const float total = nerva_block_reduce_sum((float)acc, red);
+    if (threadIdx.x == 0) { out[blockIdx.x] = total; }
+}
+"#;
+        // The same bytes read as four-byte words instead of one at a time.
+        // 18 is not a multiple of 4, so a thread takes a whole group of two
+        // blocks (36 bytes = 9 words) to stay aligned.
+        let vector = r#"
+extern "C" __global__ void probe_fetch_vec4(
+    const unsigned char* __restrict__ w, const unsigned char* __restrict__ xq,
+    float* __restrict__ out, const int n_blocks)
+{
+    const unsigned int* wr =
+        (const unsigned int*)(w + (size_t)blockIdx.x * (size_t)n_blocks * 18);
+    const int words = (n_blocks * 18) / 4;
+    unsigned int acc = 0;
+    for (int i = threadIdx.x; i < words; i += blockDim.x) { acc += wr[i]; }
+    __shared__ float red[NERVA_MAX_BLOCK];
+    const float total = nerva_block_reduce_sum((float)(acc & 0xff), red);
+    if (threadIdx.x == 0) { out[blockIdx.x] = total; }
+}
+"#;
+
+        let block = block_threads(n_blocks);
+        let cfg = LaunchConfig {
+            grid_dim: (ROWS as u32, 1, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let nb = n_blocks as i32;
+        let mut time = |name: &str, src: &str, fname: &str| {
+            let f = cuda.kernel(src, fname).expect("compile");
+            let runs = 20;
+            // One warm launch, then a timed batch with a single sync.
+            for _ in 0..3 {
+                let mut l = stream.launch_builder(&f);
+                l.arg(&w_dev).arg(&x_dev).arg(&mut out).arg(&nb);
+                #[allow(unsafe_code)]
+                unsafe {
+                    l.launch(cfg).expect("launch");
+                }
+            }
+            stream.synchronize().expect("sync");
+            let t0 = std::time::Instant::now();
+            for _ in 0..runs {
+                let mut l = stream.launch_builder(&f);
+                l.arg(&w_dev).arg(&x_dev).arg(&mut out).arg(&nb);
+                #[allow(unsafe_code)]
+                unsafe {
+                    l.launch(cfg).expect("launch");
+                }
+            }
+            stream.synchronize().expect("sync");
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(runs);
+            let gbs = bytes as f64 / (ms * 1e-3) / 1e9;
+            eprintln!(
+                "{name:<22} {ms:7.3} ms  {gbs:6.1} GB/s  {:4.0}% of roof",
+                gbs / 192.0 * 100.0
+            );
+        };
+
+        // The same arithmetic with packed integer dot products. Four elements
+        // per `__dp4a` instead of one multiply-add each, and the nibbles come
+        // out a word at a time rather than a byte at a time.
+        //
+        // The bias cannot be folded per lane: subtracting `0x08080808` from
+        // four packed nibbles borrows across byte boundaries whenever a nibble
+        // is under 8. So this accumulates `sum(q*x)` and `sum(x)` separately
+        // and applies `sum((q-8)*x) = sum(q*x) - 8*sum(x)` once per block,
+        // which is ggml's trick and the reason its activation format carries a
+        // precomputed sum.
+        let dp4a = r#"
+__device__ __forceinline__ unsigned int pack4(const unsigned char* p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8)
+         | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+extern "C" __global__ void probe_dp4a(
+    const unsigned char* __restrict__ w, const unsigned char* __restrict__ xq,
+    float* __restrict__ out, const int n_blocks)
+{
+    const unsigned char* wr = w + (size_t)blockIdx.x * (size_t)n_blocks * 18;
+    float sum = 0.0f;
+    for (int b = threadIdx.x; b < n_blocks; b += blockDim.x) {
+        const unsigned char* wb = wr + (size_t)b * 18;
+        const unsigned char* xb = xq + (size_t)b * 34;
+        float dw = nerva_f16_to_f32((unsigned short)wb[0] | ((unsigned short)wb[1] << 8));
+        float dx = nerva_f16_to_f32((unsigned short)xb[0] | ((unsigned short)xb[1] << 8));
+        int qx = 0;
+        int sx = 0;
+        for (int i = 0; i < 16; i += 4) {
+            const unsigned int w4 = pack4(wb + 2 + i);
+            const unsigned int xl = pack4(xb + 2 + i);
+            const unsigned int xh = pack4(xb + 2 + 16 + i);
+            qx = __dp4a((int)(w4 & 0x0f0f0f0fu), (int)xl, qx);
+            qx = __dp4a((int)((w4 >> 4) & 0x0f0f0f0fu), (int)xh, qx);
+            sx = __dp4a((int)0x01010101, (int)xl, sx);
+            sx = __dp4a((int)0x01010101, (int)xh, sx);
+        }
+        sum += (float)(qx - 8 * sx) * dw * dx;
+    }
+    __shared__ float red[NERVA_MAX_BLOCK];
+    const float total = nerva_block_reduce_sum(sum, red);
+    if (threadIdx.x == 0) { out[blockIdx.x] = total; }
+}
+"#;
+
+        // probe_fetch plus the activation's 34 bytes per block, read one at a
+        // time exactly as the real kernel does, with the arithmetic still
+        // trivial. If the cost is the load count rather than the maths, this
+        // lands near the real kernel and not near probe_fetch.
+        let fetch_wx = r#"
+extern "C" __global__ void probe_fetch_wx(
+    const unsigned char* __restrict__ w, const unsigned char* __restrict__ xq,
+    float* __restrict__ out, const int n_blocks)
+{
+    const unsigned char* wr = w + (size_t)blockIdx.x * (size_t)n_blocks * 18;
+    int acc = 0;
+    for (int b = threadIdx.x; b < n_blocks; b += blockDim.x) {
+        const unsigned char* wb = wr + (size_t)b * 18;
+        const unsigned char* xb = xq + (size_t)b * 34;
+        for (int i = 0; i < 18; ++i) { acc += wb[i]; }
+        for (int i = 0; i < 34; ++i) { acc += xb[i]; }
+    }
+    __shared__ float red[NERVA_MAX_BLOCK];
+    const float total = nerva_block_reduce_sum((float)acc, red);
+    if (threadIdx.x == 0) { out[blockIdx.x] = total; }
+}
+"#;
+
+        // The middle step: split arrays and dp4a, but loaded a word at a
+        // time. Kept because the gap between it and the shipped kernel is what
+        // says the load width matters on its own, separately from the split.
+        let split = r#"
+extern "C" __global__ void probe_split(
+    const unsigned short* __restrict__ ws, const unsigned int* __restrict__ wq,
+    const unsigned short* __restrict__ xs, const unsigned int* __restrict__ xq,
+    float* __restrict__ out, const int n_blocks)
+{
+    const int row = blockIdx.x;
+    float sum = 0.0f;
+    for (int b = threadIdx.x; b < n_blocks; b += blockDim.x) {
+        const int wb = row * n_blocks + b;
+        const float dw = nerva_f16_to_f32(ws[wb]);
+        const float dx = nerva_f16_to_f32(xs[b]);
+        const unsigned int* w4 = wq + (size_t)wb * 4;   // 16 bytes = 4 words
+        const unsigned int* x4 = xq + (size_t)b * 8;    // 32 bytes = 8 words
+        int qx = 0;
+        int sx = 0;
+        for (int j = 0; j < 4; ++j) {
+            const unsigned int wj = w4[j];
+            const unsigned int xl = x4[j];
+            const unsigned int xh = x4[j + 4];
+            qx = __dp4a((int)(wj & 0x0f0f0f0fu), (int)xl, qx);
+            qx = __dp4a((int)((wj >> 4) & 0x0f0f0f0fu), (int)xh, qx);
+            sx = __dp4a((int)0x01010101, (int)xl, sx);
+            sx = __dp4a((int)0x01010101, (int)xh, sx);
+        }
+        sum += (float)(qx - 8 * sx) * dw * dx;
+    }
+    __shared__ float red[NERVA_MAX_BLOCK];
+    const float total = nerva_block_reduce_sum(sum, red);
+    if (threadIdx.x == 0) { out[row] = total; }
+}
+"#;
+        {
+            let mut out = stream.alloc_zeros::<f32>(ROWS).expect("split out");
+            let f = cuda.kernel(split, "probe_split").expect("compile split");
+            let runs = 20;
+            macro_rules! go {
+                () => {{
+                    let mut l = stream.launch_builder(&f);
+                    l.arg(&ws_dev)
+                        .arg(&wq_dev)
+                        .arg(&xs_dev)
+                        .arg(&xqs_dev)
+                        .arg(&mut out)
+                        .arg(&nb);
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        l.launch(cfg).expect("launch");
+                    }
+                }};
+            }
+            for _ in 0..3 {
+                go!();
+            }
+            stream.synchronize().expect("sync");
+            let t0 = std::time::Instant::now();
+            for _ in 0..runs {
+                go!();
+            }
+            stream.synchronize().expect("sync");
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(runs);
+            let gbs = bytes as f64 / (ms * 1e-3) / 1e9;
+            eprintln!(
+                "{:<22} {ms:7.3} ms  {gbs:6.1} GB/s  {:4.0}% of roof",
+                "probe_split_u32",
+                gbs / 192.0 * 100.0
+            );
+        }
+
+        // What ships: the same arithmetic with 128-bit loads. A weight
+        // block's nibbles are 16 bytes and an activation block's quants are
+        // 32, and both arrays start on a 256-byte boundary, so the offsets are
+        // 16- and 32-byte aligned and `uint4` is legal without any padding.
+        // This is a copy of `kernels/matvec.cu` rather than a reference to it,
+        // so the probe keeps working when that file changes again; the
+        // differential test is what pins the shipped one down.
+        let wide = r#"
+extern "C" __global__ void probe_uint4(
+    const unsigned short* __restrict__ ws, const uint4* __restrict__ wq,
+    const unsigned short* __restrict__ xs, const uint4* __restrict__ xq,
+    float* __restrict__ out, const int n_blocks)
+{
+    const int row = blockIdx.x;
+    float sum = 0.0f;
+    for (int b = threadIdx.x; b < n_blocks; b += blockDim.x) {
+        const int wb = row * n_blocks + b;
+        const float dw = nerva_f16_to_f32(ws[wb]);
+        const float dx = nerva_f16_to_f32(xs[b]);
+        const uint4 w  = wq[wb];
+        const uint4 xl = xq[b * 2];
+        const uint4 xh = xq[b * 2 + 1];
+        int qx = 0;
+        int sx = 0;
+#define NERVA_LANE(L)                                                        \
+        qx = __dp4a((int)(w.L & 0x0f0f0f0fu), (int)xl.L, qx);                \
+        qx = __dp4a((int)((w.L >> 4) & 0x0f0f0f0fu), (int)xh.L, qx);         \
+        sx = __dp4a((int)0x01010101, (int)xl.L, sx);                         \
+        sx = __dp4a((int)0x01010101, (int)xh.L, sx);
+        NERVA_LANE(x) NERVA_LANE(y) NERVA_LANE(z) NERVA_LANE(w)
+#undef NERVA_LANE
+        sum += (float)(qx - 8 * sx) * dw * dx;
+    }
+    __shared__ float red[NERVA_MAX_BLOCK];
+    const float total = nerva_block_reduce_sum(sum, red);
+    if (threadIdx.x == 0) { out[row] = total; }
+}
+"#;
+        {
+            let mut out = stream.alloc_zeros::<f32>(ROWS).expect("wide out");
+            let f = cuda.kernel(wide, "probe_uint4").expect("compile uint4");
+            macro_rules! go {
+                () => {{
+                    let mut l = stream.launch_builder(&f);
+                    l.arg(&ws_dev)
+                        .arg(&wq_dev)
+                        .arg(&xs_dev)
+                        .arg(&xqs_dev)
+                        .arg(&mut out)
+                        .arg(&nb);
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        l.launch(cfg).expect("launch");
+                    }
+                }};
+            }
+            for _ in 0..3 {
+                go!();
+            }
+            stream.synchronize().expect("sync");
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 {
+                go!();
+            }
+            stream.synchronize().expect("sync");
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / 20.0;
+            let gbs = bytes as f64 / (ms * 1e-3) / 1e9;
+            eprintln!(
+                "{:<22} {ms:7.3} ms  {gbs:6.1} GB/s  {:4.0}% of roof",
+                "matvec_q4_0 (shipped)",
+                gbs / 192.0 * 100.0
+            );
+        }
+
+        time("probe_fetch (bytes)", fetch, "probe_fetch");
+        time("probe_fetch_w+x", fetch_wx, "probe_fetch_wx");
+        // What the shipped kernel replaced: the same arithmetic reading GGUF's
+        // packed blocks a byte at a time. Kept so the comparison stays
+        // reproducible rather than living only in a commit message.
+        let packed = r#"
+extern "C" __global__ void probe_packed(
+    const unsigned char* __restrict__ w, const unsigned char* __restrict__ xq,
+    float* __restrict__ out, const int n_blocks)
+{
+    const unsigned char* wr = w + (size_t)blockIdx.x * (size_t)n_blocks * 18;
+    float sum = 0.0f;
+    for (int b = threadIdx.x; b < n_blocks; b += blockDim.x) {
+        const unsigned char* wb = wr + (size_t)b * 18;
+        const unsigned char* xb = xq + (size_t)b * 34;
+        float dw = nerva_f16_to_f32((unsigned short)wb[0] | ((unsigned short)wb[1] << 8));
+        float dx = nerva_f16_to_f32((unsigned short)xb[0] | ((unsigned short)xb[1] << 8));
+        int acc = 0;
+        for (int i = 0; i < 16; ++i) {
+            int q = (int)wb[2 + i];
+            acc += ((q & 0x0f) - 8) * (int)(signed char)xb[2 + i];
+            acc += ((q >> 4) - 8) * (int)(signed char)xb[2 + 16 + i];
+        }
+        sum += (float)acc * dw * dx;
+    }
+    __shared__ float red[NERVA_MAX_BLOCK];
+    const float total = nerva_block_reduce_sum(sum, red);
+    if (threadIdx.x == 0) { out[blockIdx.x] = total; }
+}
+"#;
+        time("probe_packed (was shipped)", packed, "probe_packed");
+        time("probe_dp4a", dp4a, "probe_dp4a");
+        time("probe_fetch_vec4", vector, "probe_fetch_vec4");
     }
 }
