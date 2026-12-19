@@ -1,6 +1,6 @@
 //! The GPU LM head against the CPU one, on a real model file.
 //!
-//! The unit tests in `ops::cuda::lm_head` pin the kernel down against
+//! The unit tests in `ops::cuda::matvec` pin the kernel down against
 //! `ops::cpu::matvec` on synthetic bytes. This checks the other half: that a
 //! model loaded onto a device produces the same logits as the same file
 //! loaded without one, through the whole forward pass and the real

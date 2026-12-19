@@ -10,18 +10,12 @@ mod simd;
 use half::{bf16, f16};
 use rayon::prelude::*;
 
+use super::{Q4_0_BYTES, Q8_0_BYTES, QK};
 use crate::weights::TensorType;
 
 /// Rows of a [`matvec`] per rayon task: enough work per task to hide the
 /// scheduling cost, small enough to balance across cores.
 const ROWS_PER_TASK: usize = 16;
-
-/// Elements per quantised block, for both `Q8_0` and `Q4_0`.
-const QK: usize = 32;
-/// Bytes per `Q8_0` block: f16 scale and 32 `i8`s.
-const Q8_0_BYTES: usize = 34;
-/// Bytes per `Q4_0` block: f16 scale and 16 bytes of nibble pairs.
-const Q4_0_BYTES: usize = 18;
 
 /// Decodes `out.len()` little-endian elements of type `dtype` from `src` into
 /// `f32`, dequantising block types.
@@ -327,6 +321,7 @@ pub fn silu(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::testing::values;
 
     fn close(a: &[f32], b: &[f32], tol: f32) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
@@ -412,17 +407,6 @@ mod tests {
         assert_eq!(q[2..6], [127, (-64i8) as u8, 1, 0]);
         assert!(q[6..34].iter().all(|&b| b == 0));
         assert!(q[34..].iter().all(|&b| b == 0));
-    }
-
-    /// Deterministic pseudo-random values in `[-1, 1)`.
-    fn values(n: usize, seed: u32) -> Vec<f32> {
-        let mut s = seed;
-        (0..n)
-            .map(|_| {
-                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (s >> 8) as f32 / (1 << 23) as f32 - 1.0
-            })
-            .collect()
     }
 
     #[test]
