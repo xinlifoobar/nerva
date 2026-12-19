@@ -43,6 +43,10 @@ struct Io {
     scores: CudaSlice<f32>,
     /// The attention output, every head.
     out: CudaSlice<f32>,
+    /// Positions of `keys` and `values` that [`Attention::append`] has
+    /// written, so a caller cannot attend over a cache the device does not
+    /// hold. Cleared by [`Attention::reset`].
+    filled: usize,
 }
 
 /// Attention for one shape of head, with its kernel and device buffers.
@@ -121,6 +125,7 @@ impl Attention {
                 .alloc_zeros::<f32>(n_heads * max_positions)
                 .map_err(err)?,
             out: stream.alloc_zeros::<f32>(n_heads * head_dim).map_err(err)?,
+            filled: 0,
         };
         Ok(Self {
             stream,
@@ -134,6 +139,102 @@ impl Attention {
         })
     }
 
+    /// Writes one position's keys and values into the device-resident cache,
+    /// then attends over positions `0..=pos`.
+    ///
+    /// This is the form a decode step wants, and the reason the kernel exists.
+    /// [`attention`](Self::attention) re-uploads the whole cache on every
+    /// call, which at 4096 positions is 16.8 MB over PCIe and about 1.7 ms of
+    /// a measured 4.0 ms — so that path loses to the CPU however the kernel is
+    /// written. Here only the new position crosses the bus, `n_kv_heads *
+    /// head_dim * 4` bytes of it, and everything earlier is already in VRAM.
+    ///
+    /// `k` and `v` hold exactly one position. `pos` must be at most the number
+    /// of positions already written, so a sequence is appended in order; the
+    /// equal case overwrites the last position, which is what a retried step
+    /// needs. Attending over a position the device was never given would read
+    /// whatever an earlier sequence left in the buffer, so a hole is an error
+    /// rather than a silent wrong answer. [`reset`](Self::reset) starts a new
+    /// sequence.
+    pub fn append(
+        &self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        pos: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let heads = self.n_heads * self.head_dim;
+        let kv_stride = self.n_kv_heads * self.head_dim;
+        if q.len() != heads || out.len() != heads {
+            return Err(Error::Cuda(format!(
+                "attention is [{} heads, {} dim], called with q of {} and out of {}",
+                self.n_heads,
+                self.head_dim,
+                q.len(),
+                out.len()
+            )));
+        }
+        if k.len() != kv_stride || v.len() != kv_stride {
+            return Err(Error::Cuda(format!(
+                "one position is {kv_stride} floats, got {} keys and {} values",
+                k.len(),
+                v.len()
+            )));
+        }
+        if pos >= self.max_positions {
+            return Err(Error::Cuda(format!(
+                "position {pos} is outside 0..{}",
+                self.max_positions
+            )));
+        }
+
+        let mut io = self
+            .io
+            .lock()
+            .map_err(|_| Error::Cuda("the attention buffers are poisoned".into()))?;
+        let io = &mut *io;
+        if pos > io.filled {
+            return Err(Error::Cuda(format!(
+                "position {pos} would leave a hole: the device holds {}",
+                io.filled
+            )));
+        }
+
+        let at = pos * kv_stride;
+        self.stream
+            .memcpy_htod(k, &mut io.keys.slice_mut(at..at + kv_stride))
+            .map_err(err)?;
+        self.stream
+            .memcpy_htod(v, &mut io.values.slice_mut(at..at + kv_stride))
+            .map_err(err)?;
+        io.filled = pos + 1;
+        self.stream.memcpy_htod(q, &mut io.q).map_err(err)?;
+        self.launch(io, pos + 1, out)
+    }
+
+    /// Forgets what the device holds, so the next [`append`](Self::append)
+    /// starts a new sequence at position 0.
+    ///
+    /// The buffers are not zeroed: nothing reads past what `append` has
+    /// written since the reset.
+    pub fn reset(&self) -> Result<()> {
+        let mut io = self
+            .io
+            .lock()
+            .map_err(|_| Error::Cuda("the attention buffers are poisoned".into()))?;
+        io.filled = 0;
+        Ok(())
+    }
+
+    /// Uploads the whole cache and attends over it.
+    ///
+    /// Kept beside [`append`](Self::append) because it is what a test or a
+    /// benchmark wants — it takes the cache as an argument, so it can be
+    /// pointed at any contents without a sequence of calls first. A decode
+    /// step should use `append`: this one pays for the whole cache on every
+    /// call.
+    ///
     /// Attention of `q` over the first `n_positions` of `keys` and `values`,
     /// into `out`.
     ///
@@ -198,6 +299,17 @@ impl Attention {
             .memcpy_htod(&values[..need], &mut io.values.slice_mut(..need))
             .map_err(err)?;
 
+        self.launch(io, n_positions, out)
+    }
+
+    /// Launches over the first `n_positions` of whatever `io` already holds,
+    /// and reads the result back.
+    ///
+    /// Shared by [`attention`](Self::attention), which uploads the whole cache
+    /// first, and [`append`](Self::append), which uploads one position. The
+    /// kernel cannot tell the difference, which is the point: residency is a
+    /// question of who wrote the buffers, not of what the kernel does.
+    fn launch(&self, io: &mut Io, n_positions: usize, out: &mut [f32]) -> Result<()> {
         let n_kv_heads = i32::try_from(self.n_kv_heads)
             .map_err(|_| Error::Cuda(format!("{} kv heads is too many", self.n_kv_heads)))?;
         let head_dim = i32::try_from(self.head_dim)
@@ -347,6 +459,89 @@ mod tests {
         for n_positions in [1, 7, 128, 129, 1000] {
             agrees(4, 2, 64, n_positions);
         }
+    }
+
+    /// Appending a sequence one position at a time gives the same answer as
+    /// uploading the whole cache at the end.
+    ///
+    /// This is the property residency rests on: the kernel cannot tell who
+    /// wrote the buffers, so a decode loop that appends must agree with a test
+    /// that uploads. It also catches the obvious bug, an offset that writes
+    /// every position on top of position 0.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn appending_a_sequence_matches_uploading_it_whole() {
+        const H: usize = 8;
+        const KV: usize = 2;
+        const HD: usize = 64;
+        const N: usize = 200;
+
+        let cuda = Cuda::new(0).expect("device 0");
+        let gpu = Attention::new(&cuda, H, KV, HD, N).expect("setup");
+        let keys = values(N * KV * HD, 11);
+        let vals = values(N * KV * HD, 12);
+        let q = values(H * HD, 13);
+
+        // Appended one position at a time, as a decode loop would.
+        let mut appended = vec![0.0; H * HD];
+        gpu.reset().expect("reset");
+        for pos in 0..N {
+            let at = pos * KV * HD;
+            gpu.append(
+                &q,
+                &keys[at..at + KV * HD],
+                &vals[at..at + KV * HD],
+                pos,
+                &mut appended,
+            )
+            .expect("append");
+        }
+
+        // The same cache, uploaded in one go.
+        let mut whole = vec![0.0; H * HD];
+        gpu.attention(&q, &keys, &vals, N, &mut whole)
+            .expect("attention");
+
+        assert!(
+            whole.iter().any(|v| v.abs() > 1e-3),
+            "a degenerate reference would prove nothing"
+        );
+        for (i, (&a, &w)) in appended.iter().zip(&whole).enumerate() {
+            // Identical inputs through an identical kernel: these should agree
+            // bit for bit, not merely closely.
+            assert_eq!(a, w, "element {i} differs between append and upload");
+        }
+    }
+
+    /// A position the device was never given is an error, not whatever an
+    /// earlier sequence left in the buffer.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn refuses_an_append_that_would_leave_a_hole() {
+        let cuda = Cuda::new(0).expect("device 0");
+        let gpu = Attention::new(&cuda, 4, 2, 64, 16).expect("setup");
+        let one = values(2 * 64, 1);
+        let q = values(4 * 64, 2);
+        let mut out = vec![0.0; 4 * 64];
+
+        gpu.reset().expect("reset");
+        // Nothing is on the device, so position 3 would skip 0, 1 and 2.
+        let e = gpu
+            .append(&q, &one, &one, 3, &mut out)
+            .expect_err("must fail");
+        assert!(matches!(e, Error::Cuda(_)), "{e:?}");
+
+        // In order is fine, and re-writing the last position is too: a retried
+        // step does exactly that.
+        gpu.append(&q, &one, &one, 0, &mut out).expect("first");
+        gpu.append(&q, &one, &one, 1, &mut out).expect("second");
+        gpu.append(&q, &one, &one, 1, &mut out).expect("retry");
+
+        // Past the allocation is an error whatever the fill level.
+        let e = gpu
+            .append(&q, &one, &one, 16, &mut out)
+            .expect_err("must fail");
+        assert!(matches!(e, Error::Cuda(_)), "{e:?}");
     }
 
     /// Shapes are checked against what was compiled and allocated, not

@@ -142,10 +142,16 @@ fn check(name: &str, n: usize, got: &[f32], want: &[f32]) {
 
 /// Every arm available in this build, for a cache of `n_positions`.
 ///
-/// The cache is moved into each closure: a device arm uploads it per call
-/// today, which is exactly the cost the engine pays and so is left inside the
-/// timed span.
-fn arms(n_positions: usize, keys: Vec<f32>, values: Vec<f32>) -> Vec<Arm> {
+/// Two device arms, because the difference between them is the whole question:
+/// `cuda/upload-per-call` sends the entire cache every call, `cuda/resident`
+/// keeps it in VRAM and appends one position, which is what a decode step does
+/// once `Attention::append` is wired in.
+fn arms(
+    n_positions: usize,
+    keys: Vec<f32>,
+    values: Vec<f32>,
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))] q_for_prefill: Vec<f32>,
+) -> Vec<Arm> {
     // Only the cuda arm pushes, so without that feature nothing mutates it.
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut arms = vec![Arm {
@@ -171,16 +177,52 @@ fn arms(n_positions: usize, keys: Vec<f32>, values: Vec<f32>) -> Vec<Arm> {
 
         // A machine with the feature compiled in but no usable device still
         // benchmarks the CPU arm rather than failing.
+        let kv_stride = N_KV_HEADS * HEAD_DIM;
         match Cuda::new(0)
             .and_then(|cuda| Attention::new(&cuda, N_HEADS, N_KV_HEADS, HEAD_DIM, n_positions))
         {
-            Ok(gpu) => arms.push(Arm {
-                name: "cuda/attention_decode",
-                run: Box::new(move |q, out| {
-                    gpu.attention(q, &keys, &values, n_positions, out)
-                        .expect("attention");
-                }),
-            }),
+            Ok(gpu) => {
+                // The cache is resident: positions before the last are
+                // appended once, here, as a decode loop would have appended
+                // them on earlier tokens. The timed call then appends only the
+                // new position, which is what a token actually pays.
+                gpu.reset().expect("reset");
+                for pos in 0..n_positions {
+                    let at = pos * kv_stride;
+                    gpu.append(
+                        &q_for_prefill,
+                        &keys[at..at + kv_stride],
+                        &values[at..at + kv_stride],
+                        pos,
+                        &mut vec![0.0; N_HEADS * HEAD_DIM],
+                    )
+                    .expect("prefill");
+                }
+                let last = n_positions - 1;
+                let (lk, lv) = (
+                    keys[last * kv_stride..][..kv_stride].to_vec(),
+                    values[last * kv_stride..][..kv_stride].to_vec(),
+                );
+                let resident = std::sync::Arc::new(gpu);
+                let whole = std::sync::Arc::clone(&resident);
+                arms.push(Arm {
+                    name: "cuda/resident",
+                    run: Box::new(move |q, out| {
+                        // Overwriting the last position is allowed and is what
+                        // a retried step does, so the cache stays `n_positions`
+                        // long across iterations.
+                        resident.append(q, &lk, &lv, last, out).expect("append");
+                    }),
+                });
+                arms.push(Arm {
+                    name: "cuda/upload-per-call",
+                    run: Box::new(move |q, out| {
+                        whole
+                            .attention(q, &keys, &values, n_positions, out)
+                            .expect("attention");
+                    }),
+                });
+            }
             Err(e) => eprintln!("no cuda arm: {e}"),
         }
     }
@@ -196,7 +238,7 @@ fn bench(c: &mut Criterion) {
         // Keys and values, four bytes each, read once per call.
         let bytes = 2 * kv * size_of::<f32>();
         let q = values(N_HEADS * HEAD_DIM, 1);
-        let arms = arms(n_positions, values(kv, 2), values(kv, 3));
+        let arms = arms(n_positions, values(kv, 2), values(kv, 3), q.clone());
 
         let mut reference: Option<Vec<f32>> = None;
         for arm in &arms {

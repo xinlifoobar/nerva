@@ -363,10 +363,14 @@ read back, synchronise — because that is the only scope comparable to a CPU ar
 | `matvec_q4_0` | 4096 × 2048 | 246 µs | **112 µs** | GPU 2.2× |
 | `qk_norm_rope` | 16 heads × 128 | **20.9 µs** | 58.8 µs | CPU 2.8× |
 | `qk_norm_rope` | 32 heads × 128 | **40.5 µs** | 64.6 µs | CPU 1.6× |
-| `attention_decode` | 128 positions | **81.3 µs** | 209.0 µs | CPU 2.6× |
-| `attention_decode` | 512 positions | **329.4 µs** | 558.3 µs | CPU 1.7× |
-| `attention_decode` | 2048 positions | **1.145 ms** | 1.864 ms | CPU 1.6× |
-| `attention_decode` | 4096 positions | **2.280 ms** | 3.997 ms | CPU 1.8× |
+| `attention_decode`, cache uploaded per call | 128 positions | **95.0 µs** | 200.8 µs | CPU 2.1× |
+| `attention_decode`, cache uploaded per call | 512 positions | **321.2 µs** | 570.6 µs | CPU 1.8× |
+| `attention_decode`, cache uploaded per call | 2048 positions | **1.145 ms** | 1.862 ms | CPU 1.6× |
+| `attention_decode`, cache uploaded per call | 4096 positions | **2.327 ms** | 3.931 ms | CPU 1.7× |
+| `attention_decode`, **cache resident** | 128 positions | 95.0 µs | 91.5 µs | wash |
+| `attention_decode`, **cache resident** | 512 positions | 321.2 µs | **152.3 µs** | GPU 2.1× |
+| `attention_decode`, **cache resident** | 2048 positions | 1.145 ms | **397.3 µs** | GPU 2.9× |
+| `attention_decode`, **cache resident** | 4096 positions | 2.327 ms | **731.3 µs** | GPU 3.2× |
 
 Run-to-run, the `cpu` arms move by about 10% on this laptop and the `cuda` arms by rather
 less, so treat a ratio inside 1.2× as a wash. These were all taken in one sitting; an
@@ -374,16 +378,25 @@ earlier set taken while two other jobs were running put `qk_norm_rope` at 6× ra
 2.8×, which is the whole argument for measuring on an idle machine and saying when you
 did not.
 
-**The pattern is not about which kernel is better written.** `matvec_q4_0` wins because
-its weight is *resident* — uploaded once at load, read from VRAM every call. The other two
-lose because their inputs cross PCIe every call. At 4096 positions `attention_decode`
-uploads 16.8 MB of KV cache per call, arithmetically about 1.7 ms of its measured 4.0 ms.
+**The pattern is residency, not kernel quality.** The same `attention_decode` appears
+twice in that table, once losing by 1.7× and once winning by 3.2×, and *the kernel is
+byte-identical between the two rows* — the differential test asserts the two paths agree
+bit for bit. All that changes is who wrote the buffers. `matvec_q4_0` wins for the same
+reason: its weight is uploaded once at load and read from VRAM every call.
 
-So the ordering that matters is residency first, kernels second. And the arithmetic says
-residency alone is not enough for attention: take the 1.7 ms out and roughly 2.3 ms
-remains against the CPU's 2.28 ms — a wash, for the occupancy reason recorded in
-`docs/inference-kernels.md`. Two changes are needed, and the measurement is what says
-both rather than guessing either.
+**And this is where arithmetic was not a substitute for measuring.** Before the resident
+arm existed, this note reasoned that 16.8 MB over PCIe is about 1.7 ms of the measured
+4.0 ms, so removing it would leave ~2.3 ms against the CPU's 2.33 ms — a wash, blamed on
+the 13% occupancy recorded in [inference-kernels.md](inference-kernels.md). **That was
+wrong.** The resident arm measures 731 µs, so the upload was costing about 3.2 ms rather
+than 1.7 ms: it was not only PCIe seconds but host-side staging and serialisation against
+the kernel, none of which a bandwidth division predicts. The occupancy figure is real and
+still worth fixing, but it was not the binding constraint and the arithmetic said it was.
+
+The general lesson is the one this note opens with, now from the other direction: a
+calculation can tell you a ceiling cannot be beaten, but it cannot tell you what is
+currently being paid. Only a second arm did that — which is the argument for the arm table
+being a table.
 
 ## Appendix: the external profilers, not installed
 
