@@ -13,7 +13,8 @@ use std::fmt;
 use inference_server::ir::{ErrorBody, ErrorKind, IrRequest, IrResponse, StreamEventJson};
 
 pub use inference_server::ir::{
-    GenerateRequest, GenerateResponse, Message, Role, SamplingParams, StopReason, Usage,
+    GenerateRequest, GenerateResponse, Message, Role, SamplingParams, StopReason, ToolCall,
+    ToolSpec, Usage,
 };
 
 /// A model served by a `nerva-server`.

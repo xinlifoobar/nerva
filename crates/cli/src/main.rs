@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use harness_core::provider::{ProviderError, ServerProvider, StopReason};
-use harness_core::session::{Reply, SessionId, Sessions};
+use harness_core::provider::{ProviderError, Role, ServerProvider, StopReason};
+use harness_core::session::{Approval, Event, SessionId, Sessions, TurnEnd, TurnEndReason};
 
 use args::{Args, Cli};
 use repl::{Command, Input, TrimStream};
@@ -53,7 +53,7 @@ fn run(args: &Args) -> io::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let provider = ServerProvider::new(&args.server, args.model.as_str());
     let mut sessions = Sessions::new();
-    let mut current = sessions.create(provider.clone(), args.config.clone());
+    let mut current = sessions.create(provider.clone(), args.config.clone(), None);
     let style = Style::detect();
 
     println!(
@@ -86,8 +86,11 @@ fn run(args: &Args) -> io::Result<()> {
                 let mut spinner = Some(Spinner::start());
                 let mut out = TrimStream::default();
                 let started = Instant::now();
-                let result = rt.block_on(session.send_streaming(text, |piece| {
-                    let Some(text) = out.push(piece) else {
+                let on_event = |event| {
+                    let Event::Text(piece) = event else {
+                        return;
+                    };
+                    let Some(text) = out.push(&piece) else {
                         return;
                     };
                     if let Some(s) = spinner.take() {
@@ -98,7 +101,13 @@ fn run(args: &Args) -> io::Result<()> {
                     // A failed flush only delays the text; it shows with
                     // the next one or the newline after the reply.
                     let _ = io::stdout().flush();
-                }));
+                };
+                let result = rt.block_on(session.send_turn(
+                    text,
+                    on_event,
+                    |_| Approval::Deny,
+                    std::future::pending(),
+                ));
                 if let Some(s) = spinner.take() {
                     s.stop();
                     if result.is_ok() {
@@ -145,12 +154,14 @@ fn command(
             println!("cleared session {current}");
         }
         Command::New => {
-            *current = sessions.create(provider.clone(), args.config.clone());
+            *current = sessions.create(provider.clone(), args.config.clone(), None);
             println!("session {current}");
         }
         Command::Sessions => {
             for id in sessions.ids() {
-                let turns = sessions.get(id).map_or(0, |s| s.history().len() / 2);
+                let turns = sessions.get(id).map_or(0, |s| {
+                    s.history().iter().filter(|m| m.role == Role::User).count()
+                });
                 let mark = if id == current { '*' } else { ' ' };
                 println!("{mark} {id}  {turns} turn(s)");
             }
@@ -168,14 +179,14 @@ fn command(
 }
 
 /// The line after a reply: token counts, time, and whether it was cut off.
-fn print_footer(style: &Style, reply: &Reply, took: Duration) {
+fn print_footer(style: &Style, reply: &TurnEnd, took: Duration) {
     let mut footer = format!(
         "[in {} / out {} tokens, {:.1}s]",
         reply.usage.input_tokens,
         reply.usage.output_tokens,
         took.as_secs_f64()
     );
-    if reply.stop_reason == StopReason::MaxTokens {
+    if reply.reason == TurnEndReason::Done(StopReason::MaxTokens) {
         footer.push_str(" reply cut off at --max-tokens");
     }
     println!("{}", style.dim(&footer));

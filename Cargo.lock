@@ -557,6 +557,7 @@ dependencies = [
 name = "harness-core"
 version = "0.0.0"
 dependencies = [
+ "agent-sandbox",
  "axum",
  "inference",
  "inference-server",
