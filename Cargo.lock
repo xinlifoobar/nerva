@@ -569,6 +569,11 @@ dependencies = [
 [[package]]
 name = "harness-plugin"
 version = "0.0.0"
+dependencies = [
+ "harness-core",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "hashbrown"
