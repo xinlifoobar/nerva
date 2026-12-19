@@ -56,6 +56,13 @@ pub enum Error {
     /// for example because it raised an exception about the message order.
     /// `minijinja`'s error is kept only as its message, like the tokenizer's.
     ChatTemplate(String),
+    /// A CUDA driver or NVRTC call failed: no usable driver, no such device,
+    /// an allocation that did not fit, or a kernel that did not compile.
+    /// cudarc's error is kept only as its message, like the tokenizer's, so
+    /// that cudarc's types stay out of this crate's public API. The variant
+    /// is here whether or not the `cuda` feature is on, so the enum does not
+    /// change shape with the feature.
+    Cuda(String),
 }
 
 impl Error {
@@ -102,6 +109,7 @@ impl fmt::Display for Error {
             Error::InvalidSamplerParams(msg) => write!(f, "invalid sampler parameters: {msg}"),
             Error::EmptyPrompt => write!(f, "the prompt is empty"),
             Error::ChatTemplate(msg) => write!(f, "chat template: {msg}"),
+            Error::Cuda(msg) => write!(f, "CUDA error: {msg}"),
         }
     }
 }

@@ -27,6 +27,19 @@ inference-server = { path = "crates/inference-server" }
 agent-sandbox = { path = "crates/agent-sandbox" }
 
 # Third-party.
+# CUDA driver and NVRTC bindings for `inference`'s optional `cuda` feature.
+# `dynamic-loading` resolves the driver at run time, so the crate still builds
+# where no CUDA toolkit is installed, which is what keeps GPU-less CI green. A
+# version feature has to be pinned by hand: the default set has none, and
+# `cuda-version-from-build-system` panics when `nvcc` is absent. cuBLAS is left
+# out until a dense bf16 GEMM needs it.
+cudarc = { version = "0.19", default-features = false, features = [
+    "std",
+    "driver",
+    "nvrtc",
+    "dynamic-loading",
+    "cuda-12060",
+] }
 # HTTP server for inference-server. Only JSON and the tokio runtime are
 # needed; default features also pull in forms, query strings and tracing.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

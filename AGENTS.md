@@ -102,6 +102,11 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+`inference`'s `cuda` feature is off by default and none of the four build it,
+so add `cargo check -p inference --features cuda --all-targets` when you touch
+it. That needs no GPU or CUDA toolkit; the tests that do are `#[ignore]`d and
+run with `cargo test -p inference --features cuda -- --ignored`.
+
 Run a single crate with `-p <crate>`, for example `cargo test -p harness-core`.
 The CLI runs with `cargo run -p cli -- --help`. The GGUF inspector runs with
 `cargo run -p inference --bin gguf-dump -- <file.gguf> [kv|tensors|hex <tensor>|blocks <tensor>]`,
