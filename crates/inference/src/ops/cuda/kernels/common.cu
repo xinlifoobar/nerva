@@ -43,6 +43,25 @@ __device__ __forceinline__ float nerva_f16_to_f32(unsigned short h) {
     return __int_as_float((int)bits);
 }
 
+// `float` to `half`, as the hardware's own conversion instruction.
+//
+// The inverse of `nerva_f16_to_f32`, and the device's half of what `half`'s
+// `f16::from_f32` does on the host: `cvt.rn.f16.f32` is IEEE
+// round-to-nearest-even with subnormals and with infinities on overflow,
+// which is the same conversion the `half` crate implements in software. This
+// is inline PTX rather than `__float2half_rn` because that one lives in
+// `cuda_fp16.h`, and NVRTC compiles a single source string with no headers
+// (see the file comment).
+//
+// A kernel that wrote a block scale differently from the host would produce
+// weights the CPU path decodes as other numbers, which is why this exists
+// rather than each quantising kernel rolling its own rounding.
+__device__ __forceinline__ unsigned short nerva_f32_to_f16(float f) {
+    unsigned short h;
+    asm("{ cvt.rn.f16.f32 %0, %1; }" : "=h"(h) : "f"(f));
+    return h;
+}
+
 // Sums `x` across the block, folding pairwise. `scratch` must be a
 // `__shared__` array of at least `blockDim.x` floats, and `blockDim.x` must be
 // a power of two: the fold halves it each round.
