@@ -86,10 +86,7 @@ impl ServerProvider {
                     }
                     StreamEventJson::Stop { stop_reason, usage } => {
                         return Ok(GenerateResponse {
-                            message: Message {
-                                role: Role::Assistant,
-                                content,
-                            },
+                            message: Message::text(Role::Assistant, content),
                             stop_reason: (&stop_reason).into(),
                             usage: usage.into(),
                         });

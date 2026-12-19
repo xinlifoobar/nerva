@@ -81,10 +81,7 @@ impl Generator {
             unreachable!("generation ended without a Stop event");
         };
         Ok(GenerateResponse {
-            message: Message {
-                role: Role::Assistant,
-                content,
-            },
+            message: Message::text(Role::Assistant, content),
             stop_reason,
             usage,
         })

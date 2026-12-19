@@ -348,22 +348,22 @@ fn to_ir(req: MessagesRequest, model_name: &str) -> Result<GenerateRequest, ApiE
         ));
     }
 
-    let system = req.system.map(|Content(content)| Message {
-        role: Role::System,
-        content,
-    });
+    let system = req
+        .system
+        .map(|Content(content)| Message::text(Role::System, content));
     let messages = system
         .into_iter()
-        .chain(req.messages.into_iter().map(|m| Message {
-            role: match m.role {
+        .chain(req.messages.into_iter().map(|m| {
+            let role = match m.role {
                 InputRole::User => Role::User,
                 InputRole::Assistant => Role::Assistant,
-            },
-            content: m.content.0,
+            };
+            Message::text(role, m.content.0)
         }))
         .collect();
     Ok(GenerateRequest {
         messages,
+        tools: Vec::new(),
         max_tokens,
         sampling: SamplingParams { temperature, top_p },
         stop: req.stop_sequences,
@@ -544,10 +544,7 @@ mod tests {
     }
 
     fn msg(role: Role, content: &str) -> Message {
-        Message {
-            role,
-            content: content.into(),
-        }
+        Message::text(role, content)
     }
 
     #[track_caller]
@@ -567,6 +564,7 @@ mod tests {
             ir(base()).unwrap(),
             GenerateRequest {
                 messages: vec![msg(Role::User, "Hi")],
+                tools: Vec::new(),
                 max_tokens: 16,
                 sampling: SamplingParams {
                     temperature: 1.0,
@@ -604,6 +602,7 @@ mod tests {
                     msg(Role::User, "Primes?"),
                     msg(Role::Assistant, "2,"),
                 ],
+                tools: Vec::new(),
                 max_tokens: 256,
                 sampling: SamplingParams {
                     temperature: 0.7,
