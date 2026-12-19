@@ -180,6 +180,10 @@ impl EventRenderer {
                     },
                 });
             }
+            // Requests through this API carry no tools, so the generator
+            // never sends a call (tool use here is milestone T4 in
+            // docs/tool-use.md).
+            Ok(StreamEvent::ToolCall(_)) => {}
             Ok(StreamEvent::Stop { reason, usage }) => {
                 if self.block_open {
                     out.push(EventJson::ContentBlockStop { index: 0 });
@@ -210,6 +214,7 @@ fn stop_reason(reason: StopReason) -> (&'static str, Option<String>) {
         StopReason::EndTurn => ("end_turn", None),
         StopReason::MaxTokens => ("max_tokens", None),
         StopReason::StopSequence(s) => ("stop_sequence", Some(s)),
+        StopReason::ToolUse => ("tool_use", None),
     }
 }
 

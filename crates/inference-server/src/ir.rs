@@ -318,8 +318,8 @@ impl IrResponse {
 }
 
 /// A [`StopReason`] as JSON, tagged by `type`:
-/// `{"type": "end_turn"}`, `{"type": "max_tokens"}` or
-/// `{"type": "stop_sequence", "sequence": "..."}`.
+/// `{"type": "end_turn"}`, `{"type": "max_tokens"}`,
+/// `{"type": "stop_sequence", "sequence": "..."}` or `{"type": "tool_use"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StopReasonJson {
@@ -332,6 +332,8 @@ pub enum StopReasonJson {
         /// The entry of the request's `stop` that matched.
         sequence: String,
     },
+    /// [`StopReason::ToolUse`].
+    ToolUse,
 }
 
 impl From<&StopReason> for StopReasonJson {
@@ -342,6 +344,7 @@ impl From<&StopReason> for StopReasonJson {
             StopReason::StopSequence(sequence) => StopReasonJson::StopSequence {
                 sequence: sequence.clone(),
             },
+            StopReason::ToolUse => StopReasonJson::ToolUse,
         }
     }
 }
@@ -352,6 +355,7 @@ impl From<&StopReasonJson> for StopReason {
             StopReasonJson::EndTurn => StopReason::EndTurn,
             StopReasonJson::MaxTokens => StopReason::MaxTokens,
             StopReasonJson::StopSequence { sequence } => StopReason::StopSequence(sequence.clone()),
+            StopReasonJson::ToolUse => StopReason::ToolUse,
         }
     }
 }
@@ -386,8 +390,9 @@ impl From<UsageJson> for Usage {
 
 /// One server-sent event of a streamed reply, tagged by `type`, which is
 /// also the SSE event name:
-/// `{"type": "text_delta", "text": "..."}`, then
-/// `{"type": "stop", "stop_reason": {...}, "usage": {...}}`; or, if
+/// `{"type": "text_delta", "text": "..."}`, then one
+/// `{"type": "tool_call", "id": ..., "name": ..., "arguments": {...}}` per
+/// call, then `{"type": "stop", "stop_reason": {...}, "usage": {...}}`; or, if
 /// generation fails after the stream started,
 /// `{"type": "error", "error": {"type": ..., "message": ...}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,6 +403,8 @@ pub enum StreamEventJson {
         /// The new text.
         text: String,
     },
+    /// [`StreamEvent::ToolCall`]: one complete call, after the text.
+    ToolCall(ToolCallJson),
     /// [`StreamEvent::Stop`]. Always the last event of a stream that did not
     /// fail.
     Stop {
@@ -418,6 +425,7 @@ impl StreamEventJson {
     pub fn name(&self) -> &'static str {
         match self {
             StreamEventJson::TextDelta { .. } => "text_delta",
+            StreamEventJson::ToolCall(_) => "tool_call",
             StreamEventJson::Stop { .. } => "stop",
             StreamEventJson::Error { .. } => "error",
         }
@@ -428,6 +436,7 @@ impl From<&StreamEvent> for StreamEventJson {
     fn from(e: &StreamEvent) -> Self {
         match e {
             StreamEvent::TextDelta(text) => StreamEventJson::TextDelta { text: text.clone() },
+            StreamEvent::ToolCall(call) => StreamEventJson::ToolCall(call.into()),
             StreamEvent::Stop { reason, usage } => StreamEventJson::Stop {
                 stop_reason: reason.into(),
                 usage: (*usage).into(),
@@ -944,6 +953,41 @@ mod tests {
         );
         let back: IrResponse = serde_json::from_value(json).unwrap();
         assert_eq!(back.to_ir(), resp);
+    }
+
+    #[test]
+    fn tool_use_response_and_event() {
+        let mut message = Message::text(Role::Assistant, "Let me look.");
+        message.tool_calls = vec![tool_call("call_7", "run_command")];
+        let resp = GenerateResponse {
+            message,
+            stop_reason: StopReason::ToolUse,
+            usage: Usage {
+                input_tokens: 3,
+                output_tokens: 2,
+            },
+        };
+        let json = serde_json::to_value(IrResponse::new("m", &resp)).unwrap();
+        assert_eq!(
+            json["message"]["tool_calls"],
+            json!([{ "id": "call_7", "name": "run_command", "arguments": { "command": "ls" } }])
+        );
+        assert_eq!(json["stop_reason"], json!({ "type": "tool_use" }));
+        let back: IrResponse = serde_json::from_value(json).unwrap();
+        assert_eq!(back.to_ir(), resp);
+
+        let event = StreamEvent::ToolCall(tool_call("call_7", "run_command"));
+        let wire = StreamEventJson::from(&event);
+        let expected = json!({
+            "type": "tool_call", "id": "call_7", "name": "run_command", "arguments": { "command": "ls" },
+        });
+        let sse = stream_event(&wire);
+        assert_eq!(sse.name, "tool_call");
+        assert_eq!(sse.parsed(), expected);
+        assert_eq!(
+            serde_json::from_value::<StreamEventJson>(expected).unwrap(),
+            wire
+        );
     }
 
     #[test]
