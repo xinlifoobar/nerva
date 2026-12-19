@@ -247,6 +247,12 @@ default to the IR defaults (`temperature` 1, `top_p` 1, no stop sequences) and
 response below. Unknown fields are
 a 400, as in the Messages API.
 
+Tools are optional too: `tools` (`name`, optional `description`, and
+`parameters`, a JSON Schema object), a message's `tool_calls` (`id`, `name`,
+`arguments` object) and `tool_call_id`, and the `tool` role. Their JSON and
+rules are in [tool-use.md](tool-use.md#ir-endpoint-contract); without them a
+request means what it always did.
+
 Response (`200`):
 
 ```json
@@ -269,13 +275,14 @@ Errors:
 
 | Status | `error.type` | When |
 |---|---|---|
-| 400 | `invalid_request` | Malformed JSON, unknown field, an IR rule broken, the chat template refuses the conversation, prompt plus `max_tokens` exceeds the context length |
+| 400 | `invalid_request` | Malformed JSON, unknown field, an IR rule broken, `tools` for a model whose chat template has no known tool-call format, the chat template refuses the conversation, prompt plus `max_tokens` exceeds the context length |
 | 404 | `not_found` | `model` does not match the loaded model |
 | 500 | `internal` | Engine error during generation |
 
 The IR rules are the loosest any API needs: `messages` non-empty, at most one
 `system` message and only first, `max_tokens >= 1`, `temperature` finite and
-`>= 0`, `0 < top_p <= 1`, no empty stop strings. A final `assistant` message is
+`>= 0`, `0 < top_p <= 1`, no empty stop strings, and the tool rules in
+[tool-use.md](tool-use.md#ir-changes). A final `assistant` message is
 a prefill, as in the Messages API. Rules of one API, such as the Messages API's
 user/assistant alternation and `temperature <= 1`, are not applied.
 

@@ -94,6 +94,9 @@ impl Generator {
     /// still turn a bad request into an HTTP error before its event stream
     /// starts.
     pub fn prepare(&self, req: &GenerateRequest) -> Result<Prepared, GenerateError> {
+        if !req.tools.is_empty() && self.template.tool_call_format().is_none() {
+            return Err(GenerateError::ToolsUnsupported);
+        }
         let prompt = self
             .template
             .render(&req.messages, &req.tools)
