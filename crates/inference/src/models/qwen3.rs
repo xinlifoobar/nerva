@@ -78,6 +78,14 @@ pub struct Qwen3 {
     layers: Vec<Layer>,
     output_norm: Vec<f32>,
     output: Head,
+    /// Every weight and every activation in device memory, built by
+    /// [`place`](Model::place) when a CUDA device takes all of them.
+    ///
+    /// `None` means the host path runs: no device was given, or one of the
+    /// weights has no kernel. See [`qwen3_cuda`](super::qwen3_cuda) on why
+    /// that is all or nothing.
+    #[cfg(feature = "cuda")]
+    resident: Option<super::qwen3_cuda::Resident>,
 }
 
 impl Qwen3 {
@@ -88,8 +96,38 @@ impl Qwen3 {
 }
 
 impl Model for Qwen3 {
-    fn place(&mut self, device: &Device) -> Result<()> {
-        self.output.place(device)
+    fn place(&mut self, device: &Device, max_positions: usize) -> Result<()> {
+        // The head's own placement first, so that a model whose resident path
+        // cannot be built still runs its largest matvec on the device -- which
+        // is what every version before this one did.
+        self.output.place(device)?;
+
+        #[cfg(feature = "cuda")]
+        {
+            let layers: Vec<_> = self
+                .layers
+                .iter()
+                .map(|l| {
+                    (
+                        l.attn_norm.as_slice(),
+                        &l.attn,
+                        l.ffn_norm.as_slice(),
+                        &l.ffn,
+                    )
+                })
+                .collect();
+            self.resident = super::qwen3_cuda::Resident::new(
+                device,
+                &self.config,
+                &self.embd,
+                &layers,
+                &self.output_norm,
+                &self.output,
+                max_positions,
+            )?;
+        }
+        let _ = max_positions;
+        Ok(())
     }
 
     fn from_source(src: &impl ModelSource) -> Result<Self> {
@@ -138,7 +176,16 @@ impl Model for Qwen3 {
             layers,
             output_norm,
             output: Head::new(output),
+            #[cfg(feature = "cuda")]
+            resident: None,
         })
+    }
+
+    fn fully_on_device(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        return self.resident.is_some();
+        #[cfg(not(feature = "cuda"))]
+        false
     }
 
     fn info(&self) -> &ModelInfo {
@@ -172,6 +219,18 @@ impl Model for Qwen3 {
         let c = &self.config;
         let pos = cache.len();
         let eps = c.rms_norm_eps;
+
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = &self.resident {
+            // The host `Cache` is not written on this path: each layer's
+            // `Attention` holds its own copy in VRAM, and `step` keeps the two
+            // in step by resetting the device caches when `pos` is zero. The
+            // host cache is still advanced below, because `pos` is read from
+            // its length.
+            gpu.step(token, pos, logits)?;
+            cache.advance(1);
+            return Ok(());
+        }
 
         layers::embed(&self.embd, token, &mut s.x);
 

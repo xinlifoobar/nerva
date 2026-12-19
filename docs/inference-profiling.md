@@ -398,6 +398,74 @@ calculation can tell you a ceiling cannot be beaten, but it cannot tell you what
 currently being paid. Only a second arm did that — which is the argument for the arm table
 being a table.
 
+## What the synchronise cost, and the end-to-end number
+
+The table above has one row per kernel, and every `cuda` arm in it carries a per-call
+`synchronize()` because that is what a host-slice entry point has to do. Seven kernels
+later, the pattern in those rows was impossible to miss and impossible to explain from
+them: a `cuda` arm cost 60–100 µs almost regardless of the size of its data, and the
+worst of them, `embed_q4_0`, **has no upload at all**.
+
+One operator cannot settle that, because one operator always has exactly one synchronise.
+`benches/chain.rs` runs a sequence instead — quantise, matvec, normalise, add, at
+`n = 256`, where the kernels themselves are nearly free:
+
+| arm | time | |
+|---|---|---|
+| `cpu` | 57.6 µs | |
+| `cuda/chained`, one synchronise at the end | **86.5 µs** | |
+| `cuda/per-call`, four | 327.7 µs | 3.8× worse |
+
+The per-call arm is four times the ~82 µs a single operator measures; the chained arm is
+one of them, for the same four kernels over the same numbers with the same launch
+geometries. **The fixed cost is per synchronise, not per operator.**
+
+That is worth stating plainly because the plan this work followed had it the other way
+round: it attributed the cost to "543 PCIe round trips per token" and treated keeping the
+weights resident as the larger win. The round trips are nearly free. The 543 pipeline
+drains are not, and removing them is the bigger of the two effects.
+
+### Qwen3-4B `Q4_0`, every operation on the device
+
+With the activations resident and one drain per token, `models::qwen3_cuda` runs all 36
+layers and the head on the GPU. Measured on an idle RTX 4050 Laptop against the AVX2 +
+11-thread CPU path, same file, warm page cache, greedy decode — **both paths produce the
+same text**:
+
+| prompt tokens | `cpu` decode | `cuda` decode | | `cpu` prefill | `cuda` prefill | |
+|---|---|---|---|---|---|---|
+| 5 | 11.93 tok/s | **22.52 tok/s** | GPU 1.9× | 8.72 tok/s | **49.23 tok/s** | GPU 5.6× |
+| 501 | 8.03 tok/s | **15.33 tok/s** | GPU 1.9× | 11.53 tok/s | **40.75 tok/s** | GPU 3.5× |
+| 2801 | 5.20 tok/s | **12.41 tok/s** | GPU 2.4× | 8.70 tok/s | **30.18 tok/s** | GPU 3.5× |
+
+Three runs per point at 501 and 2801, means except where noted; the 5-token point is a
+single run each.
+
+**Report the spread, because at 2801 it is the finding.** The three `cuda` decode runs were
+12.44 / 12.42 / 12.37 tok/s — a 0.3% spread. The three `cpu` runs were 5.20 / 4.89 / 2.95,
+a factor of **1.8 between best and worst**, with each run slower than the last (325 s,
+391 s, 429 s of wall time) on a laptop whose cooling gives out under seven minutes of
+eleven-thread AVX2. The 5.20 above is therefore the **best** CPU run, not the mean, so the
+2.4× is the ratio least flattering to the GPU; against the mean it is 2.9×. A GPU path
+that holds its throughput while the host path degrades under its own heat is a real
+property of this machine and not an artefact to average away.
+
+The trend across the three rows is the one M3.3's context sweep predicted: the GPU's
+advantage **grows with context**, because attention is 6% of a decode step at 77 positions
+and 71% at 3277, and attention is the part residency helps most.
+
+**Against the roof, not against the CPU.** 2.11 GiB of weights at this device's measured
+192.0 GB/s is 14.0 ms/token, so 71.5 tok/s. The GPU path reaches **22.5 tok/s, 44.4
+ms/token** — 3.2× off. The launches account for about 2.8 ms of that (543 × ~5 µs), which
+leaves roughly 27 ms unexplained by either the weights or the launches. That gap is the
+next thing to measure, and the attribution recipe at the top of this note is how: it wants
+a per-phase CUDA-event span, not another arithmetic argument. The last time a gap this
+size was reasoned about rather than measured, the reasoning was wrong by a factor of two.
+
+Prefill is where the GPU is unambiguous — **5.6×** at a short prompt and **3.5×** at 501 —
+because prefill is the same 253 matvecs per token with no sampling in between, so the
+launch overhead amortises over the batch and the memory roof is what is left.
+
 ## Appendix: the external profilers, not installed
 
 Deliberately not a dependency, and not installed. Recorded so that reaching for one later

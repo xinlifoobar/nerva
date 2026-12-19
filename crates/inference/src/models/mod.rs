@@ -7,6 +7,8 @@
 pub mod lfm3;
 pub(crate) mod meta;
 pub mod qwen3;
+#[cfg(feature = "cuda")]
+mod qwen3_cuda;
 pub mod qwen3moe;
 mod registry;
 mod scratch;
@@ -85,7 +87,25 @@ pub trait Model: Send + Sync {
     /// see [`ops::placement::Placement::place`](crate::ops::placement::Placement::place).
     /// Called by [`load_on`] while the model is still owned, before it is
     /// shared as `Arc<dyn Model>`.
-    fn place(&mut self, device: &Device) -> Result<()>;
+    ///
+    /// `max_positions` is the context length the session will use. A backend
+    /// that keeps the KV cache in device memory has to allocate it here, and
+    /// it costs 288 KiB a position for Qwen3-4B, so the model's trained
+    /// maximum is not a usable default: at 40960 positions that is 11 GiB for
+    /// a session that may only need a few hundred.
+    fn place(&mut self, device: &Device, max_positions: usize) -> Result<()>;
+
+    /// Whether every operation of a step runs on the device this model was
+    /// placed on.
+    ///
+    /// `false` by default, and by default truthfully: an architecture that
+    /// only places its LM head runs the other 542 operations of a token on the
+    /// host. The distinction is worth reporting rather than inferring, both to
+    /// a user who asked for `--device cuda` and to a test that would otherwise
+    /// pass by comparing the host path against itself.
+    fn fully_on_device(&self) -> bool {
+        false
+    }
 
     /// Architecture name, vocabulary size, context length and EOS token.
     fn info(&self) -> &ModelInfo;
