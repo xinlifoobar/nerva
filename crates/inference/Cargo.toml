@@ -32,6 +32,9 @@ half.workspace = true
 name = "matvec"
 harness = false
 
+[[bench]]
+name = "qk_norm_rope"
+harness = false
 
 
 [lints]
