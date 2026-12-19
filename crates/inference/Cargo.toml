@@ -17,9 +17,15 @@ cuda = ["dep:cudarc"]
 cudarc = { workspace = true, optional = true }
 half.workspace = true
 memmap2.workspace = true
-minijinja.workspace = true
+# `preserve_order`: templates write tool schemas and call arguments with
+# `tojson` and `items()`, and `transformers` keeps their keys in the order
+# given, so ours must too.
+minijinja = { workspace = true, features = ["preserve_order"] }
 minijinja-contrib.workspace = true
 rayon.workspace = true
+# Parses the JSON text of tool schemas and call arguments for the chat
+# template. Already in the tree through `tokenizers`.
+serde_json = { workspace = true, features = ["preserve_order"] }
 tokenizers.workspace = true
 
 [dev-dependencies]

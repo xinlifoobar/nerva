@@ -1,0 +1,20 @@
+<|startoftext|><|im_start|>system
+<tools>
+{"name": "run_command", "description": "Run a shell command & return its output (stdout < 64 KiB). Don't use 'sudo'. Ünïcode.", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "The command line."}, "timeout": {"type": "integer"}}, "required": ["command"]}}
+</tools><|im_end|>
+<|im_start|>user
+How many lines does README.md have?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=run_command>
+<parameter=command>
+wc -l README.md
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+<tool_response>
+120 README.md
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think></think>
