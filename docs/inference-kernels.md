@@ -184,11 +184,16 @@ cross-thread dependency. The module comment says so, because an absent barrier i
 otherwise indistinguishable from a forgotten one. `attention_decode`'s two phases do need
 their barrier, because they decompose over different axes.
 
-**Occupancy is recorded, not optimised.** `attention_decode` launches 32 heads x 128
-threads = 4096 threads against a 30720-thread device, about 13%. Batch-1 decode attention
-is intrinsically low-parallelism; flash-decoding splits the KV length across blocks and
-combines in a second pass. The number is in the kernel comment and the split is not built,
-because the benchmark that would justify it is the one to write first.
+**Occupancy is recorded, not optimised — and it was not the binding constraint.**
+`attention_decode` launches 32 heads x 128 threads = 4096 threads against a 30720-thread
+device, about 13%. Batch-1 decode attention is intrinsically low-parallelism, and
+flash-decoding splits the KV length across blocks to fix it. That number was read, before
+measuring, as meaning the kernel could not win even with a resident cache. It can: at 4096
+positions it beats eleven CPU threads by 3.2x once the cache stops crossing PCIe every
+call. The split is still the next thing to try and the figure is still in the kernel
+comment; what changed is that it is an optimisation rather than a precondition. See
+[inference-profiling.md](inference-profiling.md) for the measurement and for why the
+arithmetic that said otherwise was wrong.
 
 ## Rules that hold at every stage
 
