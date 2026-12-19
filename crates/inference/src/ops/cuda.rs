@@ -18,6 +18,12 @@ use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
 
 use crate::error::{Error, Result};
 
+/// Device-side helpers prepended to every kernel by [`Cuda::kernel`].
+///
+/// A `const` rather than a file read at run time, so the binary stays
+/// self-contained; `include_str!` makes rustc rebuild when the `.cu` changes.
+const COMMON: &str = include_str!("cuda/kernels/common.cu");
+
 /// Wraps a driver or NVRTC failure as [`Error::Cuda`]. Only the message is
 /// kept, so cudarc's error types stay out of this crate's public API, as the
 /// tokenizer's and the chat template's do.
@@ -93,6 +99,18 @@ impl Cuda {
         module.load_function(name).map_err(err)
     }
 
+    /// [`function`](Cuda::function) with [`COMMON`]'s device-side helpers
+    /// prepended, which is how every kernel in this module is loaded.
+    ///
+    /// NVRTC compiles one source string and cudarc does not expose its
+    /// in-memory headers, so sharing helpers between kernels is string
+    /// composition rather than `#include`. A kernel's own source therefore
+    /// never declares `nerva_f16_to_f32` or `nerva_block_reduce_sum`; it just
+    /// calls them.
+    pub fn kernel(&self, source: &str, name: &str) -> Result<CudaFunction> {
+        self.function(&format!("{COMMON}\n{source}"), name)
+    }
+
     /// The stream kernels are launched on and memory is copied over.
     pub fn stream(&self) -> &Arc<CudaStream> {
         &self.stream
@@ -137,6 +155,19 @@ mod tests {
         let cuda = Cuda::new(0).expect("device 0");
         cuda.function(DP4A, "d")
             .expect("sm_61+ instruction must compile");
+    }
+
+    /// Fails if `kernel` stops prepending the shared helpers: the body below
+    /// declares neither of the functions it calls.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn a_kernel_may_use_the_shared_helpers() {
+        const USES_COMMON: &str = r#"extern "C" __global__ void h(const unsigned short *s, float *o) {
+            __shared__ float red[NERVA_MAX_BLOCK];
+            *o = nerva_block_reduce_sum(nerva_f16_to_f32(s[0]), red);
+        }"#;
+        let cuda = Cuda::new(0).expect("device 0");
+        cuda.kernel(USES_COMMON, "h").expect("compile and load");
     }
 
     #[test]

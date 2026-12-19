@@ -17,18 +17,16 @@ use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKern
 use super::{Cuda, err};
 use crate::error::{Error, Result};
 use crate::ops::cpu;
+use crate::ops::{Q4_0_BYTES, Q8_0_BYTES, QK};
 use crate::weights::TensorType;
 
-/// Elements per quantised block, for both `Q8_0` and `Q4_0`.
-const QK: usize = 32;
-/// Bytes per `Q8_0` block: f16 scale and 32 `i8`s.
-const Q8_0_BYTES: usize = 34;
-/// Bytes per `Q4_0` block: f16 scale and 16 bytes of nibble pairs.
-const Q4_0_BYTES: usize = 18;
-
-/// Most threads a block may be launched with. The kernel's reduction buffer
-/// is declared at this size, and the fold halves the block each round, so a
-/// launch must use a power of two no larger than this.
+/// Most threads a block may be launched with, and the size the kernel
+/// declares its reduction scratch at.
+///
+/// `NERVA_MAX_BLOCK` in `kernels/common.cu` must hold the same value: the
+/// kernel sizes `__shared__ float red[NERVA_MAX_BLOCK]` from it while the
+/// launch width comes from here. The fold halves the block each round, so a
+/// launch uses a power of two no larger than this.
 const MAX_BLOCK: u32 = 256;
 
 /// Threads to give each row of `n_blocks` quantised blocks: the smallest
@@ -45,81 +43,9 @@ fn block_threads(n_blocks: usize) -> u32 {
     want.next_power_of_two().clamp(32, MAX_BLOCK)
 }
 
-/// One output row per CUDA block; the block's threads split that row's
-/// quantised blocks between them and then reduce in shared memory.
-///
-/// The arithmetic mirrors [`cpu::matvec`](crate::ops::cpu::matvec)'s
-/// `Q4_0` path, which is llama.cpp's: unpack each nibble pair, subtract the
-/// zero point of 8, accumulate in integers, and scale by the two `f16`
-/// scales. `f16_to_f32` is spelled out rather than using `__half2float` so
-/// that the decode is visibly the same one `half`'s `f16` does on the host,
-/// subnormals included.
-const KERNEL: &str = r#"
-__device__ __forceinline__ float f16_to_f32(unsigned short h) {
-    unsigned int sign = ((unsigned int)(h & 0x8000u)) << 16;
-    unsigned int exp = (h >> 10) & 0x1fu;
-    unsigned int man = h & 0x3ffu;
-    unsigned int bits;
-    if (exp == 0u) {
-        if (man == 0u) {
-            bits = sign;
-        } else {
-            int e = -1;
-            do { man <<= 1; e++; } while ((man & 0x400u) == 0u);
-            man &= 0x3ffu;
-            bits = sign | (((unsigned int)(112 - e)) << 23) | (man << 13);
-        }
-    } else if (exp == 31u) {
-        bits = sign | 0x7f800000u | (man << 13);
-    } else {
-        bits = sign | ((exp + 112u) << 23) | (man << 13);
-    }
-    return __int_as_float((int)bits);
-}
-
-extern "C" __global__ void lm_head_q4_0(
-    const unsigned char* __restrict__ w,
-    const unsigned char* __restrict__ xq,
-    float* __restrict__ out,
-    const int n_blocks)
-{
-    const int row = blockIdx.x;
-    const unsigned char* wr = w + (size_t)row * (size_t)n_blocks * 18;
-
-    float sum = 0.0f;
-    for (int b = threadIdx.x; b < n_blocks; b += blockDim.x) {
-        const unsigned char* wb = wr + (size_t)b * 18;
-        const unsigned char* xb = xq + (size_t)b * 34;
-        float dw = f16_to_f32((unsigned short)wb[0] | ((unsigned short)wb[1] << 8));
-        float dx = f16_to_f32((unsigned short)xb[0] | ((unsigned short)xb[1] << 8));
-        int acc = 0;
-        for (int i = 0; i < 16; ++i) {
-            int q = (int)wb[2 + i];
-            int lo = (q & 0x0f) - 8;
-            int hi = (q >> 4) - 8;
-            acc += lo * (int)(signed char)xb[2 + i];
-            acc += hi * (int)(signed char)xb[2 + 16 + i];
-        }
-        sum += (float)acc * dw * dx;
-    }
-
-    // Sized for the largest launch the host allows. The fold uses blockDim.x
-    // and halves it, so it is correct for any power of two up to that; a
-    // larger block would overrun.
-    __shared__ float red[256];
-    red[threadIdx.x] = sum;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if ((int)threadIdx.x < s) {
-            red[threadIdx.x] += red[threadIdx.x + s];
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) {
-        out[row] = red[0];
-    }
-}
-"#;
+/// The kernel's own source. The device-side helpers it calls are prepended
+/// by [`Cuda::kernel`]; see `kernels/common.cu`.
+const KERNEL: &str = include_str!("kernels/lm_head.cu");
 
 /// Buffers a call writes through. Behind a lock because the model is shared
 /// as `Arc<dyn Model>` while `step` takes `&self`: two threads stepping the
@@ -194,7 +120,7 @@ impl LmHead {
         }
 
         let stream = cuda.stream().clone();
-        let kernel = cuda.function(KERNEL, "lm_head_q4_0")?;
+        let kernel = cuda.kernel(KERNEL, "lm_head_q4_0")?;
         let weight = stream.clone_htod(&w[..need]).map_err(err)?;
         let io = Io {
             xq: vec![0; n_blocks * Q8_0_BYTES],

@@ -9,7 +9,7 @@
 //! order in which the f32 block results are added differs. That is the same
 //! difference as between llama.cpp's scalar and SIMD builds.
 
-use super::Q8_0_BYTES;
+use crate::ops::Q8_0_BYTES;
 
 /// Dot product of a row of `Q8_0` blocks with the `Q8_0` blocks of `x`.
 pub(super) fn row_dot_q8_0(w: &[u8], x: &[[u8; Q8_0_BYTES]]) -> f32 {
@@ -192,18 +192,9 @@ mod x86 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::cpu::{Q4_0_BYTES, Q8_0_BYTES, QK, quantize_q8_0};
-
-    /// Deterministic pseudo-random values in `[-1, 1)`.
-    fn values(n: usize, seed: u32) -> Vec<f32> {
-        let mut s = seed;
-        (0..n)
-            .map(|_| {
-                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (s >> 8) as f32 / (1 << 23) as f32 - 1.0
-            })
-            .collect()
-    }
+    use crate::ops::cpu::quantize_q8_0;
+    use crate::ops::testing::{assert_close, values};
+    use crate::ops::{Q4_0_BYTES, Q8_0_BYTES, QK};
 
     /// Random weight blocks: scale from `values`, then `qs_len` bytes.
     fn weight_blocks(n_blocks: usize, qs_len: usize, seed: u32) -> Vec<u8> {
@@ -218,14 +209,6 @@ mod tests {
                 b
             })
             .collect()
-    }
-
-    fn assert_close(fast: f32, reference: f32, what: &str) {
-        let tol = 1e-5 * reference.abs().max(1.0);
-        assert!(
-            (fast - reference).abs() <= tol,
-            "{what}: {fast} vs {reference}"
-        );
     }
 
     #[test]
