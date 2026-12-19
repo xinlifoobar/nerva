@@ -386,6 +386,11 @@ Windows is a first-class target, alongside Linux.
   leaves the tokens before it in the cache, because a step changes cache and
   mixer state in place, so the caller has to drop the sequence rather than
   retry it.
+- **How to measure any of this is its own document.**
+  [inference-profiling.md](inference-profiling.md) holds the method: why a host clock
+  cannot time a kernel launch, the CUDA-event recipe that attributes a decode step to
+  upload / kernel / readback / synchronise, how to size a measurement, and the roofline
+  that says when a kernel is finished. Read it before quoting a performance number.
 - **The LM head on the GPU is not yet faster, and was not expected to be by
   much.** Measured on an RTX 4050 Laptop against the AVX2 + 11-thread CPU path,
   alternating runs on a warm page cache, Qwen3-30B-A3B `Q4_0`, 96 tokens:

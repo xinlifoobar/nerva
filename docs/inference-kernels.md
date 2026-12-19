@@ -202,4 +202,6 @@ write is caught rather than silently tolerated.
 **Measure cold and warm runs separately.** The first read of a multi-gigabyte model
 through `mmap` costs more than any kernel here, so comparing a cold run against a warm one
 invents a speedup that does not exist. Alternate the two paths on a warm page cache; see
-the note in [inference.md](inference.md) for the case where this was got wrong.
+the note in [inference.md](inference.md) for the case where this was got wrong, and
+[inference-profiling.md](inference-profiling.md) for how to measure anything here at all —
+including why a host clock around a kernel launch measures the wrong thing.
