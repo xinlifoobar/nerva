@@ -9,6 +9,7 @@
 //! kernels themselves live in the submodules, one per block of the model.
 
 pub mod attention;
+pub mod elementwise;
 pub mod matvec;
 pub mod qk_norm_rope;
 pub mod rms_norm;
