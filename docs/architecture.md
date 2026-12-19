@@ -131,7 +131,9 @@ loop: with a `tool::Toolbox`, the model's tool calls run (after the front end ap
 them where a tool asks for it) and their results go back to the model until it answers
 in text. `cli` is a plain line
 REPL over those sessions: multi-turn chat, printing replies as they stream in, with `/new`,
-`/switch` and `/clear`. `agent-sandbox` runs one command at a time with a
+`/switch` and `/clear`; its sessions have the official tools in `--workdir`, show each call
+and a preview of its result, ask before each command (`y`, `n`, or `a` for the session), and
+Ctrl-C cancels a running turn. `agent-sandbox` runs one command at a time with a
 timeout, capped output, a cleared environment and a kill of the whole process
 tree (process groups on Unix, Job Objects on Windows); tools reach it through the
 `Toolbox` sandbox, which `harness-core` re-exports.

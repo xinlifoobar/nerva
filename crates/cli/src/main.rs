@@ -1,21 +1,28 @@
 //! `nerva`: chat with a model served by a running `nerva-server`.
 //!
 //! A plain line REPL over [`harness_core::session::Sessions`]: each line is
-//! either a `/command` or a user turn, and the reply is printed as the
-//! server streams it. A full-screen TUI comes later.
+//! either a `/command` or a user turn. A turn runs the agent loop with the
+//! official tools in the work directory: replies are printed as the server
+//! streams them, each tool call and a preview of its result are shown, and
+//! a command runs only once the user allows it. A full-screen TUI comes
+//! later.
 
 mod args;
 mod repl;
 
+use std::cell::RefCell;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use harness_core::provider::{ProviderError, Role, ServerProvider, StopReason};
+use harness_core::provider::{ProviderError, Role, ServerProvider, StopReason, ToolCall};
+use harness_core::sandbox::{Limits, Sandbox};
 use harness_core::session::{Approval, Event, SessionId, Sessions, TurnEnd, TurnEndReason};
+use harness_core::tool::{ToolOutput, Toolbox};
+use tokio::sync::Notify;
 
 use args::{Args, Cli};
 use repl::{Command, Input, TrimStream};
@@ -46,15 +53,23 @@ fn main() -> ExitCode {
     }
 }
 
+/// Lines of a tool result shown under its call.
+const PREVIEW_LINES: usize = 5;
+
 /// The chat loop. Returns on `/quit` or end of input.
 fn run(args: &Args) -> io::Result<()> {
     // harness-core is async (HTTP via reqwest); the loop blocks on stdin,
     // so it drives each call to completion on this runtime.
     let rt = tokio::runtime::Runtime::new()?;
     let provider = ServerProvider::new(&args.server, args.model.as_str());
+    let sandbox = Sandbox::new(args.workdir.clone(), Limits::default())
+        .map_err(|e| io::Error::other(format!("--workdir {}: {e}", args.workdir.display())))?;
+    let workdir = sandbox.root().display().to_string();
+    let toolbox = Toolbox::new(harness_plugin::official_tools(), sandbox);
     let mut sessions = Sessions::new();
-    let mut current = sessions.create(provider.clone(), args.config.clone(), None);
+    let mut current = sessions.create(provider.clone(), args.config.clone(), Some(toolbox.clone()));
     let style = Style::detect();
+    let turn_cancel = watch_ctrl_c(&rt);
 
     println!(
         "nerva {}: chatting with `{}` at {}. /help for commands, /quit to leave.",
@@ -62,6 +77,7 @@ fn run(args: &Args) -> io::Result<()> {
         args.model,
         args.server
     );
+    println!("tools work in {workdir}; commands run only once you allow them.");
     println!("session {current}");
 
     let stdin = io::stdin();
@@ -83,48 +99,27 @@ fn run(args: &Args) -> io::Result<()> {
                     // only ever set to an id the store just returned.
                     unreachable!("current session {current} missing");
                 };
-                let mut spinner = Some(Spinner::start());
-                let mut out = TrimStream::default();
+                let cancel = Arc::new(Notify::new());
+                *lock(&turn_cancel) = Some(Arc::clone(&cancel));
+                let ui = RefCell::new(TurnUi::new(&style));
                 let started = Instant::now();
-                let on_event = |event| {
-                    let Event::Text(piece) = event else {
-                        return;
-                    };
-                    let Some(text) = out.push(&piece) else {
-                        return;
-                    };
-                    if let Some(s) = spinner.take() {
-                        s.stop();
-                        print!("{}", style.prompt("nerva> "));
-                    }
-                    print!("{text}");
-                    // A failed flush only delays the text; it shows with
-                    // the next one or the newline after the reply.
-                    let _ = io::stdout().flush();
-                };
                 let result = rt.block_on(session.send_turn(
                     text,
-                    on_event,
-                    |_| Approval::Deny,
-                    std::future::pending(),
+                    |event| ui.borrow_mut().event(event),
+                    |call| ui.borrow_mut().approve(call),
+                    cancel.notified(),
                 ));
-                if let Some(s) = spinner.take() {
-                    s.stop();
-                    if result.is_ok() {
-                        // The reply had no text.
-                        print!("{}", style.prompt("nerva> "));
-                    }
-                }
-                if result.is_ok() || out.started() {
-                    println!();
-                }
+                *lock(&turn_cancel) = None;
+                ui.into_inner().finish();
                 match result {
-                    Ok(reply) => print_footer(&style, &reply, started.elapsed()),
+                    Ok(end) => print_footer(&style, &end, started.elapsed(), args),
                     Err(e) => print_error(&style, &e, args),
                 }
             }
             Input::Command(cmd) => {
-                if let Flow::Quit = command(cmd, &mut sessions, &mut current, &provider, args) {
+                if let Flow::Quit =
+                    command(cmd, &mut sessions, &mut current, &provider, &toolbox, args)
+                {
                     return Ok(());
                 }
             }
@@ -142,6 +137,7 @@ fn command(
     sessions: &mut Sessions,
     current: &mut SessionId,
     provider: &ServerProvider,
+    toolbox: &Toolbox,
     args: &Args,
 ) -> Flow {
     match cmd {
@@ -154,7 +150,8 @@ fn command(
             println!("cleared session {current}");
         }
         Command::New => {
-            *current = sessions.create(provider.clone(), args.config.clone(), None);
+            *current =
+                sessions.create(provider.clone(), args.config.clone(), Some(toolbox.clone()));
             println!("session {current}");
         }
         Command::Sessions => {
@@ -178,16 +175,179 @@ fn command(
     Flow::Continue
 }
 
-/// The line after a reply: token counts, time, and whether it was cut off.
-fn print_footer(style: &Style, reply: &TurnEnd, took: Duration) {
+/// The turn's cancel signal while one runs, for the Ctrl-C handler.
+type TurnCancel = Arc<Mutex<Option<Arc<Notify>>>>;
+
+/// Locks `m`. The lock is only held to swap an `Option`, which cannot
+/// leave it inconsistent, so a poisoned lock is used as it is.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Handles Ctrl-C: during a turn it cancels the turn; at the prompt it
+/// leaves, as it did before a handler replaced the default one.
+fn watch_ctrl_c(rt: &tokio::runtime::Runtime) -> TurnCancel {
+    let turn: TurnCancel = Arc::default();
+    let watched = Arc::clone(&turn);
+    rt.spawn(async move {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            let running = lock(&watched).clone();
+            match running {
+                Some(cancel) => cancel.notify_one(),
+                None => {
+                    println!();
+                    std::process::exit(130);
+                }
+            }
+        }
+    });
+    turn
+}
+
+/// Draws one turn as it happens: the model's text, each tool call, the
+/// approval prompt, and a preview of each result.
+struct TurnUi<'a> {
+    style: &'a Style,
+    spinner: Option<Spinner>,
+    /// The current model reply's text, trimmed as it streams.
+    out: TrimStream,
+    /// The cursor is not at the start of a line.
+    mid_line: bool,
+}
+
+impl<'a> TurnUi<'a> {
+    fn new(style: &'a Style) -> Self {
+        TurnUi {
+            style,
+            spinner: Some(Spinner::start("thinking")),
+            out: TrimStream::default(),
+            mid_line: false,
+        }
+    }
+
+    fn stop_spinner(&mut self) {
+        if let Some(s) = self.spinner.take() {
+            s.stop();
+        }
+    }
+
+    fn end_line(&mut self) {
+        if self.mid_line {
+            println!();
+            self.mid_line = false;
+        }
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Text(piece) => {
+                let first = !self.out.started();
+                let Some(text) = self.out.push(&piece) else {
+                    return;
+                };
+                self.stop_spinner();
+                if first {
+                    print!("{}", self.style.prompt("nerva> "));
+                }
+                print!("{text}");
+                self.mid_line = true;
+                // A failed flush only delays the text; it shows with the
+                // next one or the newline after the reply.
+                let _ = io::stdout().flush();
+            }
+            Event::ToolCall(call) => {
+                self.stop_spinner();
+                self.end_line();
+                println!(
+                    "{}{} {}",
+                    self.style.prompt("tool> "),
+                    call.name,
+                    call.arguments
+                );
+                // The next model reply starts a new block of text.
+                self.out = TrimStream::default();
+            }
+            Event::ToolResult { output, .. } => {
+                self.stop_spinner();
+                self.print_result(&output);
+                self.spinner = Some(Spinner::start("thinking"));
+            }
+        }
+    }
+
+    fn print_result(&self, output: &ToolOutput) {
+        let paint = |s: &str| {
+            if output.is_error {
+                self.style.error_out(s)
+            } else {
+                self.style.dim(s)
+            }
+        };
+        let (lines, rest) = repl::preview(&output.content, PREVIEW_LINES);
+        for line in lines {
+            println!("  {}", paint(line));
+        }
+        if rest > 0 {
+            println!("  {}", self.style.dim(&format!("… {rest} more lines")));
+        }
+    }
+
+    /// Asks whether `call` may run, until the answer is y, n or a. End of
+    /// input, or a failed read, declines.
+    fn approve(&mut self, call: &ToolCall) -> Approval {
+        self.stop_spinner();
+        let answer = loop {
+            print!(
+                "{}",
+                self.style
+                    .prompt(&format!("allow {}? [y]es / [n]o / [a]lways: ", call.name))
+            );
+            let _ = io::stdout().flush();
+            let mut line = String::new();
+            match io::stdin().lock().read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    println!();
+                    break Approval::Deny;
+                }
+                Ok(_) => {
+                    if let Some(answer) = repl::parse_approval(&line) {
+                        break answer;
+                    }
+                }
+            }
+        };
+        if answer != Approval::Deny {
+            self.spinner = Some(Spinner::start("running"));
+        }
+        answer
+    }
+
+    /// Clears the spinner and ends the last line once the turn is over.
+    fn finish(mut self) {
+        self.stop_spinner();
+        self.end_line();
+    }
+}
+
+/// The line after a turn: token counts, time, and why it ended if that was
+/// not a plain answer.
+fn print_footer(style: &Style, end: &TurnEnd, took: Duration, args: &Args) {
     let mut footer = format!(
         "[in {} / out {} tokens, {:.1}s]",
-        reply.usage.input_tokens,
-        reply.usage.output_tokens,
+        end.usage.input_tokens,
+        end.usage.output_tokens,
         took.as_secs_f64()
     );
-    if reply.reason == TurnEndReason::Done(StopReason::MaxTokens) {
-        footer.push_str(" reply cut off at --max-tokens");
+    match end.reason {
+        TurnEndReason::Done(StopReason::MaxTokens) => {
+            footer.push_str(" reply cut off at --max-tokens");
+        }
+        TurnEndReason::StepLimit => footer.push_str(&format!(
+            " stopped after {} model calls in one turn",
+            args.config.max_steps
+        )),
+        TurnEndReason::Cancelled => footer.push_str(" cancelled"),
+        TurnEndReason::Done(_) => {}
     }
     println!("{}", style.dim(&footer));
 }
@@ -243,10 +403,15 @@ impl Style {
     fn error(&self, s: &str) -> String {
         Self::paint(self.err, "31", s)
     }
+
+    /// Red, for an error shown on stdout (a failed tool call).
+    fn error_out(&self, s: &str) -> String {
+        Self::paint(self.out, "31", s)
+    }
 }
 
-/// "thinking…" with elapsed seconds on stderr until a reply's first text
-/// arrives.
+/// "thinking…" (or another label) with elapsed seconds on stderr until
+/// something is printed.
 /// Nothing is drawn when stderr is not a terminal.
 struct Spinner {
     done: Arc<AtomicBool>,
@@ -254,14 +419,14 @@ struct Spinner {
 }
 
 impl Spinner {
-    fn start() -> Self {
+    fn start(label: &'static str) -> Self {
         let done = Arc::new(AtomicBool::new(false));
         let thread = io::stderr().is_terminal().then(|| {
             let done = Arc::clone(&done);
             thread::spawn(move || {
                 let started = Instant::now();
                 while !done.load(Ordering::Relaxed) {
-                    eprint!("\rthinking… {:.0}s ", started.elapsed().as_secs_f64());
+                    eprint!("\r{label}… {:.0}s ", started.elapsed().as_secs_f64());
                     thread::sleep(Duration::from_millis(100));
                 }
                 // Erase the line so the reply starts clean.

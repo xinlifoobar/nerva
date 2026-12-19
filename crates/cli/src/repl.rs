@@ -1,5 +1,7 @@
 //! What a line typed at the prompt means.
 
+use harness_core::session::Approval;
+
 /// Help for the chat commands.
 pub const HELP: &str = "\
 commands:
@@ -10,7 +12,10 @@ commands:
   /switch ID      switch to session ID
   /quit, /exit    leave (Ctrl-D also works)
 
-Anything else is sent to the model.";
+Anything else is sent to the model. It can read files in the work directory,
+and run commands there once you allow each one: y (this once), n (no), or
+a (this tool, for the rest of the session). Ctrl-C stops the current turn;
+at the prompt it leaves.";
 
 /// One line of input.
 #[derive(Debug, PartialEq, Eq)]
@@ -74,6 +79,24 @@ pub fn parse_line(line: &str) -> Input<'_> {
         },
         _ => Command::Invalid(format!("unknown command /{name}; try /help")),
     })
+}
+
+/// The answer to "may this call run?", or `None` if the line is not one.
+pub fn parse_approval(line: &str) -> Option<Approval> {
+    match line.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Some(Approval::Allow),
+        "n" | "no" => Some(Approval::Deny),
+        "a" | "always" => Some(Approval::AllowForSession),
+        _ => None,
+    }
+}
+
+/// The first `max_lines` lines of a tool result, and how many were left
+/// out.
+pub fn preview(content: &str, max_lines: usize) -> (Vec<&str>, usize) {
+    let lines: Vec<&str> = content.lines().collect();
+    let shown = lines.len().min(max_lines);
+    (lines[..shown].to_vec(), lines.len() - shown)
 }
 
 /// Trims a reply that arrives in pieces, as `str::trim` would trim it
@@ -141,6 +164,25 @@ mod tests {
         assert!(!t.started());
         assert_eq!(t.push(" a "), Some("a".into()));
         assert!(t.started());
+    }
+
+    #[test]
+    fn approvals() {
+        assert_eq!(parse_approval("y\n"), Some(Approval::Allow));
+        assert_eq!(parse_approval(" YES "), Some(Approval::Allow));
+        assert_eq!(parse_approval("n"), Some(Approval::Deny));
+        assert_eq!(parse_approval("a"), Some(Approval::AllowForSession));
+        assert_eq!(parse_approval("always"), Some(Approval::AllowForSession));
+        for bad in ["", "maybe", "ya"] {
+            assert_eq!(parse_approval(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn previews() {
+        assert_eq!(preview("a\nb\nc", 5), (vec!["a", "b", "c"], 0));
+        assert_eq!(preview("a\nb\nc", 2), (vec!["a", "b"], 1));
+        assert_eq!(preview("", 2), (vec![], 0));
     }
 
     #[test]
