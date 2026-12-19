@@ -8,6 +8,7 @@
 //! Everything here needs the `cuda` feature, which is off by default. The
 //! kernels themselves live in the submodules, one per block of the model.
 
+pub mod attention;
 pub mod matvec;
 pub mod qk_norm_rope;
 
@@ -40,7 +41,8 @@ pub(super) const MAX_BLOCK: u32 = 256;
 ///
 /// Every kernel here reduces within a block, so every one of them needs this;
 /// only what counts as an item differs. For [`matvec`] it is a quantised block
-/// of a row, for [`qk_norm_rope`] a rotated pair, for a head's output element.
+/// of a row, for [`qk_norm_rope`] a rotated pair, for [`attention`] an output
+/// element of a head.
 pub(super) fn block_threads(work_items: usize) -> u32 {
     let want = u32::try_from(work_items).unwrap_or(MAX_BLOCK);
     want.next_power_of_two().clamp(32, MAX_BLOCK)

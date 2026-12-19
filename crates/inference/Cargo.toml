@@ -24,6 +24,10 @@ tokenizers.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+# Already a dependency. `benches/attention.rs` rebuilds `layers::attention`,
+# which runs one task per head; a serial rebuild would flatter every GPU arm
+# it is compared against.
+rayon.workspace = true
 # Already a dependency; the bench builds Q4_0 blocks, whose scale is an f16.
 half.workspace = true
 
@@ -36,6 +40,9 @@ harness = false
 name = "qk_norm_rope"
 harness = false
 
+[[bench]]
+name = "attention"
+harness = false
 
 [lints]
 workspace = true
