@@ -119,7 +119,9 @@ impl Default for SamplingParams {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerateResponse {
     /// The reply, from [`Role::Assistant`]. Its content is the generated
-    /// text, without a prefill, stop token or stop sequence.
+    /// text, without a prefill, stop token or stop sequence. When it has
+    /// tool calls, its content is the text before them, without trailing
+    /// whitespace.
     pub message: Message,
     /// Why generation ended.
     pub stop_reason: StopReason,
@@ -136,14 +138,20 @@ pub enum StopReason {
     MaxTokens,
     /// This entry of [`GenerateRequest::stop`] matched.
     StopSequence(String),
+    /// The model ended its turn after calling one or more tools: the
+    /// reply's [`Message::tool_calls`] are complete and final.
+    ToolUse,
 }
 
 /// One step of a streamed reply. Concatenating the [`StreamEvent::TextDelta`]
-/// texts gives the [`GenerateResponse`] content of the same generation.
+/// texts gives the [`GenerateResponse`] content of the same generation, and
+/// the [`StreamEvent::ToolCall`]s are its tool calls, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     /// Newly generated text. Only complete UTF-8 is emitted.
     TextDelta(String),
+    /// A complete tool call, sent after the last `TextDelta`.
+    ToolCall(ToolCall),
     /// Generation ended. Always the last event.
     Stop {
         /// Why generation ended.

@@ -1,14 +1,12 @@
 # Tool use design
 
-> **Status:** T1 (`agent-sandbox`) is implemented. T2 is in progress: the
-> IR types (`ToolSpec`, `ToolCall`, `Role::Tool` and the new message and
-> request fields) are in `inference::chat`, and `ChatTemplate::render`
-> renders them, matching `transformers` for Qwen3 and LFM3
-> (`scripts/inference/chat_template_fixtures.py`), and `inference::tool_call`
-> detects and parses both call formats. T3 is in progress: the IR endpoint
-> takes tools, tool calls and tool results, applies the IR rules, and
-> renders them; replies do not carry parsed calls yet. The rest is design
-> only.
+> **Status:** T1 (`agent-sandbox`), T2 (tool calls in `inference`) and T3
+> (the server: IR endpoint and generation path) are implemented. Rendered
+> prompts are checked against `transformers` for Qwen3 and LFM3
+> (`scripts/inference/chat_template_fixtures.py`); with real weights (run by
+> hand, not in CI), Qwen3-4B and LFM3-1.7B each return a parsed
+> `run_command` call over the IR endpoint. The Messages API (T4), the agent
+> loop (T5) and the CLI (T6) are design only.
 > See [Milestones](#milestones).
 
 This document describes how Nerva becomes an agent: a model that can call
@@ -800,8 +798,8 @@ each other and can go in parallel, and so do T4 and T5 once T3 is in.
 | Milestone | Crate | Scope | Done when |
 |---|---|---|---|
 | **T1: sandbox** (done) | `agent-sandbox` | `Sandbox`, `Limits`, `CommandSpec`, `Output`; `run` with timeout, cancel, kill on drop, output cap and drain limit, null stdin, cleared environment, `setsid` and `PR_SET_PDEATHSIG` on Unix and Job Objects on Windows; `resolve` | Sandbox tests pass on Linux and Windows CI, including timeout, cancel and drop on an orphaned child |
-| **T2: tool calls in `inference`** | `inference` | IR fields (`tools`, `tool_calls`, `tool_call_id`, `Role::Tool`, `StopReason::ToolUse`, `StreamEvent::ToolCall`); rendering them with the chat template; `ToolCallFormat` detection and both parsers; the fixture script | Rendered prompts match `transformers` for Qwen3 and LFM3; parser tests pass; prompts without tools are unchanged |
-| **T3: server** | `inference-server` | IR endpoint JSON and validation; call ids; holding back the marker, collecting and parsing calls in `Generator::run`; the `tool_call` event | Generation-path and endpoint tests pass; a `curl` against Qwen3-4B with a tool returns a parsed call |
+| **T2: tool calls in `inference`** (done) | `inference` | IR fields (`tools`, `tool_calls`, `tool_call_id`, `Role::Tool`, `StopReason::ToolUse`, `StreamEvent::ToolCall`); rendering them with the chat template; `ToolCallFormat` detection and both parsers; the fixture script | Rendered prompts match `transformers` for Qwen3 and LFM3; parser tests pass; prompts without tools are unchanged |
+| **T3: server** (done) | `inference-server` | IR endpoint JSON and validation; call ids; holding back the marker, collecting and parsing calls in `Generator::run`; the `tool_call` event | Generation-path and endpoint tests pass; a `curl` against Qwen3-4B with a tool returns a parsed call |
 | **T4: Messages API tools** | `inference-server` | `tools`, `tool_choice` (`auto`, `none`, `disable_parallel_tool_use`), `tool_use` and `tool_result` blocks, `stop_reason: "tool_use"`, streamed `tool_use` blocks; accept and ignore `cache_control` and `metadata`; update inference-server.md | Messages API tests pass; a Messages API agent harness pointed at `nerva-server` with Qwen3-4B completes a turn that calls a tool |
 | **T5: agent loop** | `harness-core` | `Tool`, `ToolContext`, `ToolOutput`; `ServerProvider` sends tools and reads calls; `Session::send` runs the loop with events, approval (one-time and per session), cancellation, step limit and result truncation | Scripted-server loop tests pass |
 | **T6: first tools and CLI** | `harness-plugin`, `cli` | `read_file`, `run_command`, `official_tools()`; event rendering, approval prompt, Ctrl-C cancels a turn, `--workdir` | The ignored end-to-end test passes; a REPL session can answer a question by reading a file |
