@@ -5,8 +5,9 @@
 > prompts are checked against `transformers` for Qwen3 and LFM3
 > (`scripts/inference/chat_template_fixtures.py`); with real weights (run by
 > hand, not in CI), Qwen3-4B and LFM3-1.7B each return a parsed
-> `run_command` call over the IR endpoint. The Messages API (T4), the agent
-> loop (T5) and the CLI (T6) are design only.
+> `run_command` call over the IR endpoint. T5 (the agent loop in
+> `harness-core`) is implemented. The Messages API (T4) and the first tools
+> and CLI (T6) are design only.
 > See [Milestones](#milestones).
 
 This document describes how Nerva becomes an agent: a model that can call
@@ -655,14 +656,21 @@ send(user text):
   step limit reached: end the turn with StepLimit
 ```
 
-- **Events.** The front end passes `on_event: impl FnMut(Event)`:
+- **Events.** The front end passes `on_event: impl FnMut(Event)`, and
+  `Session::send_turn` returns how the turn ended:
 
   ```rust
   pub enum Event {
       Text(String),
       ToolCall(ToolCall),
       ToolResult { id: String, output: ToolOutput },
-      TurnEnd { reason: TurnEndReason, usage: Usage },
+  }
+
+  pub struct TurnEnd {
+      pub reason: TurnEndReason,
+      /// The text of the turn's last model reply.
+      pub text: String,
+      pub usage: Usage,
   }
 
   pub enum TurnEndReason {
@@ -695,8 +703,11 @@ send(user text):
   model call is dropped. A running tool sees the cancellation through
   `ToolContext`, and `run_command` passes it to `Sandbox::run`, which stops the
   command as in [Lifecycle](#lifecycle). The cancelled call's result says it
-  was cancelled by the user, the steps completed so far stay in the history,
-  and the turn ends with `TurnEndReason::Cancelled`.
+  was cancelled by the user (a tool gets 2 s to stop by itself before it is
+  dropped), later calls of the same reply get a "not run" result, the steps
+  completed so far stay in the history, and the turn ends with
+  `TurnEndReason::Cancelled`. A turn cancelled or failed before its first
+  model reply leaves the history as it was.
 - **Limits.** `SessionConfig` gains `max_steps` (default 16). Each tool result
   is cut to 16 KiB before it enters the history, with a note saying so, to
   protect the context window; the cut is the harness's, independent of the
@@ -801,7 +812,7 @@ each other and can go in parallel, and so do T4 and T5 once T3 is in.
 | **T2: tool calls in `inference`** (done) | `inference` | IR fields (`tools`, `tool_calls`, `tool_call_id`, `Role::Tool`, `StopReason::ToolUse`, `StreamEvent::ToolCall`); rendering them with the chat template; `ToolCallFormat` detection and both parsers; the fixture script | Rendered prompts match `transformers` for Qwen3 and LFM3; parser tests pass; prompts without tools are unchanged |
 | **T3: server** (done) | `inference-server` | IR endpoint JSON and validation; call ids; holding back the marker, collecting and parsing calls in `Generator::run`; the `tool_call` event | Generation-path and endpoint tests pass; a `curl` against Qwen3-4B with a tool returns a parsed call |
 | **T4: Messages API tools** | `inference-server` | `tools`, `tool_choice` (`auto`, `none`, `disable_parallel_tool_use`), `tool_use` and `tool_result` blocks, `stop_reason: "tool_use"`, streamed `tool_use` blocks; accept and ignore `cache_control` and `metadata`; update inference-server.md | Messages API tests pass; a Messages API agent harness pointed at `nerva-server` with Qwen3-4B completes a turn that calls a tool |
-| **T5: agent loop** | `harness-core` | `Tool`, `ToolContext`, `ToolOutput`; `ServerProvider` sends tools and reads calls; `Session::send` runs the loop with events, approval (one-time and per session), cancellation, step limit and result truncation | Scripted-server loop tests pass |
+| **T5: agent loop** (done) | `harness-core` | `Tool`, `ToolContext`, `ToolOutput`; `ServerProvider` sends tools and reads calls; `Session::send` runs the loop with events, approval (one-time and per session), cancellation, step limit and result truncation | Scripted-server loop tests pass |
 | **T6: first tools and CLI** | `harness-plugin`, `cli` | `read_file`, `run_command`, `official_tools()`; event rendering, approval prompt, Ctrl-C cancels a turn, `--workdir` | The ignored end-to-end test passes; a REPL session can answer a question by reading a file |
 | **Later** | | Tool use in Chat Completions (with S3); forced `tool_choice` and constrained decoding; streamed arguments; thinking; parallel calls; OS-level isolation; plugin API; saved sessions; context management | Scheduled when there is a need |
 
