@@ -8,12 +8,12 @@
 //
 // The guard below is what lets a kernel still write `#include "common.cu"` for
 // an editor's benefit: the prepended copy defines it, so the include compiles
-// to nothing under NVRTC. See lm_head.cu.
+// to nothing under NVRTC. See matvec.cu.
 #define NERVA_COMMON_CU 1
 
 // Threads a kernel may be launched with at most. The reduction scratch below
 // is indexed by `threadIdx.x`, so a caller sizes its `__shared__` array at
-// this and launches no wider. `ops::cuda::lm_head::MAX_BLOCK` on the Rust
+// this and launches no wider. `ops::cuda::matvec::MAX_BLOCK` on the Rust
 // side must agree with this value.
 #define NERVA_MAX_BLOCK 256
 

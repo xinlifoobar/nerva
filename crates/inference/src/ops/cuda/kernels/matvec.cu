@@ -8,6 +8,9 @@
 // `nerva_f16_to_f32`, `nerva_block_reduce_sum` and `NERVA_MAX_BLOCK` come from
 // common.cu, which `Cuda::kernel` prepends. The 18 and 34 below are
 // `ops::Q4_0_BYTES` and `ops::Q8_0_BYTES`.
+//
+// Nothing here is specific to the LM head: `rows` is the grid dimension and
+// `n_blocks` is a parameter, so any `Q4_0` matrix-by-vector product uses it.
 
 // Prepending is not an `#include`, so an editor opening this file alone would
 // see those three as undefined and offer no jump to them. This include gives it
@@ -16,7 +19,7 @@
 #include "common.cu"
 #endif
 
-extern "C" __global__ void lm_head_q4_0(
+extern "C" __global__ void matvec_q4_0(
     const unsigned char* __restrict__ w,
     const unsigned char* __restrict__ xq,
     float* __restrict__ out,

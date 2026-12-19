@@ -1,4 +1,4 @@
-//! The LM head on the GPU: `logits = W · x` for a `Q4_0` weight matrix.
+//! `Q4_0` matrix-by-vector product on the GPU: `out = W · x`.
 //!
 //! The first block of the model to move onto the device. It is the largest
 //! single matrix outside the experts, it is read once per token and never
@@ -45,7 +45,7 @@ fn block_threads(n_blocks: usize) -> u32 {
 
 /// The kernel's own source. The device-side helpers it calls are prepended
 /// by [`Cuda::kernel`]; see `kernels/common.cu`.
-const KERNEL: &str = include_str!("kernels/lm_head.cu");
+const KERNEL: &str = include_str!("kernels/matvec.cu");
 
 /// Buffers a call writes through. Behind a lock because the model is shared
 /// as `Arc<dyn Model>` while `step` takes `&self`: two threads stepping the
@@ -62,8 +62,11 @@ struct Io {
     out: CudaSlice<f32>,
 }
 
-/// A `Q4_0` LM head held in device memory, with its kernel.
-pub struct LmHead {
+/// A `Q4_0` matrix held in device memory, with its kernel.
+///
+/// The LM head is its only caller today; the attention projections of M3.3
+/// are the same arithmetic at other shapes and use it unchanged.
+pub struct Matvec {
     stream: std::sync::Arc<CudaStream>,
     kernel: CudaFunction,
     /// The whole matrix, row-major `Q4_0` bytes. Read-only, so it is not
@@ -79,9 +82,9 @@ pub struct LmHead {
 
 /// Its shape, which is what a caller can act on; the device buffers have
 /// nothing readable to show. Written out because `CudaSlice` is not `Debug`.
-impl std::fmt::Debug for LmHead {
+impl std::fmt::Debug for Matvec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LmHead")
+        f.debug_struct("Matvec")
             .field("rows", &self.rows)
             .field("cols", &self.cols)
             .field("block", &self.block)
@@ -89,7 +92,7 @@ impl std::fmt::Debug for LmHead {
     }
 }
 
-impl LmHead {
+impl Matvec {
     /// Uploads a `[rows, cols]` `Q4_0` matrix to `cuda` and compiles the
     /// kernel for it.
     ///
@@ -102,7 +105,7 @@ impl LmHead {
     pub fn new(cuda: &Cuda, dtype: TensorType, w: &[u8], rows: usize, cols: usize) -> Result<Self> {
         if dtype != TensorType::Q4_0 {
             return Err(Error::Cuda(format!(
-                "the GPU LM head needs Q4_0 weights, this model's are {dtype:?}"
+                "the GPU matvec needs Q4_0 weights, this one's are {dtype:?}"
             )));
         }
         if !cols.is_multiple_of(QK) {
@@ -120,7 +123,7 @@ impl LmHead {
         }
 
         let stream = cuda.stream().clone();
-        let kernel = cuda.kernel(KERNEL, "lm_head_q4_0")?;
+        let kernel = cuda.kernel(KERNEL, "matvec_q4_0")?;
         let weight = stream.clone_htod(&w[..need]).map_err(err)?;
         let io = Io {
             xq: vec![0; n_blocks * Q8_0_BYTES],
@@ -151,7 +154,7 @@ impl LmHead {
     pub fn matvec(&self, x: &[f32], out: &mut [f32]) -> Result<()> {
         if x.len() != self.cols || out.len() != self.rows {
             return Err(Error::Cuda(format!(
-                "LM head is [{}, {}], called with x of {} and out of {}",
+                "weight is [{}, {}], called with x of {} and out of {}",
                 self.rows,
                 self.cols,
                 x.len(),
@@ -161,7 +164,7 @@ impl LmHead {
         let mut io = self
             .io
             .lock()
-            .map_err(|_| Error::Cuda("the LM head's buffers are poisoned".into()))?;
+            .map_err(|_| Error::Cuda("the matvec's buffers are poisoned".into()))?;
         let io = &mut *io;
 
         cpu::quantize_q8_0(x, &mut io.xq);
@@ -263,7 +266,7 @@ mod tests {
         cpu::matvec(TensorType::Q4_0, &w, &x, &mut want);
 
         let cuda = Cuda::new(0).expect("device 0");
-        let head = LmHead::new(&cuda, TensorType::Q4_0, &w, rows, cols).expect("upload");
+        let head = Matvec::new(&cuda, TensorType::Q4_0, &w, rows, cols).expect("upload");
         let mut got = vec![0.0; rows];
         head.matvec(&x, &mut got).expect("launch");
 
@@ -282,14 +285,14 @@ mod tests {
         assert!(want.iter().any(|v| v.abs() > 1.0), "degenerate reference");
     }
 
-    /// The head is `Q4_0` only, and says so rather than reading the bytes as
+    /// The weight is `Q4_0` only, and says so rather than reading the bytes as
     /// if they were.
     #[test]
     #[ignore = "needs a CUDA device"]
     fn refuses_a_weight_that_is_not_q4_0() {
         let cuda = Cuda::new(0).expect("device 0");
         let w = vec![0u8; 64 * Q8_0_BYTES];
-        let e = LmHead::new(&cuda, TensorType::Q8_0, &w, 1, 64).expect_err("must fail");
+        let e = Matvec::new(&cuda, TensorType::Q8_0, &w, 1, 64).expect_err("must fail");
         assert!(matches!(e, Error::Cuda(_)), "{e:?}");
     }
 
@@ -300,7 +303,7 @@ mod tests {
         let (rows, cols) = (8, 64);
         let w = weight(rows, cols, 3);
         let cuda = Cuda::new(0).expect("device 0");
-        let head = LmHead::new(&cuda, TensorType::Q4_0, &w, rows, cols).expect("upload");
+        let head = Matvec::new(&cuda, TensorType::Q4_0, &w, rows, cols).expect("upload");
         let mut out = vec![0.0; rows];
         let e = head
             .matvec(&values(cols + QK, 1), &mut out)

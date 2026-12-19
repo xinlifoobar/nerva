@@ -8,7 +8,7 @@
 //! Everything here needs the `cuda` feature, which is off by default. The
 //! kernels themselves live in the submodules, one per block of the model.
 
-pub mod lm_head;
+pub mod matvec;
 
 use std::fmt;
 use std::sync::Arc;

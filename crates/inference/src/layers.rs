@@ -27,7 +27,7 @@ pub(crate) struct Head {
     /// Set by [`Head::upload`]; `None` until then, and always `None` on a
     /// model loaded without a device.
     #[cfg(feature = "cuda")]
-    gpu: Option<crate::ops::cuda::lm_head::LmHead>,
+    gpu: Option<crate::ops::cuda::matvec::Matvec>,
 }
 
 impl Head {
@@ -50,7 +50,7 @@ impl Head {
         let [rows, cols] = *self.weight.shape() else {
             unreachable!("a Matrix is two-dimensional by construction")
         };
-        self.gpu = Some(crate::ops::cuda::lm_head::LmHead::new(
+        self.gpu = Some(crate::ops::cuda::matvec::Matvec::new(
             cuda,
             self.weight.dtype(),
             self.weight.bytes(),

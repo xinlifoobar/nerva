@@ -35,7 +35,7 @@ Two patterns worth copying when the time comes, neither needed yet:
   is a dtype seam, not a backend seam.
 - **vLLM's capability contract** (`LinearKernel::is_supported` / `can_implement`): each
   returns `(bool, reason)`, and the reasons are collected into the error when no kernel
-  fits. `LmHead::new` already names why it declined a non-`Q4_0` weight; this is that
+  fits. `Matvec::new` already names why it declined a non-`Q4_0` weight; this is that
   idea generalised.
 
 ## Stages
@@ -46,7 +46,7 @@ fires, not on a schedule.
 ### Stage 0 — now
 
 One module per GPU op under `ops/cuda/`, each owning its kernel source and launch
-configuration. No trait and no device enum: `layers::Head` holds an `Option<LmHead>` and
+configuration. No trait and no device enum: `layers::Head` holds an `Option<Matvec>` and
 is the single place that decides where the LM head runs. Device-side helpers live in one
 `kernels/common.cu`, prepended to each kernel by `Cuda::kernel`.
 
@@ -101,7 +101,7 @@ pub fn matvec(dtype: TensorType, w: &[u8], x: &[f32], out: &mut [f32])
 
 The weight is an argument. A `Backend` trait would keep it one, and a CUDA implementation
 of that signature would have to copy `w` to the device on every call — undoing the one
-thing M3.2 is. `LmHead::new` uploads the weight, compiles the kernel and allocates both
+thing M3.2 is. `Matvec::new` uploads the weight, compiles the kernel and allocates both
 staging buffers, so that a token costs a quantise, a small copy and a launch.
 
 A `Tensor` is a cheap shared handle (`Arc<dyn AsRef<[u8]>>`, cloned without copying), so
@@ -134,13 +134,15 @@ vtable. ggml's `ggml_backend_i` is a function-pointer table because llama.cpp lo
 backends dynamically, and candle pays per-op dynamic dispatch for the same generality;
 neither constraint applies here.
 
-**One kernel per operation, not per caller.** `lm_head_q4_0`'s body mentions no LM head:
-it is a generic `Q4_0` mat-vec whose only per-caller inputs, `rows` and `n_blocks`, are
-launch parameters. The attention projections M3.3 needs are the same arithmetic at other
-shapes, so they get the same kernel, renamed `matvec_q4_0` — the CPU side already works
-this way, with `matvec` a one-matrix call into `matvecs`. What does earn a second kernel is
-a change of instantiation axis, as in vLLM's rule above: another dtype family, or prefill's
-mat-*mat*, which is a different parallel shape rather than a loop around this one.
+**One kernel per operation, not per caller.** The first GPU kernel was written for the LM
+head and named after it, but its body mentions no LM head: it is a generic `Q4_0` mat-vec
+whose only per-caller inputs, `rows` and `n_blocks`, are a grid dimension and a parameter.
+It is therefore `matvec_q4_0` in `kernels/matvec.cu`, and the attention projections of M3.3
+— the same arithmetic at other shapes — will call it unchanged. The CPU side has always
+worked this way: `ops::cpu::matvec` is a one-matrix call into `matvecs`, serving the head
+and the projections both. What does earn a second kernel is a change of instantiation axis,
+as in vLLM's rule above: another dtype family, or prefill's mat-*mat*, which is a different
+parallel shape rather than a loop around this one.
 
 **Trigger:** the third `upload` body. Two is not enough — at two implementations a trait
 only moves the duplication, the same rule Stage 2 applies to kernels.
