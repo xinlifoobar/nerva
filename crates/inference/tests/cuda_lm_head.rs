@@ -1,13 +1,24 @@
-//! The GPU LM head against the CPU one, on a real model file.
+//! A model on the GPU against the same file on the CPU.
 //!
-//! The unit tests in `ops::cuda::matvec` pin the kernel down against
-//! `ops::cpu::matvec` on synthetic bytes. This checks the other half: that a
-//! model loaded onto a device produces the same logits as the same file
-//! loaded without one, through the whole forward pass and the real
-//! `output.weight`.
+//! The unit tests in `ops::cuda` pin each kernel down against its
+//! `ops::cpu` counterpart on synthetic bytes. This checks the other half:
+//! that a model loaded onto a device produces the same logits as the same
+//! file loaded without one, through the whole forward pass and the real
+//! weights.
+//!
+//! Since `models::qwen3_cuda`, the `Q4_0` fixture takes the resident path --
+//! every operation of the step a kernel launch, the activations never leaving
+//! VRAM -- so this is now the test that catches the two descriptions of
+//! Qwen3's forward pass drifting apart. `fully_on_device` is asserted for
+//! exactly that reason: without it a fallback to the host path would make this
+//! compare the CPU against itself and pass for the wrong reason.
 #![cfg(feature = "cuda")]
 
 use inference::{Device, load_file, load_on_file};
+
+/// Context length to place the model for. Small on purpose: it sizes the
+/// device-resident KV cache, and these tests run one or a few tokens.
+const CTX: usize = 64;
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
@@ -26,20 +37,29 @@ fn logits_match_the_cpu_path() {
     let want = cpu.forward(&tokens, &mut cache).expect("CPU forward");
 
     let device = Device::cuda(0).expect("device 0");
-    let gpu = load_on_file(&path, &device).expect("load onto the device");
+    let gpu = load_on_file(&path, &device, CTX).expect("load onto the device");
+    assert!(
+        gpu.fully_on_device(),
+        "every weight in this fixture is Q4_0, so the resident path must have \
+         been built -- a fallback here would compare the CPU against itself"
+    );
     let mut cache = gpu.new_cache(64);
     let got = gpu.forward(&tokens, &mut cache).expect("GPU forward");
 
     assert_eq!(want.len(), got.len());
-    // Only the LM head moved, so the hidden states going into it are
-    // bit-identical; the difference is the kernel's own reduction order and
-    // its FMA. Absolute, because these logits are around 1.
+    // Every reduction in the model is reordered now, not just the head's: each
+    // of the matvecs folds a row across a block, each RMSNorm folds its mean
+    // square the same way, and so does the softmax denominator. The measured
+    // worst difference is **2.4e-7**, which is one ulp at this magnitude -- the
+    // reordering does not compound over this fixture's layers at all. The
+    // bound is 1e-5, forty times that, so it is a real check and not a
+    // rubber stamp. Absolute, because these logits are around 1.
     let worst = want
         .iter()
         .zip(&got)
         .map(|(w, g)| (w - g).abs())
         .fold(0.0f32, f32::max);
-    assert!(worst <= 1e-4, "largest difference {worst:e}");
+    assert!(worst <= 1e-5, "largest difference {worst:e}");
     // The run has to have produced something for that bound to mean anything.
     assert!(want.iter().any(|v| v.abs() > 0.1), "degenerate logits");
 }
@@ -63,7 +83,7 @@ fn a_weight_the_kernel_cannot_read_stays_on_the_host() {
     let want = cpu.forward(&tokens, &mut cache).expect("CPU forward");
 
     let device = Device::cuda(0).expect("device 0");
-    let gpu = load_on_file(&path, &device).expect("a Q8_0 head must not fail the load");
+    let gpu = load_on_file(&path, &device, CTX).expect("a Q8_0 head must not fail the load");
     let mut cache = gpu.new_cache(64);
     let got = gpu.forward(&tokens, &mut cache).expect("forward");
 

@@ -112,7 +112,9 @@ impl Qwen3Moe {
 }
 
 impl Model for Qwen3Moe {
-    fn place(&mut self, device: &Device) -> Result<()> {
+    fn place(&mut self, device: &Device, _max_positions: usize) -> Result<()> {
+        // Only the head is placed: this architecture has no resident path, so
+        // nothing here allocates a KV cache and the context length is unused.
         self.output.place(device)
     }
 

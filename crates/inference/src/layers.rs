@@ -80,6 +80,16 @@ impl Head {
         Ok(())
     }
 
+    /// The weight itself, for a backend that places the whole model rather
+    /// than this one operator: `models::qwen3_cuda` builds its own matvec for
+    /// it alongside the other 252.
+    ///
+    /// Only that backend asks, so without the feature nothing calls this.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn weight(&self) -> &Matrix {
+        &self.weight
+    }
+
     /// `out = head · x`, on the GPU if one was attached.
     pub(crate) fn matvec(&self, x: &[f32], out: &mut [f32]) -> Result<()> {
         debug_assert_eq!(self.weight.shape(), [out.len(), x.len()]);
@@ -353,15 +363,15 @@ pub(crate) struct AttnConfig {
 pub(crate) struct Attn {
     config: AttnConfig,
     /// `[n_heads * head_dim, hidden]`.
-    q: Matrix,
+    pub(crate) q: Matrix,
     /// `[n_kv_heads * head_dim, hidden]`.
-    k: Matrix,
+    pub(crate) k: Matrix,
     /// `[n_kv_heads * head_dim, hidden]`.
-    v: Matrix,
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
+    pub(crate) v: Matrix,
+    pub(crate) q_norm: Vec<f32>,
+    pub(crate) k_norm: Vec<f32>,
     /// `[hidden, n_heads * head_dim]`.
-    o: Matrix,
+    pub(crate) o: Matrix,
 }
 
 impl Attn {

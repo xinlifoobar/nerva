@@ -228,7 +228,9 @@ fn short_conv(l: usize, conv: &ShortConv, cache: &mut Cache, s: &mut Scratch) {
 }
 
 impl Model for Lfm3 {
-    fn place(&mut self, device: &Device) -> Result<()> {
+    fn place(&mut self, device: &Device, _max_positions: usize) -> Result<()> {
+        // Only the head is placed: this architecture has no resident path, so
+        // nothing here allocates a KV cache and the context length is unused.
         self.output.place(device)
     }
 

@@ -67,15 +67,23 @@ pub fn load_file(path: impl AsRef<Path>) -> Result<Arc<dyn Model>> {
 /// [`load_traced`] still has a match of its own, and that is not the same
 /// duplication: it supports one architecture, and its body differs -- it reads
 /// the config to size a [`RouteTrace`] before building.
-pub fn load_on(src: &impl ModelSource, device: &Device) -> Result<Arc<dyn Model>> {
+pub fn load_on(
+    src: &impl ModelSource,
+    device: &Device,
+    max_positions: usize,
+) -> Result<Arc<dyn Model>> {
     let mut model = load_boxed(src)?;
-    model.place(device)?;
+    model.place(device, max_positions)?;
     Ok(model.into())
 }
 
 /// Loads a model from a GGUF file onto `device`. See [`load_on`].
-pub fn load_on_file(path: impl AsRef<Path>, device: &Device) -> Result<Arc<dyn Model>> {
-    load_on(&GgufFile::open(path)?, device)
+pub fn load_on_file(
+    path: impl AsRef<Path>,
+    device: &Device,
+    max_positions: usize,
+) -> Result<Arc<dyn Model>> {
+    load_on(&GgufFile::open(path)?, device, max_positions)
 }
 
 /// Loads a Mixture-of-Experts model with a [`RouteTrace`] attached, sized
