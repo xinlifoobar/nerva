@@ -1,5 +1,7 @@
 //! Command-line flags.
 
+use std::path::PathBuf;
+
 use harness_core::provider::SamplingParams;
 use harness_core::session::SessionConfig;
 
@@ -7,7 +9,9 @@ use harness_core::session::SessionConfig;
 pub const USAGE: &str = "\
 usage: nerva --model NAME [options]
 
-Chat with a model served by a running nerva-server.
+Chat with a model served by a running nerva-server. The model can read
+files and, with your approval for each command, run commands in the work
+directory.
 
 options:
   --model NAME      the model name the server was started with (its --name)
@@ -15,6 +19,8 @@ options:
   --system TEXT     system prompt for every session
   --max-tokens N    most tokens per reply (default 1024)
   --temperature F   sampling temperature, 0 for greedy (default {temperature})
+  --workdir DIR     the directory the model's tools work in (default: the
+                    current directory)
   -h, --help        show this help
   -V, --version     show the version
 
@@ -40,6 +46,8 @@ pub struct Args {
     pub model: String,
     /// The config each new session starts with.
     pub config: SessionConfig,
+    /// Where tools read files and run commands.
+    pub workdir: PathBuf,
 }
 
 /// The usage text with defaults filled in.
@@ -61,6 +69,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut server = "http://127.0.0.1:8080".to_owned();
     let mut model = None;
     let mut config = SessionConfig::default();
+    let mut workdir = PathBuf::from(".");
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -69,6 +78,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--server" => server = value.clone(),
             "--model" => model = Some(value.clone()),
             "--system" => config.system = Some(value.clone()),
+            "--workdir" => workdir = PathBuf::from(value),
             "--max-tokens" => match value.parse() {
                 Ok(n) if n > 0 => config.max_tokens = n,
                 _ => return Err(bad()),
@@ -85,6 +95,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         server,
         model,
         config,
+        workdir,
     }))
 }
 
@@ -104,6 +115,7 @@ mod tests {
         assert_eq!(a.server, "http://127.0.0.1:8080");
         assert_eq!(a.model, "qwen");
         assert_eq!(a.config, SessionConfig::default());
+        assert_eq!(a.workdir, PathBuf::from("."));
     }
 
     #[test]
@@ -119,6 +131,8 @@ mod tests {
             "64",
             "--temperature",
             "0",
+            "--workdir",
+            "/tmp/w",
         ])
         .unwrap() else {
             panic!("expected a chat");
@@ -127,6 +141,7 @@ mod tests {
         assert_eq!(a.config.system.as_deref(), Some("Be brief."));
         assert_eq!(a.config.max_tokens, 64);
         assert_eq!(a.config.sampling.temperature, 0.0);
+        assert_eq!(a.workdir, PathBuf::from("/tmp/w"));
     }
 
     #[test]

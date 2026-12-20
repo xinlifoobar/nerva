@@ -115,7 +115,7 @@ and text generation with
 and the Messages API server with
 `cargo run --release -p inference-server -- <file.gguf> [--tokenizer FILE] [--chat-template FILE] [--name NAME] [--ctx N] [--addr ADDR] [--threads N]`,
 and the chat REPL against that server with
-`cargo run -p cli -- --model NAME [--server URL] [--system TEXT] [--max-tokens N] [--temperature F]`.
+`cargo run -p cli -- --model NAME [--server URL] [--system TEXT] [--max-tokens N] [--temperature F] [--workdir DIR]`.
 
 ## Python
 
