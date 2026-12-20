@@ -250,9 +250,15 @@ marker is shared.
 
 **XML parameter values.** `<parameter=K>` holds text. LFM3's template writes
 strings as they are and everything else as JSON (`render_value`). The parser
-reverses that with the tool's schema: a parameter whose schema type is
-`string` (or that has no schema) stays a string; any other value is parsed as
-JSON, and kept as a string if that fails.
+reverses that with the tool's schema. A parameter's types come from its
+`type` (one name or a list) or, failing that, from the `type`s of its `anyOf`
+or `oneOf` branches, which is how generated schemas write optional values. A
+parameter that may be a string (or has no types) stays a string, except
+`null` where null is allowed too. Any other value is parsed as JSON and kept
+if its type is allowed: an integral number such as `5.0` counts as an
+integer, and empty text as an empty object or array. Otherwise it stays a
+string, for the tool to refuse. vLLM's Qwen3-Coder parser reads values the
+same way.
 
 **What counts as a call.** Everything from the first `<tool_call>` to the end of
 the reply is the tool-call section. The text before it is the message's
