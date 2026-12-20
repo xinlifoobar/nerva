@@ -330,13 +330,20 @@ async fn allow_is_not_remembered_but_allow_for_session_is() {
 
 #[tokio::test]
 async fn the_step_limit_ends_a_turn() {
-    let echo = || calls(&[("c", "echo", json!({ "text": "again" }))]);
-    let (server, url) = serve(vec![echo(), echo(), echo()]).await;
+    let echo = |say: &str| {
+        let Script::Events(mut events) = calls(&[("c", "echo", json!({ "text": "again" }))]) else {
+            unreachable!()
+        };
+        events.insert(0, StreamEventJson::TextDelta { text: say.into() });
+        Script::Events(events)
+    };
+    let (server, url) = serve(vec![echo("One"), echo("Two"), echo("Three")]).await;
     let (tools, runs) = toolbox();
     let mut store = Sessions::new();
     let id = store.create(ServerProvider::new(&url, "m"), config(), Some(tools));
     let end = store.get_mut(&id).unwrap().send("Loop").await.unwrap();
     assert_eq!(end.reason, TurnEndReason::StepLimit);
+    assert_eq!(end.text, "Three");
     assert_eq!(runs("echo"), 3);
     assert_eq!(server.requests.lock().unwrap().len(), 3);
 }
