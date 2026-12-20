@@ -8,7 +8,7 @@ sandbox, and the whole stack lives in one Rust workspace.
 
 > **Status: early.** The `inference` crate loads Qwen3 dense, Qwen3 MoE and LFM3 models from
 > GGUF and generates text with them on the CPU, with the first CUDA kernels in
-> (see [docs/inference.md](docs/inference.md)).
+> behind the optional `cuda` feature (see [docs/inference.md](docs/inference.md)).
 > `inference-server` serves it over the Messages API and over an endpoint that
 > takes and returns the internal representation (IR) as JSON, whole or
 > streamed ([docs/inference-server.md](docs/inference-server.md)).
