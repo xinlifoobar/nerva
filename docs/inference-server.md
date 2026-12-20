@@ -264,8 +264,9 @@ Response (`200`):
 }
 ```
 
-`stop_reason` is `{"type": "end_turn"}`, `{"type": "max_tokens"}` or
-`{"type": "stop_sequence", "sequence": "..."}`.
+`stop_reason` is `{"type": "end_turn"}`, `{"type": "max_tokens"}`,
+`{"type": "stop_sequence", "sequence": "..."}` or `{"type": "tool_use"}`, the
+last when `message.tool_calls` holds the calls the model made.
 
 Errors:
 
@@ -404,8 +405,10 @@ event: stop
 data: {"type":"stop","stop_reason":{"type":"end_turn"},"usage":{"input_tokens":24,"output_tokens":8}}
 ```
 
-or, on a failure mid-stream,
-`event: error` / `{"type":"error","error":{"type":"internal","message":"..."}}`.
+A reply with tool calls sends one `tool_call` event per call between the text
+and `stop` (see [tool-use.md](tool-use.md#ir-endpoint-contract)). A failure
+mid-stream is `event: error` with
+`{"type":"error","error":{"type":"internal","message":"..."}}`.
 `harness_core::provider::ServerProvider::generate_stream` reads this stream.
 
 ## Chat template

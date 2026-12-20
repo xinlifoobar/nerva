@@ -4,11 +4,12 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use inference::tool_call::{self, ToolCallFormat};
 use inference::{ChatTemplate, Engine, GenerateParams, Model, Sampler, Tokenizer};
 
 use crate::error::GenerateError;
 use inference::chat::{
-    GenerateRequest, GenerateResponse, Message, Role, StopReason, StreamEvent, Usage,
+    GenerateRequest, GenerateResponse, Message, Role, StopReason, StreamEvent, ToolSpec, Usage,
 };
 
 /// Tokens that end a reply or document, by name. The model's own EOS token
@@ -27,6 +28,9 @@ pub struct Generator {
     /// Seed for the next request's sampler. A counter rather than a clock,
     /// so a fresh server replays the same samples for the same requests.
     next_seed: AtomicU64,
+    /// Number of the next tool call's id, `call_N`. Unique for the life of
+    /// the process, so a client can match results to calls across turns.
+    next_call: AtomicU64,
 }
 
 impl Generator {
@@ -58,6 +62,7 @@ impl Generator {
             context_len,
             stop_tokens,
             next_seed: AtomicU64::new(0),
+            next_call: AtomicU64::new(0),
         }
     }
 
@@ -66,11 +71,12 @@ impl Generator {
     /// runtime.
     pub fn generate(&self, req: &GenerateRequest) -> Result<GenerateResponse, GenerateError> {
         let prepared = self.prepare(req)?;
-        let mut content = String::new();
+        let mut message = Message::text(Role::Assistant, "");
         let mut end = None;
         self.run(prepared, |event| {
             match event {
-                StreamEvent::TextDelta(text) => content.push_str(&text),
+                StreamEvent::TextDelta(text) => message.content.push_str(&text),
+                StreamEvent::ToolCall(call) => message.tool_calls.push(call),
                 StreamEvent::Stop { reason, usage } => end = Some((reason, usage)),
             }
             ControlFlow::Continue(())
@@ -81,7 +87,7 @@ impl Generator {
             unreachable!("generation ended without a Stop event");
         };
         Ok(GenerateResponse {
-            message: Message::text(Role::Assistant, content),
+            message,
             stop_reason,
             usage,
         })
@@ -94,9 +100,17 @@ impl Generator {
     /// still turn a bad request into an HTTP error before its event stream
     /// starts.
     pub fn prepare(&self, req: &GenerateRequest) -> Result<Prepared, GenerateError> {
-        if !req.tools.is_empty() && self.template.tool_call_format().is_none() {
-            return Err(GenerateError::ToolsUnsupported);
-        }
+        // Calls are only looked for when the request offers tools, so a
+        // request without them is generated exactly as before tools existed.
+        let tool_format = if req.tools.is_empty() {
+            None
+        } else {
+            Some(
+                self.template
+                    .tool_call_format()
+                    .ok_or(GenerateError::ToolsUnsupported)?,
+            )
+        };
         let prompt = self
             .template
             .render(&req.messages, &req.tools)
@@ -124,16 +138,20 @@ impl Generator {
             },
             sampler,
             stop: req.stop.clone(),
+            tools: req.tools.clone(),
+            tool_format,
         })
     }
 
     /// Generates the reply `prepared` describes, passing it to `emit` as
-    /// [`StreamEvent::TextDelta`]s and a final [`StreamEvent::Stop`].
+    /// [`StreamEvent::TextDelta`]s, then any [`StreamEvent::ToolCall`]s, then
+    /// a final [`StreamEvent::Stop`].
     ///
-    /// Text that could be the start of a stop sequence is held back until it
-    /// is known not to be, so no part of a stop sequence is ever emitted. If
-    /// `emit` returns [`ControlFlow::Break`], for example because the client
-    /// went away, generation is cancelled and no `Stop` is sent. Blocks like
+    /// Text that could be the start of a stop sequence, or of a tool call
+    /// when the request has tools, is held back until it is known not to
+    /// be, so neither is ever streamed as text (see [`Reply`]). If `emit`
+    /// returns [`ControlFlow::Break`], for example because the client went
+    /// away, generation is cancelled and no `Stop` is sent. Blocks like
     /// [`generate`](Self::generate).
     pub fn run(
         &self,
@@ -145,51 +163,156 @@ impl Generator {
             params,
             mut sampler,
             stop,
+            tools,
+            tool_format,
             ..
         } = prepared;
-        let mut text = String::new();
-        // `text[..sent]` has been emitted.
-        let mut sent = 0;
-        let mut matched: Option<(usize, &str)> = None;
+        let mut reply = Reply::new(&stop, tool_format.map(|f| (f, tools.as_slice())));
         let mut cancelled = false;
         // A panic in an earlier request poisons the lock, but the engine
         // starts every generation from an empty cache, so its state is
         // still usable.
         let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         let out = engine.generate(&prompt, &params, &mut sampler, |piece| {
-            let searched = text.len();
-            text.push_str(piece);
-            matched = find_stop(&text, searched, &stop);
-            let limit = match matched {
-                Some((at, _)) => at,
-                None => emit_limit(&text, &stop),
-            };
-            if limit > sent {
-                let delta = text[sent..limit].to_string();
-                sent = limit;
-                if emit(StreamEvent::TextDelta(delta)).is_break() {
-                    cancelled = true;
-                    return ControlFlow::Break(());
-                }
+            let (delta, flow) = reply.push(piece);
+            if let Some(delta) = delta
+                && emit(StreamEvent::TextDelta(delta)).is_break()
+            {
+                cancelled = true;
+                return ControlFlow::Break(());
             }
-            if matched.is_some() {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
+            flow
         })?;
         drop(engine);
         if cancelled {
             return Ok(());
         }
+        let usage = Usage {
+            input_tokens: count(out.prompt_tokens),
+            output_tokens: count(out.tokens.len()),
+        };
+        let next_id = || {
+            let n = self.next_call.fetch_add(1, Ordering::Relaxed);
+            format!("call_{n}")
+        };
+        // The stream ends after the last event either way, so a Break only
+        // skips the events after it.
+        for event in reply.finish(out.stop, usage, next_id) {
+            if emit(event).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
 
+/// The text of a reply as it is generated: what may be streamed yet, and,
+/// once generation ends, the events that finish it.
+///
+/// Text is held back while it could still be the start of a stop sequence,
+/// so no part of one is ever emitted. With tools, the same goes for the
+/// start of a call ([`tool_call::START`]) and for trailing whitespace: once
+/// a call starts, nothing more is streamed, since the rest is the tool-call
+/// section, and the text before it ends without trailing whitespace, so the
+/// streamed text is the reply's content either way.
+#[derive(Debug)]
+struct Reply<'a> {
+    stops: &'a [String],
+    /// How calls are written and the tools they may call, if the request
+    /// has tools.
+    tools: Option<(ToolCallFormat, &'a [ToolSpec])>,
+    /// [`tool_call::START`], as the one "stop sequence" to look for and hold
+    /// back, when there are tools; empty otherwise.
+    start: Vec<String>,
+    text: String,
+    /// `text[..sent]` has been emitted.
+    sent: usize,
+    /// Where the first of `stops` matched, and which.
+    matched: Option<(usize, &'a str)>,
+    /// Where the tool-call section starts.
+    section: Option<usize>,
+}
+
+impl<'a> Reply<'a> {
+    fn new(stops: &'a [String], tools: Option<(ToolCallFormat, &'a [ToolSpec])>) -> Self {
+        Reply {
+            stops,
+            tools,
+            start: tools
+                .map(|_| vec![tool_call::START.to_string()])
+                .unwrap_or_default(),
+            text: String::new(),
+            sent: 0,
+            matched: None,
+            section: None,
+        }
+    }
+
+    /// Adds a generated piece. Returns the text that can be emitted now, and
+    /// whether generation should go on: it stops at a stop sequence.
+    fn push(&mut self, piece: &str) -> (Option<String>, ControlFlow<()>) {
+        let searched = self.text.len();
+        self.text.push_str(piece);
+        self.matched = find_stop(&self.text, searched, self.stops);
+        if self.section.is_none() {
+            self.section = find_stop(&self.text, searched, &self.start).map(|(at, _)| at);
+        }
+        let limit = match (self.matched, self.section) {
+            // The earlier of the two ends what can be streamed.
+            (Some((at, _)), Some(section)) if section < at => self.before_section(section),
+            (Some((at, _)), _) => at,
+            (None, Some(section)) => self.before_section(section),
+            (None, None) => {
+                let limit =
+                    emit_limit(&self.text, self.stops).min(emit_limit(&self.text, &self.start));
+                // Whitespace before what is held back is held too: if a call
+                // follows, it is not part of the content.
+                if self.tools.is_some() {
+                    self.text[..limit].trim_end().len()
+                } else {
+                    limit
+                }
+            }
+        };
+        let delta = (limit > self.sent).then(|| {
+            let delta = self.text[self.sent..limit].to_string();
+            self.sent = limit;
+            delta
+        });
+        let flow = if self.matched.is_some() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        };
+        (delta, flow)
+    }
+
+    /// The end of the content when the tool-call section starts at
+    /// `section`: the text before it, without trailing whitespace.
+    fn before_section(&self, section: usize) -> usize {
+        self.text[..section].trim_end().len()
+    }
+
+    /// The events that finish the reply, given why the engine stopped:
+    /// the text held back, then the tool calls and `Stop`.
+    ///
+    /// Calls are returned only if generation ended at an end-of-turn token
+    /// and the whole section parses. Otherwise the section is text, and the
+    /// reply ends with the reason generation did: a reply cut off mid-turn
+    /// may have been about to change its plan, so its calls are not final.
+    fn finish(
+        self,
+        engine_stop: inference::StopReason,
+        usage: Usage,
+        next_id: impl FnMut() -> String,
+    ) -> Vec<StreamEvent> {
         // A stop sequence can also match in the text flushed after the
         // engine stopped for another reason; the text is cut either way.
-        let (end, reason) = match matched {
+        let (end, reason) = match self.matched {
             Some((at, stop)) => (at, StopReason::StopSequence(stop.to_string())),
             None => (
-                text.len(),
-                match out.stop {
+                self.text.len(),
+                match engine_stop {
                     inference::StopReason::StopToken(_) => StopReason::EndTurn,
                     // The context check in `prepare` leaves room for
                     // max_tokens, so a full context only happens at
@@ -203,19 +326,39 @@ impl Generator {
                 },
             ),
         };
-        // Text held back because it might have started a stop sequence.
-        if end > sent && emit(StreamEvent::TextDelta(text[sent..end].to_string())).is_break() {
-            return Ok(());
+        let calls = match (self.tools, self.section) {
+            (Some((format, tools)), Some(section))
+                if section < end && reason == StopReason::EndTurn =>
+            {
+                format
+                    .parse(&self.text[section..end], tools, next_id)
+                    .map(|calls| (section, calls))
+            }
+            _ => None,
+        };
+        let mut events = Vec::new();
+        let (end, reason) = match calls {
+            Some((section, calls)) => {
+                let end = self.before_section(section);
+                if end > self.sent {
+                    events.push(StreamEvent::TextDelta(
+                        self.text[self.sent..end].to_string(),
+                    ));
+                }
+                events.extend(calls.into_iter().map(StreamEvent::ToolCall));
+                (None, StopReason::ToolUse)
+            }
+            None => (Some(end), reason),
+        };
+        if let Some(end) = end
+            && end > self.sent
+        {
+            events.push(StreamEvent::TextDelta(
+                self.text[self.sent..end].to_string(),
+            ));
         }
-        // The stream is over either way, so a Break here changes nothing.
-        let _ = emit(StreamEvent::Stop {
-            reason,
-            usage: Usage {
-                input_tokens: count(out.prompt_tokens),
-                output_tokens: count(out.tokens.len()),
-            },
-        });
-        Ok(())
+        events.push(StreamEvent::Stop { reason, usage });
+        events
     }
 }
 
@@ -228,6 +371,9 @@ pub struct Prepared {
     params: GenerateParams,
     sampler: Sampler,
     stop: Vec<String>,
+    tools: Vec<ToolSpec>,
+    /// `Some` only when there are `tools`.
+    tool_format: Option<ToolCallFormat>,
 }
 
 impl Prepared {
@@ -330,6 +476,203 @@ mod tests {
         let s = stops(&["éa"]);
         assert_eq!(emit_limit("xé", &s), 1);
         assert_eq!(emit_limit("xéb", &s), 4);
+    }
+
+    use inference::chat::ToolCall;
+
+    const USAGE: Usage = Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+    };
+    const END_TURN: inference::StopReason = inference::StopReason::StopToken(0);
+
+    fn tools() -> Vec<ToolSpec> {
+        vec![ToolSpec {
+            name: "run_command".into(),
+            description: String::new(),
+            parameters: r#"{"type":"object","properties":{"command":{"type":"string"}}}"#.into(),
+        }]
+    }
+
+    const CALL: &str = "<tool_call>\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"ls\"}}\n</tool_call>";
+
+    fn ls(id: &str) -> StreamEvent {
+        StreamEvent::ToolCall(ToolCall {
+            id: id.into(),
+            name: "run_command".into(),
+            arguments: r#"{"command":"ls"}"#.into(),
+        })
+    }
+
+    fn text(t: &str) -> StreamEvent {
+        StreamEvent::TextDelta(t.into())
+    }
+
+    fn stop(reason: StopReason) -> StreamEvent {
+        StreamEvent::Stop {
+            reason,
+            usage: USAGE,
+        }
+    }
+
+    /// Feeds `pieces` to a [`Reply`] until it asks to stop, then finishes
+    /// it with `engine_stop`. Returns every event, the deltas each piece
+    /// released (as separate events, unmerged), and how many pieces it took.
+    fn run(
+        pieces: &[&str],
+        stops: &[&str],
+        tools: Option<&[ToolSpec]>,
+        engine_stop: inference::StopReason,
+    ) -> (Vec<StreamEvent>, usize) {
+        let stops: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
+        let mut reply = Reply::new(&stops, tools.map(|t| (ToolCallFormat::JsonInTags, t)));
+        let mut events = Vec::new();
+        let mut used = 0;
+        for piece in pieces {
+            used += 1;
+            let (delta, flow) = reply.push(piece);
+            events.extend(delta.map(StreamEvent::TextDelta));
+            if flow.is_break() {
+                break;
+            }
+        }
+        let mut n = 6;
+        events.extend(reply.finish(engine_stop, USAGE, || {
+            n += 1;
+            format!("call_{n}")
+        }));
+        (events, used)
+    }
+
+    /// All the text deltas joined.
+    fn joined(events: &[StreamEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn without_tools_text_streams_as_before() {
+        // Trailing whitespace and `<tool_call>` are ordinary text.
+        let pieces = ["Hi ", "<tool_", "call> x", " \n"];
+        let (events, _) = run(&pieces, &[], None, END_TURN);
+        assert_eq!(
+            events,
+            [
+                text("Hi "),
+                text("<tool_"),
+                text("call> x"),
+                text(" \n"),
+                stop(StopReason::EndTurn)
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_are_parsed_and_never_streamed() {
+        // Split so the marker straddles pieces.
+        let section = format!("{CALL}\n{CALL}\n");
+        let mut pieces = vec!["Let me look.", " \n<tool", "_ca"];
+        pieces.extend(
+            section.as_bytes()["<tool_ca".len()..]
+                .chunks(7)
+                .map(|c| std::str::from_utf8(c).unwrap()),
+        );
+        let tools = tools();
+        let (events, _) = run(&pieces, &[], Some(&tools), END_TURN);
+        assert_eq!(
+            events,
+            [
+                text("Let me look."),
+                ls("call_7"),
+                ls("call_8"),
+                stop(StopReason::ToolUse)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_with_no_text_before_it() {
+        let tools = tools();
+        let (events, _) = run(&["\n", CALL], &[], Some(&tools), END_TURN);
+        assert_eq!(events, [ls("call_7"), stop(StopReason::ToolUse)]);
+    }
+
+    #[test]
+    fn trailing_whitespace_is_held_back_but_not_lost() {
+        let tools = tools();
+        let (events, _) = run(&["a \n", "b\n"], &[], Some(&tools), END_TURN);
+        assert_eq!(
+            events,
+            [
+                text("a"),
+                text(" \nb"),
+                text("\n"),
+                stop(StopReason::EndTurn)
+            ]
+        );
+    }
+
+    #[test]
+    fn marker_prefix_that_is_not_a_call_is_released() {
+        let tools = tools();
+        let (events, _) = run(&["x <tool", "box> y"], &[], Some(&tools), END_TURN);
+        assert_eq!(joined(&events), "x <toolbox> y");
+        assert_eq!(events.last(), Some(&stop(StopReason::EndTurn)));
+    }
+
+    #[test]
+    fn malformed_section_comes_back_as_text() {
+        let tools = tools();
+        let bad = "Sure.\n<tool_call>\n{\"name\": \"rm\", \"arguments\": {}}\n</tool_call>";
+        let (events, _) = run(&[bad], &[], Some(&tools), END_TURN);
+        assert_eq!(joined(&events), bad);
+        assert_eq!(events.last(), Some(&stop(StopReason::EndTurn)));
+    }
+
+    #[test]
+    fn complete_calls_cut_off_by_max_tokens_are_text() {
+        let tools = tools();
+        let (events, _) = run(
+            &["Ok.", CALL],
+            &[],
+            Some(&tools),
+            inference::StopReason::MaxTokens,
+        );
+        assert_eq!(joined(&events), format!("Ok.{CALL}"));
+        assert_eq!(events.last(), Some(&stop(StopReason::MaxTokens)));
+    }
+
+    #[test]
+    fn a_stop_sequence_in_the_section_ends_it_as_text() {
+        let tools = tools();
+        let (events, used) = run(
+            &["Ok.", CALL, "never"],
+            &["</tool_call>"],
+            Some(&tools),
+            END_TURN,
+        );
+        assert_eq!(used, 2);
+        let cut = CALL.strip_suffix("</tool_call>").unwrap();
+        assert_eq!(joined(&events), format!("Ok.{cut}"));
+        assert_eq!(
+            events.last(),
+            Some(&stop(StopReason::StopSequence("</tool_call>".into())))
+        );
+    }
+
+    #[test]
+    fn a_stop_sequence_before_the_section_wins() {
+        let tools = tools();
+        let (events, _) = run(&["Done.\n\n", CALL], &["\n\n"], Some(&tools), END_TURN);
+        assert_eq!(
+            events,
+            [text("Done."), stop(StopReason::StopSequence("\n\n".into()))]
+        );
     }
 
     #[test]
