@@ -11,10 +11,8 @@ use inference_server::ir::ErrorKind;
 
 fn request(max_tokens: u32) -> GenerateRequest {
     GenerateRequest {
-        messages: vec![Message {
-            role: Role::User,
-            content: "Hi".into(),
-        }],
+        messages: vec![Message::text(Role::User, "Hi")],
+        tools: Vec::new(),
         max_tokens,
         sampling: SamplingParams {
             temperature: 0.0,
