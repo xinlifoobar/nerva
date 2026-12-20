@@ -22,6 +22,7 @@
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use inference::ops::cpu;
 
 /// What an arm does: apply the operation to `a` in place, reading `b`.
 type Run = Box<dyn Fn(&mut [f32], &[f32])>;
@@ -101,16 +102,51 @@ fn add_arms(n: usize) -> Vec<Arm> {
     arms
 }
 
+/// Every arm of the FFN gate available in this build, for vectors of `n`.
+///
+/// `layers::swiglu` is `pub(crate)` like `layers::add`, so the CPU arm writes
+/// the loop out over the public `cpu::silu`.
+fn swiglu_arms(n: usize) -> Vec<Arm> {
+    // Only the cuda arm pushes, so without that feature nothing mutates it.
+    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+    let mut arms = vec![Arm {
+        name: "cpu",
+        run: Box::new(|gate: &mut [f32], up: &[f32]| {
+            for (g, u) in gate.iter_mut().zip(up) {
+                *g = cpu::silu(*g) * u;
+            }
+        }),
+    }];
+
+    #[cfg(feature = "cuda")]
+    {
+        use inference::ops::cuda::{Cuda, elementwise::Elementwise};
+
+        match Cuda::new(0).and_then(|cuda| Elementwise::swiglu(&cuda, n)) {
+            Ok(gpu) => arms.push(Arm {
+                name: "cuda/swiglu",
+                run: Box::new(move |gate, up| gpu.run(gate, up).expect("swiglu")),
+            }),
+            Err(e) => eprintln!("no cuda swiglu arm: {e}"),
+        }
+    }
+
+    // The length is only read when there is a device to upload to.
+    let _ = n;
+
+    arms
+}
+
 fn bench(c: &mut Criterion) {
     // Qwen3-4B's hidden size, where the residual is added, and its FFN width,
-    // which is the other length these are called at. The grid scales with the
-    // length, so a figure that is really launch overhead shows up as the two
-    // being the same rather than as one plausible number.
+    // where the gate runs. Both operations are timed at both lengths: the grid
+    // scales with the length, so a figure that is really launch overhead shows
+    // up as the two being the same rather than as one plausible number.
     for n in [2560usize, 9728] {
         let a0 = values(n, 1);
         let b = values(n, 3);
 
-        for (op, arms) in [("add", add_arms(n))] {
+        for (op, arms) in [("add", add_arms(n)), ("swiglu", swiglu_arms(n))] {
             let mut reference: Option<Vec<f32>> = None;
             for arm in &arms {
                 let mut a = a0.clone();
