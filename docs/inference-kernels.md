@@ -112,6 +112,29 @@ in `self` and the thing is no longer a backend trait at all, but the per-operato
 this crate already has. The difference is the execution model, not the API — host memory
 is already addressable, device memory has to be put somewhere and kept there.
 
+**What that argument got wrong, and what fixed it.** The conclusion above — the unit is an
+operator that owns its weights — is right, and it is what `ops::placement::Placement` and
+every type in `layers.rs` now is. What it missed is that owning the weight is not enough:
+an operator whose *inputs* are `&[f32]` has to upload and read back per call, so a model
+that wanted its activations to stay in VRAM between operators had to describe its forward
+pass a second time against device buffers — one more such file per architecture and per
+backend, and 351 lines for Qwen3 alone, which is how this was first built before the
+handle below replaced it. candle and burn both avoid that by
+putting residency in the value: `Tensor` over `enum Storage { Cpu, Cuda, Metal }`, with
+ops taking weights that are themselves device-resident. The missing piece here was the
+same one, at the smallest size that is useful: `ops::buffer::Buffer<T>`, an activation
+that is `Vec<T>` or `CudaSlice<T>`, with no shape, dtype or arithmetic. With it,
+`Qwen3::step` names operators and buffers and never names a device, and there is one
+description of the forward pass again.
+
+It is worth being exact about what that does not buy. An operator on a device handed a
+host buffer reports it rather than copying, so a step is placed whole or not at all —
+`Qwen3::place` rolls the layers back to the host when one weight has no kernel, leaving
+only the head placed, which is the arrangement that predates all of this and still pays
+for itself through `Matvec`'s own host entry point. Per-operator fallback inside a step,
+which is what ggml's scheduler does generically, needs a node to ask `supports_op` of and
+a copy at each split; neither exists here.
+
 The arity differs too. `ops::cpu::matvecs` takes a slice of matrices because the MoE
 expert loop fuses them into one rayon pass; the GPU form of that is one launch with a grid
 dimension over experts, not a loop around a one-matrix call.
@@ -128,9 +151,11 @@ method builds the device side and whose provided method is that body: the `Map1`
 from the table above, applied to offload rather than to dtype. The `#[cfg(feature =
 "cuda")]` attributes collapse with it; `Head` alone carries four.
 
-**A closed set of backends wants an enum, not `dyn`.** If dispatch ever does move to the
-op layer, every backend here is named in this crate's own `Cargo.toml`, so a match beats a
-vtable. ggml's `ggml_backend_i` is a function-pointer table because llama.cpp loads
+**A closed set of backends wants an enum, not `dyn`.** Dispatch did move to the op layer,
+and every backend here is named in this crate's own `Cargo.toml`, so a match beats a
+vtable. burn is the evidence: it removed the `<B: Backend>` parameter from `Tensor` and
+from every model written against it, in favour of a `DispatchDevice` enum — having paid
+the ecosystem-wide churn of the generic first. ggml's `ggml_backend_i` is a function-pointer table because llama.cpp loads
 backends dynamically, and candle pays per-op dynamic dispatch for the same generality;
 neither constraint applies here.
 

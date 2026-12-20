@@ -11,8 +11,9 @@
 //! expert's own matrix is an entry of it ([`Tensor::entry`]).
 
 use crate::error::{Error, Result};
-use crate::layers::{self, Ffn, FfnScratch, matvec, swiglu};
+use crate::layers::{self, FfnScratch, matvec, swiglu};
 use crate::load::{self, Matrix};
+use crate::ops::buffer::Buffer;
 use crate::ops::cpu;
 use crate::weights::ModelSource;
 
@@ -58,15 +59,31 @@ impl MoeScratch {
     }
 }
 
+/// One expert: the three matrices of a gated block.
+///
+/// Not a [`layers::Ffn`], although the arithmetic is the same one. An expert
+/// is never run alone — the chosen experts' gate and up rows all go into a
+/// single [`layers::matvecs_dyn`] call, which quantises `x` once and forks
+/// the pool once for the rows of all of them — so what this needs is the
+/// matrices, not a block that owns its own operators and placement.
+#[derive(Debug)]
+struct Expert {
+    /// `[n_ff_exp, hidden]`.
+    gate: Matrix,
+    /// `[n_ff_exp, hidden]`.
+    up: Matrix,
+    /// `[hidden, n_ff_exp]`.
+    down: Matrix,
+}
+
 /// One MoE feed-forward block: a layer's router and experts.
 #[derive(Debug)]
 pub(crate) struct MoeFfn {
     /// Router, `[n_experts, hidden_size]`.
     router: Matrix,
-    /// Every expert, in file order. An expert is the same SwiGLU block a
-    /// dense layer has; each of its matrices points into the stacked tensor
-    /// it came from, so splitting them costs no weight memory.
-    experts: Vec<Ffn>,
+    /// Every expert, in file order. Each of its matrices points into the
+    /// stacked tensor it came from, so splitting them costs no weight memory.
+    experts: Vec<Expert>,
     n_experts_used: usize,
     n_ff_exp: usize,
 }
@@ -96,7 +113,7 @@ impl MoeFfn {
         let down = src.require_tensor(&n("ffn_down_exps"), &[n_experts, h, n_ff_exp])?;
         let experts = (0..n_experts)
             .map(|e| {
-                Ok(Ffn {
+                Ok(Expert {
                     gate: gate.entry(e)?,
                     up: up.entry(e)?,
                     down: down.entry(e)?,
@@ -115,12 +132,17 @@ impl MoeFfn {
     /// the experts' own.
     pub(crate) fn forward(
         &self,
-        x: &[f32],
+        x: &Buffer<f32>,
         f: &mut FfnScratch,
         s: &mut MoeScratch,
-        out: &mut [f32],
-    ) {
+        out: &mut Buffer<f32>,
+    ) -> Result<()> {
         let (k, n_ff) = (self.n_experts_used, self.n_ff_exp);
+        // Host slices throughout: the experts have no device kernel, so a
+        // model with MoE layers keeps its buffers on the host and these
+        // accessors only spell that out. See `ops::buffer`.
+        let x = x.host()?;
+        let out = out.host_mut()?;
         // Destructured so the scores and the branches are borrowed one by one.
         let MoeScratch {
             probs,
@@ -129,6 +151,7 @@ impl MoeFfn {
             expert_out,
         } = s;
         let FfnScratch { gate, up } = f;
+        let (gate, up) = (gate.host_mut()?, up.host_mut()?);
         let chosen = &mut chosen[..k];
         let weights = &mut weights[..k];
 
@@ -180,6 +203,7 @@ impl MoeFfn {
                 *o += w * d;
             }
         }
+        Ok(())
     }
 }
 

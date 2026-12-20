@@ -62,7 +62,12 @@ const COMMON: &str = include_str!("cuda/kernels/common.cu");
 /// Wraps a driver or NVRTC failure as [`Error::Cuda`]. Only the message is
 /// kept, so cudarc's error types stay out of this crate's public API, as the
 /// tokenizer's and the chat template's do.
-fn err(e: impl fmt::Display) -> Error {
+///
+/// Visible to the crate because a backend that owns device buffers of its own
+/// -- `ops::buffer` allocates the activations a resident step works in
+/// -- has the same driver errors to wrap, and a second spelling of this would
+/// be a second way for cudarc's types to reach the public API.
+pub(crate) fn err(e: impl fmt::Display) -> Error {
     Error::Cuda(e.to_string())
 }
 

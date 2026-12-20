@@ -6,6 +6,7 @@
 //! backend alone would catch. `docs/inference-kernels.md` says how this
 //! module is meant to grow.
 
+pub(crate) mod buffer;
 pub mod cpu;
 #[cfg(feature = "cuda")]
 pub mod cuda;
