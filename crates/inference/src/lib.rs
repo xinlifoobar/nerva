@@ -48,6 +48,7 @@ pub mod moe;
 pub mod ops;
 pub mod sampler;
 pub mod tokenizer;
+pub mod tool_call;
 pub mod trace;
 pub mod weights;
 
@@ -66,5 +67,6 @@ pub use models::{
 pub use ops::placement::Device;
 pub use sampler::Sampler;
 pub use tokenizer::Tokenizer;
+pub use tool_call::ToolCallFormat;
 pub use trace::RouteTrace;
 pub use weights::{ModelSource, Tensor, TensorType};

@@ -13,7 +13,8 @@ use std::fmt;
 use inference_server::ir::{ErrorBody, ErrorKind, IrRequest, IrResponse, StreamEventJson};
 
 pub use inference_server::ir::{
-    GenerateRequest, GenerateResponse, Message, Role, SamplingParams, StopReason, Usage,
+    GenerateRequest, GenerateResponse, Message, Role, SamplingParams, StopReason, ToolCall,
+    ToolSpec, Usage,
 };
 
 /// A model served by a `nerva-server`.
@@ -62,7 +63,8 @@ impl ServerProvider {
     /// to `on_text` as soon as the server sends it.
     ///
     /// Returns the same response [`generate`](Self::generate) would; its
-    /// content is all the pieces joined. If the call fails after some text
+    /// content is all the pieces joined, and its tool calls are the ones the
+    /// server sent after them. If the call fails after some text
     /// arrived, that text has already been passed to `on_text`.
     pub async fn generate_stream(
         &self,
@@ -74,7 +76,7 @@ impl ServerProvider {
         let mut resp = self.post(body).await?;
         let status = resp.status().as_u16();
         let mut events = SseParser::default();
-        let mut content = String::new();
+        let mut message = Message::text(Role::Assistant, "");
         while let Some(chunk) = resp.chunk().await.map_err(ProviderError::Http)? {
             for data in events.push(&chunk) {
                 let event: StreamEventJson = serde_json::from_str(&data)
@@ -82,14 +84,12 @@ impl ServerProvider {
                 match event {
                     StreamEventJson::TextDelta { text } => {
                         on_text(&text);
-                        content.push_str(&text);
+                        message.content.push_str(&text);
                     }
+                    StreamEventJson::ToolCall(call) => message.tool_calls.push((&call).into()),
                     StreamEventJson::Stop { stop_reason, usage } => {
                         return Ok(GenerateResponse {
-                            message: Message {
-                                role: Role::Assistant,
-                                content,
-                            },
+                            message,
                             stop_reason: (&stop_reason).into(),
                             usage: usage.into(),
                         });

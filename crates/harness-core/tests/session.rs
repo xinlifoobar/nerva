@@ -14,13 +14,14 @@ fn config() -> SessionConfig {
             temperature: 0.0,
             top_p: 1.0,
         },
+        ..SessionConfig::default()
     }
 }
 
 #[tokio::test]
 async fn turns_accumulate_in_history() {
     let mut store = Sessions::new();
-    let id = store.create(ServerProvider::new(&serve().await, NAME), config());
+    let id = store.create(ServerProvider::new(&serve().await, NAME), config(), None);
     let s = store.get_mut(&id).unwrap();
 
     let first = s.send("Hi").await.unwrap();
@@ -45,8 +46,8 @@ async fn turns_accumulate_in_history() {
 async fn failed_turn_leaves_history_unchanged() {
     let base = serve().await;
     let mut store = Sessions::new();
-    let good = store.create(ServerProvider::new(&base, NAME), config());
-    let wrong = store.create(ServerProvider::new(&base, "other"), config());
+    let good = store.create(ServerProvider::new(&base, NAME), config(), None);
+    let wrong = store.create(ServerProvider::new(&base, "other"), config(), None);
 
     store.get_mut(&good).unwrap().send("Hi").await.unwrap();
     let s = store.get_mut(&wrong).unwrap();
@@ -63,8 +64,8 @@ async fn failed_turn_leaves_history_unchanged() {
 async fn sessions_keep_separate_histories() {
     let provider = ServerProvider::new(&serve().await, NAME);
     let mut store = Sessions::new();
-    let a = store.create(provider.clone(), config());
-    let b = store.create(provider, config());
+    let a = store.create(provider.clone(), config(), None);
+    let b = store.create(provider, config(), None);
 
     store.get_mut(&a).unwrap().send("Hi").await.unwrap();
     store.get_mut(&a).unwrap().send("Again").await.unwrap();
