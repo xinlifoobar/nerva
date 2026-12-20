@@ -133,7 +133,8 @@ fn parse_xml(body: &str, tools: &[ToolSpec]) -> Option<(String, Map<String, Valu
         // The template writes the value on lines of its own.
         let value = value.strip_prefix('\n').unwrap_or(value);
         let value = value.strip_suffix('\n').unwrap_or(value);
-        let value = xml_value(value, schema.as_ref().and_then(|s| property_type(s, key)));
+        let types = schema.as_ref().and_then(|s| property_types(s, key));
+        let value = xml_value(value, types.as_deref());
         if arguments.insert(key.to_string(), value).is_some() {
             return None;
         }
@@ -142,26 +143,89 @@ fn parse_xml(body: &str, tools: &[ToolSpec]) -> Option<(String, Map<String, Valu
     Some((name.to_string(), arguments))
 }
 
-/// The `type` of property `key` in a JSON Schema.
-fn property_type<'a>(schema: &'a Value, key: &str) -> Option<&'a Value> {
-    schema.get("properties")?.get(key)?.get("type")
+/// The JSON types property `key` of a JSON Schema allows, from its `type`
+/// (one name or a list) or, failing that, the `type`s of its `anyOf` or
+/// `oneOf` branches, the way generated schemas write optional values.
+/// `None` if the schema does not constrain it.
+fn property_types<'a>(schema: &'a Value, key: &str) -> Option<Vec<&'a str>> {
+    types(schema.get("properties")?.get(key)?)
+}
+
+fn types(schema: &Value) -> Option<Vec<&str>> {
+    match schema.get("type") {
+        Some(Value::String(t)) => return Some(vec![t]),
+        Some(Value::Array(ts)) => return Some(ts.iter().filter_map(Value::as_str).collect()),
+        _ => {}
+    }
+    let branches = schema
+        .get("anyOf")
+        .or_else(|| schema.get("oneOf"))?
+        .as_array()?;
+    // One unconstrained branch leaves the whole property unconstrained.
+    let mut all = Vec::new();
+    for branch in branches {
+        all.extend(types(branch)?);
+    }
+    Some(all)
 }
 
 /// The value of a `<parameter>` block. Templates write strings as they are
-/// and every other value as JSON (LFM3's `render_value`), so a parameter
-/// the schema says may be a string (or that has no schema) stays text, and
-/// any other is read as JSON, or kept as text if it is not JSON.
-fn xml_value(text: &str, schema_type: Option<&Value>) -> Value {
-    let may_be_string = match schema_type {
-        None => true,
-        Some(Value::String(t)) => t == "string",
-        Some(Value::Array(types)) => types.iter().any(|t| t == "string"),
-        Some(_) => true,
+/// and every other value as JSON (LFM3's `render_value`), so text the
+/// schema allows to be a string (or that has no schema) stays text, except
+/// `null` where null is allowed too. Otherwise the text is read as JSON and
+/// kept if its type is allowed (an integral number counts as an integer,
+/// empty text as an empty object or array); anything else stays text, for
+/// the tool to refuse.
+fn xml_value(text: &str, types: Option<&[&str]>) -> Value {
+    let text_value = || Value::String(text.to_string());
+    let Some(types) = types else {
+        return text_value();
     };
-    if may_be_string {
-        return Value::String(text.to_string());
+    let allows = |t: &str| types.contains(&t);
+    let trimmed = text.trim();
+    if allows("string") {
+        return if allows("null") && trimmed == "null" {
+            Value::Null
+        } else {
+            text_value()
+        };
     }
-    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
+    if trimmed.is_empty() {
+        return if allows("object") {
+            Value::Object(Map::new())
+        } else if allows("array") {
+            Value::Array(Vec::new())
+        } else {
+            text_value()
+        };
+    }
+    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+        return text_value();
+    };
+    let fits = match &value {
+        Value::Null => allows("null"),
+        Value::Bool(_) => allows("boolean"),
+        Value::Number(_) if allows("number") => true,
+        Value::Number(n) if allows("integer") => {
+            if n.is_i64() || n.is_u64() {
+                true
+            } else {
+                // `5.0` for an integer: the value, written as a float. Past
+                // 2^53 a float is no longer exact, so it stays text.
+                match n.as_f64() {
+                    Some(f) if f.fract() == 0.0 && f.abs() < 2f64.powi(53) => {
+                        return Value::from(f as i64);
+                    }
+                    _ => false,
+                }
+            }
+        }
+        Value::Number(_) => false,
+        Value::String(_) => false,
+        Value::Array(_) => allows("array"),
+        Value::Object(_) => allows("object"),
+    };
+    if fits { value } else { text_value() }
 }
 
 #[cfg(test)]
@@ -286,6 +350,67 @@ mod tests {
                 call("call_2", "run_command", r#"{"command":"echo 'a\nb'"}"#),
             ]
         );
+    }
+
+    #[test]
+    fn xml_values_follow_the_schema() {
+        let tool = ToolSpec {
+            name: "f".into(),
+            description: String::new(),
+            parameters: r#"{"type": "object", "properties": {
+                "opt_int": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                "one_of": {"oneOf": [{"type": "boolean"}, {"type": "array"}]},
+                "open": {"anyOf": [{"type": "integer"}, {}]},
+                "int": {"type": "integer"},
+                "num": {"type": "number"},
+                "obj": {"type": "object"},
+                "arr": {"type": "array"},
+                "str_or_null": {"type": ["string", "null"]},
+                "str": {"type": "string"}
+            }}"#
+            .into(),
+        };
+        let value = |key: &str, text: &str| {
+            let section = format!(
+                "<tool_call>\n<function=f>\n<parameter={key}>\n{text}\n</parameter>\n</function>\n</tool_call>"
+            );
+            let calls = ToolCallFormat::XmlFunction
+                .parse(&section, std::slice::from_ref(&tool), ids())
+                .unwrap();
+            let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+            args[key].clone()
+        };
+        let cases = [
+            // `anyOf`/`oneOf` branches give the types, as generated
+            // schemas write optional values.
+            ("opt_int", "5", serde_json::json!(5)),
+            ("opt_int", "null", Value::Null),
+            ("one_of", "true", serde_json::json!(true)),
+            ("one_of", "[1]", serde_json::json!([1])),
+            // An unconstrained branch: the value stays text.
+            ("open", "5", serde_json::json!("5")),
+            // JSON of a type the schema does not allow stays text.
+            ("int", "true", serde_json::json!("true")),
+            ("int", "5.5", serde_json::json!("5.5")),
+            ("int", "\"5\"", serde_json::json!("\"5\"")),
+            ("int", "null", serde_json::json!("null")),
+            // An integral float is the integer; surrounding spaces go.
+            ("int", "5.0", serde_json::json!(5)),
+            ("int", " 7 ", serde_json::json!(7)),
+            ("num", "5", serde_json::json!(5)),
+            ("num", "2.5", serde_json::json!(2.5)),
+            ("obj", "", serde_json::json!({})),
+            ("arr", "", serde_json::json!([])),
+            ("obj", "[1]", serde_json::json!("[1]")),
+            // With a string allowed, only `null` is read, and only where
+            // null is allowed too.
+            ("str_or_null", "null", Value::Null),
+            ("str_or_null", "42", serde_json::json!("42")),
+            ("str", "null", serde_json::json!("null")),
+        ];
+        for (key, text, want) in cases {
+            assert_eq!(value(key, text), want, "{key} = {text:?}");
+        }
     }
 
     #[test]
