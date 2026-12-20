@@ -17,9 +17,9 @@ sandbox, and the whole stack lives in one Rust workspace.
 > `agent-sandbox` runs commands with a timeout, capped output and a kill of the
 > whole process tree, and `harness-plugin` has the first tools, `read_file` and
 > `run_command`. `cli` is a chat REPL that shows each call and asks before
-> running a command. Tool use is designed in
-> [docs/tool-use.md](docs/tool-use.md); only the Messages API side of it
-> ([#92](https://github.com/xinlifoobar/nerva/issues/92)) is still design.
+> running a command. The Messages API serves tool use too, so Messages API
+> agent harnesses can drive a local model. Tool use is described in
+> [docs/tool-use.md](docs/tool-use.md).
 
 ## Principles
 
@@ -161,7 +161,7 @@ real-model tests; see [CONTRIBUTING.md](CONTRIBUTING.md#python-scripts).
 4. **CLI/TUI** (in progress): a plain line REPL for multi-turn chat with streamed replies, tool calls and approval is done. The TUI with tool-call and plan views is [#97](https://github.com/xinlifoobar/nerva/issues/97).
 5. **Inference, dense models** (done): GGUF loading, a CPU forward pass that matches `transformers`, quantised kernels, the tokenizer, sampling and generation. More architectures and quantisation formats are [#99](https://github.com/xinlifoobar/nerva/issues/99).
 6. **Inference, MoE and the GPU** (in progress): Qwen3-30B-A3B runs its router and experts on the CPU, and the first CUDA kernels are in ([#88](https://github.com/xinlifoobar/nerva/issues/88)). The hot-expert cache is [#89](https://github.com/xinlifoobar/nerva/issues/89) and the SSD tier [#90](https://github.com/xinlifoobar/nerva/issues/90).
-7. **Inference server** (in progress): the Messages API and the IR endpoint, whole or streamed, are done, and the IR endpoint serves tool calls. Chat Completions is [#91](https://github.com/xinlifoobar/nerva/issues/91) and tool use in the Messages API [#92](https://github.com/xinlifoobar/nerva/issues/92). See [docs/inference-server.md](docs/inference-server.md).
+7. **Inference server** (in progress): the Messages API and the IR endpoint, whole or streamed, are done, and both serve tool calls. Chat Completions is [#91](https://github.com/xinlifoobar/nerva/issues/91). See [docs/inference-server.md](docs/inference-server.md).
 
 The order may change as the project develops. Each step lands in small, reviewable PRs,
 and the open [issues](https://github.com/xinlifoobar/nerva/issues) track what is left of each.
