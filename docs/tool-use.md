@@ -2,8 +2,10 @@
 
 > **Status:** T1 (`agent-sandbox`) is implemented. T2 is in progress: the
 > IR types (`ToolSpec`, `ToolCall`, `Role::Tool` and the new message and
-> request fields) are in `inference::chat`; nothing renders or produces them
-> yet. The rest is design only.
+> request fields) are in `inference::chat`, and `ChatTemplate::render`
+> renders them, matching `transformers` for Qwen3 and LFM3
+> (`scripts/inference/chat_template_fixtures.py`). Nothing parses calls yet.
+> The rest is design only.
 > See [Milestones](#milestones).
 
 This document describes how Nerva becomes an agent: a model that can call

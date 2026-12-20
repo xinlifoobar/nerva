@@ -1,0 +1,39 @@
+<|im_start|>system
+You are a coding agent.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "run_command", "description": "Run a shell command & return its output (stdout < 64 KiB). Don't use 'sudo'. Ünïcode.", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "The command line."}, "timeout": {"type": "integer"}}, "required": ["command"]}}}
+{"type": "function", "function": {"name": "read_file", "description": "Read a text file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}, "numbered": {"type": "boolean"}, "ranges": {"type": "array", "items": {"type": "integer"}}}, "required": ["path"]}}}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call><|im_end|>
+<|im_start|>user
+Compare the two files.<|im_end|>
+<|im_start|>assistant
+Let me read both.
+<tool_call>
+{"name": "read_file", "arguments": {"path": "a.txt", "offset": 3, "numbered": true, "ranges": [1, 2]}}
+</tool_call>
+<tool_call>
+{"name": "read_file", "arguments": {"path": "b.txt"}}
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+alpha
+</tool_response>
+<tool_response>
+beta
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

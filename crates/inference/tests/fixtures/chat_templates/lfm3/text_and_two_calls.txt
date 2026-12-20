@@ -1,0 +1,44 @@
+<|startoftext|><|im_start|>system
+You are a coding agent.
+
+<tools>
+{"name": "run_command", "description": "Run a shell command & return its output (stdout < 64 KiB). Don't use 'sudo'. Ünïcode.", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "The command line."}, "timeout": {"type": "integer"}}, "required": ["command"]}}
+{"name": "read_file", "description": "Read a text file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}, "numbered": {"type": "boolean"}, "ranges": {"type": "array", "items": {"type": "integer"}}}, "required": ["path"]}}
+</tools><|im_end|>
+<|im_start|>user
+Compare the two files.<|im_end|>
+<|im_start|>assistant
+<think></think>Let me read both.<tool_call>
+<function=read_file>
+<parameter=path>
+a.txt
+</parameter>
+<parameter=offset>
+3
+</parameter>
+<parameter=numbered>
+true
+</parameter>
+<parameter=ranges>
+[1, 2]
+</parameter>
+</function>
+</tool_call>
+
+<tool_call>
+<function=read_file>
+<parameter=path>
+b.txt
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+<tool_response>
+alpha
+</tool_response><|im_end|>
+<|im_start|>tool
+<tool_response>
+beta
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think></think>
