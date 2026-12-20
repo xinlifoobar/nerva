@@ -5,8 +5,6 @@
 //! response shape and the error format.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -257,7 +255,7 @@ enum InputRole {
 /// Parsed from a raw JSON value rather than an untagged enum, whose error
 /// ("did not match any variant") would not say what is wrong.
 #[derive(Debug)]
-struct Content(String);
+pub(crate) struct Content(pub(crate) String);
 
 impl<'de> Deserialize<'de> for Content {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -432,18 +430,9 @@ impl MessagesResponse {
     }
 }
 
-/// A unique `msg_...` id: start time of the process plus a counter, so ids
-/// differ across restarts and within one run.
+/// A unique `msg_...` id.
 fn message_id() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let start = *START.get_or_init(|| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64)
-    });
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("msg_{start:016x}{n:08x}")
+    crate::unique_id("msg_")
 }
 
 /// An error in the Messages API format:
@@ -651,13 +640,13 @@ mod tests {
     }
 
     fn names(events: &[SseEvent]) -> Vec<&'static str> {
-        events.iter().map(|e| e.name).collect()
+        events.iter().map(|e| e.name.unwrap()).collect()
     }
 
     #[test]
     fn stream_events_follow_the_messages_api() {
         let start = message_start("msg_1".into(), MODEL.into(), 24);
-        assert_eq!(start.name, "message_start");
+        assert_eq!(start.name, Some("message_start"));
         assert_eq!(
             start.parsed(),
             json!({

@@ -294,8 +294,9 @@ async fn ir_errors() {
 }
 
 /// Sends `body` to `POST path` and returns the status and, for a stream, its
-/// server-sent events as (name, JSON data) pairs. A non-stream response comes
-/// back as one event named `json`.
+/// server-sent events as (name, JSON data) pairs; an unnamed event has an
+/// empty name, and Chat Completions' closing `[DONE]` is the JSON string
+/// `"[DONE]"`. A non-stream response comes back as one event named `json`.
 pub async fn post_sse(
     app: Router,
     path: &str,
@@ -334,7 +335,12 @@ pub async fn post_sse(
                     data.push_str(v.strip_prefix(' ').unwrap_or(v));
                 }
             }
-            (name, serde_json::from_str(&data).unwrap())
+            let data = if data == "[DONE]" {
+                Value::from(data)
+            } else {
+                serde_json::from_str(&data).unwrap()
+            };
+            (name, data)
         })
         .collect();
     (status, events)
@@ -533,4 +539,181 @@ async fn tools_need_a_template_with_a_tool_call_format() {
     assert_eq!(resp["error"]["type"], "invalid_request");
     let message = resp["error"]["message"].as_str().unwrap();
     assert!(message.contains("tool-call format"), "{message}");
+}
+
+const CHAT: &str = "/v1/chat/completions";
+
+/// The conversation of [`request`] as a Chat Completions request.
+fn chat_request(max_tokens: u32) -> Value {
+    json!({
+        "model": NAME,
+        "max_completion_tokens": max_tokens,
+        "temperature": 0,
+        "messages": [{ "role": "user", "content": "Hi" }],
+    })
+}
+
+fn chat_text(resp: &Value) -> &str {
+    resp["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+}
+
+#[tokio::test]
+async fn chat_completion_generates() {
+    let (status, resp) = post_json(app(256), CHAT, chat_request(8).to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["object"], "chat.completion");
+    assert_eq!(resp["model"], NAME);
+    assert!(resp["id"].as_str().unwrap().starts_with("chatcmpl-"));
+    assert_eq!(resp["choices"][0]["message"]["role"], "assistant");
+    let usage = &resp["usage"];
+    assert_eq!(usage["prompt_tokens"], prompt_tokens());
+    let completion = usage["completion_tokens"].as_u64().unwrap();
+    assert_eq!(
+        usage["total_tokens"].as_u64().unwrap(),
+        u64::from(prompt_tokens()) + completion
+    );
+    match resp["choices"][0]["finish_reason"].as_str().unwrap() {
+        "length" => assert_eq!(completion, 8),
+        "stop" => assert!(completion < 8),
+        other => panic!("unexpected finish_reason {other}"),
+    }
+}
+
+#[tokio::test]
+async fn chat_and_messages_endpoints_agree() {
+    // The same conversation through both APIs gives the same tokens at
+    // temperature 0.
+    let app = app(256);
+    let (_, chat) = post_json(app.clone(), CHAT, chat_request(16).to_string()).await;
+    let (_, messages) = post_messages(app, request(16).to_string()).await;
+    assert_eq!(chat_text(&chat), text(&messages));
+    assert_eq!(
+        chat["usage"]["prompt_tokens"],
+        messages["usage"]["input_tokens"]
+    );
+    assert_eq!(
+        chat["usage"]["completion_tokens"],
+        messages["usage"]["output_tokens"]
+    );
+    let finish = match messages["stop_reason"].as_str().unwrap() {
+        "max_tokens" => "length",
+        _ => "stop",
+    };
+    assert_eq!(chat["choices"][0]["finish_reason"], finish);
+}
+
+#[tokio::test]
+async fn chat_without_a_limit_fills_the_context() {
+    let ctx = prompt_tokens() as usize + 5;
+    let mut req = chat_request(1);
+    req.as_object_mut().unwrap().remove("max_completion_tokens");
+    let (status, resp) = post_json(app(ctx), CHAT, req.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let completion = resp["usage"]["completion_tokens"].as_u64().unwrap();
+    match resp["choices"][0]["finish_reason"].as_str().unwrap() {
+        "length" => assert_eq!(completion, 5, "{resp}"),
+        _ => assert!(completion < 5, "{resp}"),
+    }
+
+    // A prompt that fills the context leaves no room for a reply.
+    let ctx = prompt_tokens() as usize;
+    let (status, resp) = post_json(app(ctx), CHAT, req.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["error"]["type"], "invalid_request_error");
+
+    // A limit that is given must fit, as in the other APIs.
+    let ctx = prompt_tokens() as usize + 3;
+    let (status, _) = post_json(app(ctx), CHAT, chat_request(4).to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn chat_errors() {
+    let mut wrong_model = chat_request(4);
+    wrong_model["model"] = json!("other");
+    let (status, resp) = post_json(app(256), CHAT, wrong_model.to_string()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{resp}");
+    assert_eq!(resp["error"]["code"], "model_not_found");
+
+    let (status, resp) = post_json(app(256), CHAT, "{ nope").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn streamed_chat_matches_the_whole_one() {
+    let app = app(256);
+    let (_, whole) = post_json(app.clone(), CHAT, chat_request(16).to_string()).await;
+    let mut req = chat_request(16);
+    req["stream"] = json!(true);
+    req["stream_options"] = json!({ "include_usage": true });
+    let (status, events) = post_sse(app, CHAT, req.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{events:?}");
+    assert!(events.iter().all(|(name, _)| name.is_empty()), "{events:?}");
+
+    let (done, chunks) = events.split_last().unwrap();
+    assert_eq!(done.1, "[DONE]");
+    let (usage, chunks) = chunks.split_last().unwrap();
+    assert_eq!(usage.1["choices"], json!([]));
+    assert_eq!(usage.1["usage"], whole["usage"]);
+
+    let first = &chunks[0].1;
+    assert_eq!(first["object"], "chat.completion.chunk");
+    assert_eq!(first["choices"][0]["delta"]["role"], "assistant");
+    let text: String = chunks
+        .iter()
+        .filter_map(|(_, c)| c["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(text, chat_text(&whole));
+    let last = &chunks[chunks.len() - 1].1;
+    assert_eq!(
+        last["choices"][0]["finish_reason"],
+        whole["choices"][0]["finish_reason"]
+    );
+    assert!(
+        chunks.iter().all(|(_, c)| c["id"] == first["id"]),
+        "{chunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn chat_stream_errors_are_plain_json() {
+    let mut req = chat_request(4);
+    req["stream"] = json!(true);
+    req["model"] = json!("other");
+    let (status, events) = post_sse(app(256), CHAT, req.to_string()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(events[0].0, "json");
+    assert_eq!(events[0].1["error"]["code"], "model_not_found");
+}
+
+#[tokio::test]
+async fn chat_renders_tools() {
+    // As for the IR endpoint: the tools reach the prompt, and the prompt is
+    // the same one the IR endpoint renders for the same tools.
+    let mut req = chat_request(4);
+    req["tools"] = json!([{
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Run a command.",
+            "parameters": { "type": "object", "properties": { "command": { "type": "string" } } },
+        },
+    }]);
+    let app = app(4096);
+    let (status, chat) = post_json(app.clone(), CHAT, req.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    let (_, ir) = post_json(app, ir::PATH, tool_request().to_string()).await;
+    assert_eq!(chat["usage"]["prompt_tokens"], ir["usage"]["input_tokens"]);
+    assert!(
+        chat["usage"]["prompt_tokens"].as_u64().unwrap() > u64::from(prompt_tokens()) + 100,
+        "{chat}"
+    );
+
+    // `tool_choice: none` leaves them out.
+    req["tool_choice"] = json!("none");
+    let (_, none) = post_json(app_with(generator(4096)), CHAT, req.to_string()).await;
+    assert_eq!(none["usage"]["prompt_tokens"], prompt_tokens());
 }

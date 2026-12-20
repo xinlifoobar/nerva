@@ -70,7 +70,12 @@ impl Generator {
     /// is generating and while this one runs, so call it off the async
     /// runtime.
     pub fn generate(&self, req: &GenerateRequest) -> Result<GenerateResponse, GenerateError> {
-        let prepared = self.prepare(req)?;
+        self.generate_prepared(self.prepare(req)?)
+    }
+
+    /// Generates the reply `prepared` describes, whole: [`run`](Self::run)
+    /// with its events collected. Blocks like [`generate`](Self::generate).
+    pub fn generate_prepared(&self, prepared: Prepared) -> Result<GenerateResponse, GenerateError> {
         let mut message = Message::text(Role::Assistant, "");
         let mut end = None;
         self.run(prepared, |event| {
@@ -100,6 +105,19 @@ impl Generator {
     /// still turn a bad request into an HTTP error before its event stream
     /// starts.
     pub fn prepare(&self, req: &GenerateRequest) -> Result<Prepared, GenerateError> {
+        self.prepare_with(req, false)
+    }
+
+    /// Like [`prepare`](Self::prepare), but `req.max_tokens` is only an
+    /// upper bound: the reply may use at most what the context has left
+    /// after the prompt. For APIs whose token limit is optional, such as
+    /// Chat Completions, where leaving it out means "up to the context
+    /// length". Fails only if the prompt leaves no room at all.
+    pub fn prepare_to_fit(&self, req: &GenerateRequest) -> Result<Prepared, GenerateError> {
+        self.prepare_with(req, true)
+    }
+
+    fn prepare_with(&self, req: &GenerateRequest, fit: bool) -> Result<Prepared, GenerateError> {
         // Calls are only looked for when the request offers tools, so a
         // request without them is generated exactly as before tools existed.
         let tool_format = if req.tools.is_empty() {
@@ -118,11 +136,18 @@ impl Generator {
         // The engine encodes the prompt again; checking here first turns an
         // oversized request into a clear client error before any compute.
         let prompt_tokens = self.tokenizer.encode(&prompt)?.len();
-        let max_tokens = req.max_tokens as usize;
-        if prompt_tokens.saturating_add(max_tokens) > self.context_len {
+        let room = self.context_len.saturating_sub(prompt_tokens);
+        let max_tokens = if fit {
+            (req.max_tokens as usize).min(room)
+        } else {
+            req.max_tokens as usize
+        };
+        // `max_tokens` is 0 only when fitting found no room: a reply needs
+        // at least one token.
+        if max_tokens == 0 || max_tokens > room {
             return Err(GenerateError::ContextTooLong {
                 prompt_tokens,
-                max_tokens: req.max_tokens,
+                max_tokens: count(max_tokens.max(1)),
                 context_len: self.context_len,
             });
         }
