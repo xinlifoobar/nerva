@@ -182,17 +182,20 @@ feature, so the build does not grow. The IR's public types still do not
 derive serde.
 
 **Ids.** Models do not write call ids. The server assigns them, `call_` plus a
-counter that is unique for the lifetime of the server process, so a harness
-can match results to calls across turns. Templates mostly ignore ids (LFM3's
+counter that is unique for the lifetime of the server process. Results only
+answer the calls of the assistant message right before them, so ids need to
+be unique only within one message, and a restarted server, which counts from
+`call_1` again, does not break a conversation that already has one. Templates mostly ignore ids (LFM3's
 uses them only to merge consecutive results of the same call).
 
 **IR rules** added to `ir::validate`, the loosest any API will need:
 
 - Tool names are unique and match `[A-Za-z0-9_-]{1,64}`. `parameters` parses as
   a JSON object.
-- Only assistant messages have `tool_calls`. Each call's `name` is one of
-  `tools`, its `arguments` parse as a JSON object, and ids are unique within
-  the request.
+- Only assistant messages have `tool_calls`. Each call's `arguments` parse as
+  a JSON object, and ids are unique within their message. A call's `name`
+  need not be one of `tools`, so a harness can offer fewer tools later in a
+  conversation than earlier.
 - A `Tool` message has a `tool_call_id` that names a call of the nearest
   assistant message before it. Other roles have none.
 - A final assistant message with `tool_calls` is refused: a prefill is text
