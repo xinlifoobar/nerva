@@ -106,6 +106,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 so add `cargo check -p inference --features cuda --all-targets` when you touch
 it. That needs no GPU or CUDA toolkit; the tests that do are `#[ignore]`d and
 run with `cargo test -p inference --features cuda -- --ignored`.
+`inference-server` has a `cuda` feature that only passes that one through, so
+check it too (`cargo check -p inference-server --features cuda --all-targets`)
+when you touch the server's model loading.
 
 Run a single crate with `-p <crate>`, for example `cargo test -p harness-core`.
 The CLI runs with `cargo run -p cli -- --help`. The GGUF inspector runs with
@@ -113,7 +116,7 @@ The CLI runs with `cargo run -p cli -- --help`. The GGUF inspector runs with
 and text generation with
 `cargo run --release -p inference --bin generate -- <file.gguf> <tokenizer.json> <prompt>`,
 and the Messages API server with
-`cargo run --release -p inference-server -- <file.gguf> [--tokenizer FILE] [--chat-template FILE] [--name NAME] [--ctx N] [--addr ADDR] [--threads N]`,
+`cargo run --release -p inference-server -- <file.gguf> [--tokenizer FILE] [--chat-template FILE] [--name NAME] [--ctx N] [--addr ADDR] [--threads N] [--device cpu|cuda]`,
 and the chat REPL against that server with
 `cargo run -p cli -- --model NAME [--server URL] [--system TEXT] [--max-tokens N] [--temperature F] [--workdir DIR]`.
 

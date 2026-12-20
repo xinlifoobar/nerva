@@ -490,6 +490,15 @@ body, and with it the channel's receiver, is dropped, the generating thread's
 next send fails, and the engine stops. A non-streamed request is finished
 anyway.
 
+That lock is also what makes `--device cuda` safe here. A device-resident
+model keeps one set of activation buffers and one stream, so two sequences
+decoding at once would write over each other; the engine already serves one at
+a time, so the server needs nothing of its own for it. The flag needs the
+crate's `cuda` feature, which passes `inference`'s through and adds nothing
+else: the loader calls `load_on` instead of `load`, with `--ctx` as the device
+cache's size, and reports which GPU it got and whether the whole step or only
+the LM head runs there.
+
 ## Dependencies
 
 | Crate | Where | Why |

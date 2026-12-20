@@ -12,6 +12,12 @@ publish.workspace = true
 name = "nerva-server"
 path = "src/main.rs"
 
+[features]
+# Passes `inference`'s own `cuda` feature through, so `--device cuda` can open
+# a GPU. Off by default for the same reason it is there: the server must build
+# and run on machines with no GPU and no CUDA toolkit.
+cuda = ["inference/cuda"]
+
 [dependencies]
 axum.workspace = true
 futures-util.workspace = true

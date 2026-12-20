@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use inference::gguf::GgufFile;
-use inference::{ChatTemplate, Tokenizer};
+use inference::{ChatTemplate, Model, Tokenizer};
 use inference_server::{AppState, Generator, router};
 
 const USAGE: &str = "\
@@ -23,10 +23,25 @@ options:
   --ctx N               context length in tokens, prompt included (default 4096)
   --addr ADDR           address to listen on (default 127.0.0.1:8080)
   --threads N           compute threads (default: half the logical CPUs)
+  --device D            cpu or cuda (default cpu)
 
 Serves POST /v1/messages (Messages API) and POST /nerva/v1/generate (the
 IR as JSON, used by harness-core), text only, whole or streamed as
-server-sent events with `stream: true`.";
+server-sent events with `stream: true`.
+
+--device cuda needs the binary to be built with the `cuda` feature. It reports
+which GPU it got and which path it took: for a Qwen3 dense model whose every
+matrix is Q4_0 it runs the whole step on the device, and otherwise just the LM
+head. --ctx sizes the KV cache the device keeps, so asking for more context
+costs VRAM whether or not a request uses it. Requests still run one at a time,
+as they do on the host: the generator holds the engine behind a lock.";
+
+/// Where the kernels run.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum DeviceKind {
+    Cpu,
+    Cuda,
+}
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -37,6 +52,7 @@ struct Args {
     ctx: usize,
     addr: SocketAddr,
     threads: Option<usize>,
+    device: DeviceKind,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -59,6 +75,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         ctx: 4096,
         addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
         threads: None,
+        device: DeviceKind::Cpu,
     };
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
@@ -74,6 +91,13 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 Ok(n) if n > 0 => a.threads = Some(n),
                 _ => return Err(bad()),
             },
+            "--device" => {
+                a.device = match value.as_str() {
+                    "cpu" => DeviceKind::Cpu,
+                    "cuda" => DeviceKind::Cuda,
+                    _ => return Err(bad()),
+                }
+            }
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -89,6 +113,39 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 /// step. See `generate`, which uses the same default.
 fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
+}
+
+/// Opens the GPU, reports it on stderr, and loads the model onto it. Blocks
+/// whose weights the device's kernels cannot read stay on the host.
+///
+/// The device is opened before the weights are read so that an unusable one is
+/// reported at once rather than after a long load.
+#[cfg(feature = "cuda")]
+fn load_on_device(gguf: &GgufFile, ctx: usize) -> Result<Arc<dyn Model>, Box<dyn Error>> {
+    let device = inference::Device::cuda(0)?;
+    eprintln!("{}", device.describe()?);
+    // `--ctx` sizes the KV cache the device keeps, so the two agree by
+    // construction: the generator below is built with the same number.
+    let model = inference::load_on(gguf, device, ctx)?;
+    // Which path actually runs is worth saying: "--device cuda" places the LM
+    // head for every architecture, but only a resident one runs the layers
+    // there too, and the difference is two orders of magnitude.
+    eprintln!(
+        "{}",
+        if model.fully_on_device() {
+            "every operation of a step runs on the device"
+        } else {
+            "the LM head runs on the device; the layers run on the host"
+        }
+    );
+    Ok(model)
+}
+
+/// Without the feature there is no CUDA code in this binary at all, so the
+/// flag reports that instead of failing later for an unrelated-looking reason.
+#[cfg(not(feature = "cuda"))]
+fn load_on_device(_: &GgufFile, _: usize) -> Result<Arc<dyn Model>, Box<dyn Error>> {
+    Err("built without the `cuda` feature; rebuild with --features cuda".into())
 }
 
 async fn run(a: Args) -> Result<(), Box<dyn Error>> {
@@ -109,7 +166,10 @@ async fn run(a: Args) -> Result<(), Box<dyn Error>> {
         None => None,
     };
     let template = ChatTemplate::from_source(&gguf, &tokenizer, source.as_deref())?;
-    let model = inference::load(&gguf)?;
+    let model = match a.device {
+        DeviceKind::Cpu => inference::load(&gguf)?,
+        DeviceKind::Cuda => load_on_device(&gguf, a.ctx)?,
+    };
     let state = Arc::new(AppState {
         model_name: a.name,
         generator: Generator::new(model, tokenizer, template, a.ctx),
@@ -168,6 +228,7 @@ mod tests {
             (a.ctx, a.addr.to_string().as_str(), a.threads),
             (4096, "127.0.0.1:8080", None)
         );
+        assert_eq!(a.device, DeviceKind::Cpu);
 
         let a = parse_args(&args(&[
             "m.gguf",
@@ -183,6 +244,8 @@ mod tests {
             "0.0.0.0:9000",
             "--threads",
             "3",
+            "--device",
+            "cuda",
         ]))
         .unwrap();
         assert_eq!((a.name.as_str(), a.ctx), ("qwen", 512));
@@ -190,6 +253,7 @@ mod tests {
         assert_eq!(a.chat_template.as_deref(), Some(Path::new("c.jinja")));
         assert_eq!(a.addr.to_string(), "0.0.0.0:9000");
         assert_eq!(a.threads, Some(3));
+        assert_eq!(a.device, DeviceKind::Cuda);
     }
 
     #[test]
@@ -204,6 +268,8 @@ mod tests {
             &["m.gguf", "--chat-template"],
             &["m.gguf", "--threads", "0"],
             &["m.gguf", "--threads", "x"],
+            &["m.gguf", "--device", "gpu"],
+            &["m.gguf", "--device"],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
         }
