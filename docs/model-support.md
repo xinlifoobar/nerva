@@ -318,4 +318,4 @@ Each milestone lands as one PR.
 | **A1: LFM3 building blocks** | Array metadata, RoPE frequency factors, `sigmoid`, short conv, sliding-window bounds, output gate, sandwich norms | Each block matches its scalar reference in unit tests |
 | **A2: LFM3 model** | `models::lfm3`; `transformers` 5.24.1 and regenerated Qwen3 fixtures; LFM3 `tiny` mode and `lfm3_tiny.rs` | The tiny model matches `transformers`, and its quantised copies match llama.cpp, in CI |
 | **A3: LFM3-1.7B** | Chat-template tag removal, EOS ids from GGUF, `nerva-server` serving it | Ignored tests pass on the real model; `curl` against `nerva-server` returns a valid Messages response |
-| **Later** | K-quant kernels, a ring buffer for sliding-window layers, top-k and repetition penalty, a multi-model router | Scheduled when there is a need |
+| **Later** ([#99](https://github.com/xinlifoobar/nerva/issues/99)) | K-quant kernels, a ring buffer for sliding-window layers, top-k and repetition penalty, a multi-model router | Scheduled when there is a need |

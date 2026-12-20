@@ -4,7 +4,9 @@
 > generates text, and `inference-server` serves `POST /v1/messages` and the
 > IR endpoint `POST /nerva/v1/generate`, whole or streamed as server-sent
 > events. `harness-core` calls models through the IR endpoint and streams
-> replies to the `nerva` CLI. Chat Completions (S3) is next. See
+> replies to the `nerva` CLI. The IR endpoint also takes tools and returns the
+> calls a model makes (T3 in [tool-use.md](tool-use.md#milestones)); the Messages
+> API side of that is still design. Chat Completions (S3) is next. See
 > [Milestones](#milestones).
 
 This document describes `inference-server`: an HTTP service that exposes the
@@ -541,5 +543,5 @@ Each milestone lands as a series of small PRs.
 | **S1: Messages API, non-streaming** | `inference-server` (new) | Crate and `nerva-server` binary; IR types; the model's Jinja chat template (non-thinking); `POST /v1/messages` with `model`, `system`, `messages`, `max_tokens`, `temperature`, `top_p`, `stop_sequences`; Messages error format; unsupported fields return 400 | Adapter, IR and template tests pass; `curl` against a local Qwen3-0.6B returns a valid Messages response with the right `stop_reason` and `usage`; AGENTS.md and architecture.md updated for the new crate |
 | **S1.5: IR endpoint** | `inference-server`, `harness-core` | `POST /nerva/v1/generate` with the IR as JSON (`ir` module: wire types, IR validation); `harness_core::provider::ServerProvider`, an HTTP client for it; `harness-core -> inference-server` replaces the planned `harness-core -> inference` edge | IR round-trip and validation tests pass; the endpoint and the Messages API give the same reply at temperature 0; `ServerProvider` generates against a server on the fixture model |
 | **S2: Messages streaming** | `inference-server`, `harness-core`, `cli` | `stream: true` over SSE (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`); incremental detokenization from the engine callback; cancel on client disconnect; the IR endpoint streams `StreamEvent`s the same way, for `harness-core`; `ServerProvider::generate_stream` and `Session::send_streaming`; the `nerva` REPL prints replies as they stream | Streamed text concatenates to the non-streamed result at temperature 0; the event sequence matches the Messages API |
-| **S3: Chat Completions** | `inference-server` | `POST /v1/chat/completions` adapter onto the same IR, non-streaming and streaming (`chat.completion.chunk`). | The same conversation through both endpoints yields identical tokens at temperature 0; field mapping tests pass |
-| **Later** | — | Tool use (designed in [tool-use.md](tool-use.md)), thinking blocks, image content, `top_k`, multiple loaded models, authentication | Scheduled when there is a need |
+| **S3: Chat Completions** ([#91](https://github.com/xinlifoobar/nerva/issues/91)) | `inference-server` | `POST /v1/chat/completions` adapter onto the same IR, non-streaming and streaming (`chat.completion.chunk`). | The same conversation through both endpoints yields identical tokens at temperature 0; field mapping tests pass |
+| **Later** | — | Thinking blocks, image content, `top_k`, multiple loaded models ([#99](https://github.com/xinlifoobar/nerva/issues/99)), authentication | Scheduled when there is a need |
