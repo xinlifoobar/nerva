@@ -20,6 +20,7 @@ use minijinja::{Environment, ErrorKind, Value, context};
 use crate::chat::{Message, Role, ToolSpec};
 use crate::error::{Error, Result};
 use crate::tokenizer::Tokenizer;
+use crate::tool_call::ToolCallFormat;
 use crate::weights::ModelSource;
 
 const NAME: &str = "chat";
@@ -30,6 +31,7 @@ pub struct ChatTemplate {
     env: Environment<'static>,
     bos_token: String,
     eos_token: String,
+    tool_call_format: Option<ToolCallFormat>,
 }
 
 impl ChatTemplate {
@@ -56,13 +58,23 @@ impl ChatTemplate {
             },
         );
         env.add_filter("tojson", tojson);
-        env.add_template_owned(NAME, without_generation_tags(&source.into()))
+        let source = source.into();
+        let tool_call_format = ToolCallFormat::detect(&source);
+        env.add_template_owned(NAME, without_generation_tags(&source))
             .map_err(template_error)?;
         Ok(ChatTemplate {
             env,
             bos_token: bos_token.into(),
             eos_token: eos_token.into(),
+            tool_call_format,
         })
+    }
+
+    /// How the model this template is for writes tool calls, or `None` if
+    /// the template does not teach a known format, in which case the model
+    /// cannot be given tools.
+    pub fn tool_call_format(&self) -> Option<ToolCallFormat> {
+        self.tool_call_format
     }
 
     /// Uses the template in a model's metadata, or `source` instead if given
@@ -320,6 +332,7 @@ impl fmt::Debug for ChatTemplate {
         f.debug_struct("ChatTemplate")
             .field("bos_token", &self.bos_token)
             .field("eos_token", &self.eos_token)
+            .field("tool_call_format", &self.tool_call_format)
             .finish_non_exhaustive()
     }
 }
@@ -582,6 +595,13 @@ mod tests {
     #[test]
     fn lfm3_matches_transformers() {
         matches_transformers("lfm3");
+    }
+
+    #[test]
+    fn tool_call_format_comes_from_the_source() {
+        assert_eq!(qwen3().tool_call_format(), Some(ToolCallFormat::JsonInTags));
+        let t = ChatTemplate::new(OTHER, "", "").unwrap();
+        assert_eq!(t.tool_call_format(), None);
     }
 
     #[test]
