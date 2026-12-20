@@ -51,5 +51,9 @@ harness = false
 name = "attention"
 harness = false
 
+[[bench]]
+name = "rms_norm"
+harness = false
+
 [lints]
 workspace = true
