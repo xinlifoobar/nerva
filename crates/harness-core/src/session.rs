@@ -235,6 +235,9 @@ impl Session {
                 usage,
             })
         };
+        // The last reply's text, kept across steps: a turn that ends before
+        // its next reply ends with the one it has.
+        let mut text = String::new();
         for step in 0..self.config.max_steps {
             let request = self.request();
             let reply = tokio::select! {
@@ -243,7 +246,7 @@ impl Session {
                     if step == 0 {
                         self.history.truncate(before);
                     }
-                    return end(TurnEndReason::Cancelled, String::new(), usage);
+                    return end(TurnEndReason::Cancelled, text, usage);
                 }
             };
             let reply = match reply {
@@ -258,7 +261,7 @@ impl Session {
             usage.input_tokens += reply.usage.input_tokens;
             usage.output_tokens += reply.usage.output_tokens;
             let calls = reply.message.tool_calls.clone();
-            let text = reply.message.content.clone();
+            text = reply.message.content.clone();
             self.history.push(reply.message);
             if calls.is_empty() {
                 return end(TurnEndReason::Done(reply.stop_reason), text, usage);
@@ -287,7 +290,7 @@ impl Session {
                 return end(TurnEndReason::Cancelled, text, usage);
             }
         }
-        end(TurnEndReason::StepLimit, String::new(), usage)
+        end(TurnEndReason::StepLimit, text, usage)
     }
 
     /// Runs one call, after approval if it needs it. Returns its output and
