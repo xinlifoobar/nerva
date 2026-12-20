@@ -109,8 +109,20 @@ impl ChatTemplate {
     /// from the assistant, it is a prefill: the conversation is rendered
     /// with it and cut right after its text, so generation continues it.
     /// This is what `transformers` does for `continue_final_message`,
-    /// including stripping the prefill's surrounding whitespace.
+    /// including stripping the prefill's surrounding whitespace. A last
+    /// assistant message with tool calls is an error: its calls need their
+    /// results before the model can go on, and a prefill cut would drop them.
     pub fn render(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<String> {
+        if messages
+            .last()
+            .is_some_and(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+        {
+            return Err(Error::ChatTemplate(
+                "the last message is an assistant message with tool calls, \
+                 which need their results after it"
+                    .into(),
+            ));
+        }
         let prefill = match messages.last() {
             Some(m) if m.role == Role::Assistant && !m.content.trim().is_empty() => {
                 Some(m.content.trim())
@@ -583,6 +595,23 @@ mod tests {
             .render(&[msg(Role::User, "Hi")], &[tool])
             .unwrap_err();
         assert!(e.to_string().contains("parameters of tool `t`"), "{e}");
+    }
+
+    #[test]
+    fn last_assistant_message_with_calls_is_an_error() {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "run_command".into(),
+            arguments: "{}".into(),
+        };
+        for content in ["", "Let me check."] {
+            let mut m = msg(Role::Assistant, content);
+            m.tool_calls = vec![call.clone()];
+            let e = qwen3()
+                .render(&[msg(Role::User, "Hi"), m], &[])
+                .unwrap_err();
+            assert!(e.to_string().contains("tool calls"), "{e}");
+        }
     }
 
     #[test]
