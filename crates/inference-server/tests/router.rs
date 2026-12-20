@@ -74,14 +74,22 @@ fn tokenizer() -> Tokenizer {
 }
 
 fn generator(context_len: usize) -> Generator {
+    generator_with(template(), context_len)
+}
+
+fn generator_with(template: ChatTemplate, context_len: usize) -> Generator {
     let model = inference::load_file(MODEL).unwrap();
-    Generator::new(model, Arc::new(tokenizer()), template(), context_len)
+    Generator::new(model, Arc::new(tokenizer()), template, context_len)
 }
 
 fn app(context_len: usize) -> Router {
+    app_with(generator(context_len))
+}
+
+fn app_with(generator: Generator) -> Router {
     router(Arc::new(AppState {
         model_name: NAME.into(),
-        generator: generator(context_len),
+        generator,
     }))
 }
 
@@ -96,10 +104,7 @@ fn request(max_tokens: u32) -> Value {
 
 fn prompt_tokens() -> u32 {
     let prompt = template()
-        .render(&[Message {
-            role: Role::User,
-            content: "Hi".into(),
-        }])
+        .render(&[Message::text(Role::User, "Hi")], &[])
         .unwrap();
     tokenizer().encode(&prompt).unwrap().len() as u32
 }
@@ -470,10 +475,8 @@ async fn ir_stream_matches_the_whole_reply() {
 fn breaking_emit_cancels_generation() {
     let generator = generator(256);
     let req = inference::chat::GenerateRequest {
-        messages: vec![Message {
-            role: Role::User,
-            content: "Hi".into(),
-        }],
+        messages: vec![Message::text(Role::User, "Hi")],
+        tools: Vec::new(),
         max_tokens: 16,
         sampling: inference::chat::SamplingParams {
             temperature: 0.0,
@@ -494,4 +497,40 @@ fn breaking_emit_cancels_generation() {
         events[0],
         inference::chat::StreamEvent::TextDelta(_)
     ));
+}
+
+fn tool_request() -> Value {
+    let mut req = ir_request(4);
+    req["tools"] = json!([{
+        "name": "run_command",
+        "description": "Run a command.",
+        "parameters": { "type": "object", "properties": { "command": { "type": "string" } } },
+    }]);
+    req
+}
+
+#[tokio::test]
+async fn ir_endpoint_renders_tools() {
+    // The tiny model cannot be made to call a tool; this checks that the
+    // tools reach the prompt and the reply is still served.
+    let (status, resp) = post_json(app(4096), ir::PATH, tool_request().to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let resp: ir::IrResponse = serde_json::from_value(resp).unwrap();
+    assert!(resp.usage.input_tokens > prompt_tokens() + 100, "{resp:?}");
+}
+
+#[tokio::test]
+async fn tools_need_a_template_with_a_tool_call_format() {
+    let plain = ChatTemplate::new(
+        "{% for m in messages %}{{ m.content }}{% endfor %}",
+        "",
+        "<|im_end|>",
+    )
+    .unwrap();
+    let app = app_with(generator_with(plain, 256));
+    let (status, resp) = post_json(app, ir::PATH, tool_request().to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["error"]["type"], "invalid_request");
+    let message = resp["error"]["message"].as_str().unwrap();
+    assert!(message.contains("tool-call format"), "{message}");
 }

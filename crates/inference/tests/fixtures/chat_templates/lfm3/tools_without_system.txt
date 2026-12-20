@@ -1,0 +1,8 @@
+<|startoftext|><|im_start|>system
+<tools>
+{"name": "read_file", "description": "Read a text file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}, "numbered": {"type": "boolean"}, "ranges": {"type": "array", "items": {"type": "integer"}}}, "required": ["path"]}}
+</tools><|im_end|>
+<|im_start|>user
+Show me main.rs<|im_end|>
+<|im_start|>assistant
+<think></think>

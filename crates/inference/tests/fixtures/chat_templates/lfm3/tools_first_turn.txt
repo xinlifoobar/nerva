@@ -1,0 +1,11 @@
+<|startoftext|><|im_start|>system
+You are a coding agent.
+
+<tools>
+{"name": "run_command", "description": "Run a shell command & return its output (stdout < 64 KiB). Don't use 'sudo'. Ünïcode.", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "The command line."}, "timeout": {"type": "integer"}}, "required": ["command"]}}
+{"name": "read_file", "description": "Read a text file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}, "numbered": {"type": "boolean"}, "ranges": {"type": "array", "items": {"type": "integer"}}}, "required": ["path"]}}
+</tools><|im_end|>
+<|im_start|>user
+How many lines does README.md have?<|im_end|>
+<|im_start|>assistant
+<think></think>

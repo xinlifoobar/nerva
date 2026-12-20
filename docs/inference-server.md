@@ -247,6 +247,12 @@ default to the IR defaults (`temperature` 1, `top_p` 1, no stop sequences) and
 response below. Unknown fields are
 a 400, as in the Messages API.
 
+Tools are optional too: `tools` (`name`, optional `description`, and
+`parameters`, a JSON Schema object), a message's `tool_calls` (`id`, `name`,
+`arguments` object) and `tool_call_id`, and the `tool` role. Their JSON and
+rules are in [tool-use.md](tool-use.md#ir-endpoint-contract); without them a
+request means what it always did.
+
 Response (`200`):
 
 ```json
@@ -258,8 +264,9 @@ Response (`200`):
 }
 ```
 
-`stop_reason` is `{"type": "end_turn"}`, `{"type": "max_tokens"}` or
-`{"type": "stop_sequence", "sequence": "..."}`.
+`stop_reason` is `{"type": "end_turn"}`, `{"type": "max_tokens"}`,
+`{"type": "stop_sequence", "sequence": "..."}` or `{"type": "tool_use"}`, the
+last when `message.tool_calls` holds the calls the model made.
 
 Errors:
 
@@ -269,13 +276,14 @@ Errors:
 
 | Status | `error.type` | When |
 |---|---|---|
-| 400 | `invalid_request` | Malformed JSON, unknown field, an IR rule broken, the chat template refuses the conversation, prompt plus `max_tokens` exceeds the context length |
+| 400 | `invalid_request` | Malformed JSON, unknown field, an IR rule broken, `tools` for a model whose chat template has no known tool-call format, the chat template refuses the conversation, prompt plus `max_tokens` exceeds the context length |
 | 404 | `not_found` | `model` does not match the loaded model |
 | 500 | `internal` | Engine error during generation |
 
 The IR rules are the loosest any API needs: `messages` non-empty, at most one
 `system` message and only first, `max_tokens >= 1`, `temperature` finite and
-`>= 0`, `0 < top_p <= 1`, no empty stop strings. A final `assistant` message is
+`>= 0`, `0 < top_p <= 1`, no empty stop strings, and the tool rules in
+[tool-use.md](tool-use.md#ir-changes). A final `assistant` message is
 a prefill, as in the Messages API. Rules of one API, such as the Messages API's
 user/assistant alternation and `temperature <= 1`, are not applied.
 
@@ -397,8 +405,10 @@ event: stop
 data: {"type":"stop","stop_reason":{"type":"end_turn"},"usage":{"input_tokens":24,"output_tokens":8}}
 ```
 
-or, on a failure mid-stream,
-`event: error` / `{"type":"error","error":{"type":"internal","message":"..."}}`.
+A reply with tool calls sends one `tool_call` event per call between the text
+and `stop` (see [tool-use.md](tool-use.md#ir-endpoint-contract)). A failure
+mid-stream is `event: error` with
+`{"type":"error","error":{"type":"internal","message":"..."}}`.
 `harness_core::provider::ServerProvider::generate_stream` reads this stream.
 
 ## Chat template
@@ -409,8 +419,11 @@ the metadata key `tokenizer.chat_template` (`nerva-server --chat-template`
 gives a file instead) and renders it with `minijinja`, set up
 the way `transformers` sets up Jinja: `trim_blocks` and `lstrip_blocks`, Python
 string methods (`strip`, `split`, `startswith`, ...), loop controls, macros,
-`tojson` and `raise_exception`. The `transformers`-only `{% generation %}` block
-(LFM3 uses it) renders its body unchanged. The template gets `messages` (`role` and `content`),
+`tojson` (written as Python's `json.dumps` writes it, without minijinja's HTML
+escapes) and `raise_exception`. The `transformers`-only `{% generation %}` block
+(LFM3 uses it) renders its body unchanged. The template gets `messages` (`role` and `content`,
+plus `tool_calls` and `tool_call_id` when a message has them), `tools` when the
+request has any (see [tool-use.md](tool-use.md#chat-template)),
 `add_generation_prompt`, `bos_token`, `eos_token` (texts of the GGUF's BOS and
 EOS ids) and `enable_thinking=false`, so Qwen3 answers in plain text. For
 Qwen3 the prompt is:

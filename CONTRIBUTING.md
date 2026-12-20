@@ -64,6 +64,7 @@ against. You don't need it to build or test the workspace.
 | Script | What it does |
 |---|---|
 | `scripts/inference/reference_logits.py` | Converts a Hugging Face model to GGUF with llama.cpp and saves the logits `transformers` computes for it, plus llama.cpp's logits for the quantised copies |
+| `scripts/inference/chat_template_fixtures.py` | Renders conversations with and without tools with each model's chat template through `transformers`, for the byte-for-byte template tests |
 | `scripts/inference/llama_logits/` | C++ program, built by `reference_logits.py`, that runs llama.cpp's CPU backend on a GGUF file and saves its logits |
 
 Setup (Python 3.10 or later; the dev container has it):
