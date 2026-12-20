@@ -135,6 +135,7 @@ REPL over those sessions: multi-turn chat, printing replies as they stream in, w
 timeout, capped output, a cleared environment and a kill of the whole process
 tree (process groups on Unix, Job Objects on Windows); tools reach it through the
 `Toolbox` sandbox, which `harness-core` re-exports.
-`harness-plugin` is still bootstrap only (`lib.rs` with crate docs). Tool use across all crates is
+`harness-plugin` has the first official tools, `read_file` and `run_command`
+(`official_tools()`); the plugin API itself is not built yet. Tool use across all crates is
 designed in [tool-use.md](tool-use.md). See the
 [README roadmap](../README.md#roadmap) for the planned order of work.
