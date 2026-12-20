@@ -406,9 +406,9 @@ data: {"type":"stop","stop_reason":{"type":"end_turn"},"usage":{"input_tokens":2
 ```
 
 A reply with tool calls sends one `tool_call` event per call between the text
-and `stop` (see [tool-use.md](tool-use.md#ir-endpoint-contract)),
-or, on a failure mid-stream,
-`event: error` / `{"type":"error","error":{"type":"internal","message":"..."}}`.
+and `stop` (see [tool-use.md](tool-use.md#ir-endpoint-contract)). A failure
+mid-stream is `event: error` with
+`{"type":"error","error":{"type":"internal","message":"..."}}`.
 `harness_core::provider::ServerProvider::generate_stream` reads this stream.
 
 ## Chat template
