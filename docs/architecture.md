@@ -126,11 +126,15 @@ server-sent events (milestones S1, S1.5 and S2 in
 [inference-server.md](inference-server.md#milestones)).
 `harness-core` has `provider::ServerProvider`, which calls a model through the
 IR endpoint, whole or streamed, and `session::Sessions`, in-memory conversations keyed by
-`SessionId` and owned by the front end (no global state). `cli` is a plain line
+`SessionId` and owned by the front end (no global state). A session's turn is the agent
+loop: with a `tool::Toolbox`, the model's tool calls run (after the front end approves
+them where a tool asks for it) and their results go back to the model until it answers
+in text. `cli` is a plain line
 REPL over those sessions: multi-turn chat, printing replies as they stream in, with `/new`,
 `/switch` and `/clear`. `agent-sandbox` runs one command at a time with a
 timeout, capped output, a cleared environment and a kill of the whole process
-tree (process groups on Unix, Job Objects on Windows); nothing calls it yet.
+tree (process groups on Unix, Job Objects on Windows); tools reach it through the
+`Toolbox` sandbox, which `harness-core` re-exports.
 `harness-plugin` is still bootstrap only (`lib.rs` with crate docs). Tool use across all crates is
 designed in [tool-use.md](tool-use.md). See the
 [README roadmap](../README.md#roadmap) for the planned order of work.

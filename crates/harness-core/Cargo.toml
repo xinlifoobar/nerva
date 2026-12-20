@@ -9,14 +9,18 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+agent-sandbox.workspace = true
 inference-server.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
+# The agent loop races model and tool calls against the user's cancel
+# (`select!`), tells tools about it (`watch`) and bounds how long a
+# cancelled tool may take to stop (`time`).
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
 
 [dev-dependencies]
 axum.workspace = true
 inference.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true
