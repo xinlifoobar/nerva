@@ -542,9 +542,10 @@ pub fn validate(req: &GenerateRequest) -> Result<(), String> {
 }
 
 /// The IR's tool rules (see `docs/tool-use.md`): well-formed, unique tools;
-/// calls only from the assistant, to those tools, with object arguments and
-/// unique ids; and each tool result answering a call of the assistant
-/// message before it.
+/// calls only from the assistant, with object arguments and ids unique
+/// within their message; and each tool result answering a call of the
+/// assistant message before it. A call may name a tool no longer in `tools`,
+/// so a harness can offer fewer tools later in a conversation.
 fn validate_tools(req: &GenerateRequest) -> Result<(), String> {
     let mut names = std::collections::HashSet::new();
     for (i, t) in req.tools.iter().enumerate() {
@@ -563,7 +564,6 @@ fn validate_tools(req: &GenerateRequest) -> Result<(), String> {
         }
     }
 
-    let mut ids = std::collections::HashSet::new();
     // The calls of the assistant message the next tool results answer.
     let mut answerable: &[ToolCall] = &[];
     for (i, m) in req.messages.iter().enumerate() {
@@ -572,6 +572,9 @@ fn validate_tools(req: &GenerateRequest) -> Result<(), String> {
                 "messages[{i}]: only assistant messages have tool_calls"
             ));
         }
+        // Ids only need to tell apart the calls a result can answer, those
+        // of one message: a restarted server counts from `call_1` again.
+        let mut ids = std::collections::HashSet::new();
         for (j, c) in m.tool_calls.iter().enumerate() {
             let at = format!("messages[{i}].tool_calls[{j}]");
             if c.id.is_empty() {
@@ -579,9 +582,6 @@ fn validate_tools(req: &GenerateRequest) -> Result<(), String> {
             }
             if !ids.insert(c.id.as_str()) {
                 return Err(format!("{at}: id `{}` is used twice", c.id));
-            }
-            if !names.contains(c.name.as_str()) {
-                return Err(format!("{at}: `{}` is not one of tools", c.name));
             }
             if !is_json_object(&c.arguments) {
                 return Err(format!("{at}.arguments must be a JSON object"));
@@ -817,7 +817,7 @@ mod tests {
     #[test]
     fn tool_validation_rules() {
         type Break = fn(&mut GenerateRequest);
-        let broken: [(Break, &str); 14] = [
+        let broken: [(Break, &str); 13] = [
             (|r| r.tools[0].name = String::new(), "tools[0].name"),
             (|r| r.tools[0].name = "a b".into(), "tools[0].name"),
             (|r| r.tools[0].name = "x".repeat(65), "tools[0].name"),
@@ -833,10 +833,6 @@ mod tests {
             (
                 |r| r.messages[1].tool_calls[0].id.clear(),
                 "id must not be empty",
-            ),
-            (
-                |r| r.messages[1].tool_calls[0].name = "rm".into(),
-                "not one of tools",
             ),
             (
                 |r| r.messages[1].tool_calls[0].arguments = "1".into(),
@@ -887,6 +883,20 @@ mod tests {
         let mut second = req.messages[2].clone();
         second.tool_call_id = Some("call_8".into());
         req.messages.push(second);
+        assert_eq!(validate(&req), Ok(()));
+
+        // An id may come back in a later message, as after a server
+        // restart, and a call may name a tool no longer offered.
+        let mut req = tool_request();
+        req.messages
+            .push(Message::text(Role::Assistant, "120 lines."));
+        req.messages.push(Message::text(Role::User, "Again"));
+        let mut again = req.messages[1].clone();
+        again.tool_calls[0].name = "retired_tool".into();
+        req.messages.push(again);
+        req.messages.push(req.messages[2].clone());
+        req.messages
+            .push(Message::text(Role::Assistant, "Still 120."));
         assert_eq!(validate(&req), Ok(()));
     }
 
