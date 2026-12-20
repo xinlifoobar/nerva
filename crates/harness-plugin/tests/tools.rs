@@ -111,7 +111,9 @@ async fn read_file_refuses_what_it_cannot_read() {
 async fn run_command_reports_output_and_exit_code() {
     let dir = TempDir::new();
     std::fs::write(dir.path().join("marker.txt"), "x").unwrap();
-    let cx = context(&dir, Duration::from_secs(30));
+    // Generous: on a busy Windows runner, starting PowerShell alone has taken
+    // close to 30 s while the other tests start it too.
+    let cx = context(&dir, Duration::from_secs(120));
 
     // Runs in the root, so it sees the file there.
     let list = if cfg!(windows) {
