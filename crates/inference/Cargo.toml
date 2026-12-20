@@ -19,8 +19,9 @@ half.workspace = true
 memmap2.workspace = true
 # `preserve_order`: templates write tool schemas and call arguments with
 # `tojson` and `items()`, and `transformers` keeps their keys in the order
-# given, so ours must too.
-minijinja = { workspace = true, features = ["preserve_order"] }
+# given, so ours must too. `serde`: tool JSON becomes template values through
+# `Value::from(Serde(..))`.
+minijinja = { workspace = true, features = ["preserve_order", "serde"] }
 minijinja-contrib.workspace = true
 rayon.workspace = true
 # Parses the JSON text of tool schemas and call arguments for the chat
