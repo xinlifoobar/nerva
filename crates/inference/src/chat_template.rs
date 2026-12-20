@@ -14,7 +14,7 @@
 use std::fmt;
 
 use minijinja::syntax::SyntaxConfig;
-use minijinja::value::Kwargs;
+use minijinja::value::{Kwargs, Serde};
 use minijinja::{Environment, ErrorKind, Value, context};
 
 use crate::chat::{Message, Role, ToolSpec};
@@ -196,39 +196,20 @@ fn template_message(m: &Message) -> Result<Value> {
     if let Some(id) = &m.tool_call_id {
         message["tool_call_id"] = id.as_str().into();
     }
-    Ok(json_value(message))
+    Ok(Value::from(Serde(&message)))
 }
 
 /// `{"type": "function", "function": {"name", "description", "parameters"}}`.
 fn template_tool(t: &ToolSpec) -> Result<Value> {
     let parameters = parse_json(&t.parameters, || format!("parameters of tool `{}`", t.name))?;
-    Ok(json_value(serde_json::json!({
+    Ok(Value::from(Serde(&serde_json::json!({
         "type": "function",
         "function": {
             "name": t.name,
             "description": t.description,
             "parameters": parameters,
         },
-    })))
-}
-
-/// A template value for `json`, with object keys in their order.
-fn json_value(json: serde_json::Value) -> Value {
-    use serde_json::Value as J;
-    match json {
-        J::Null => Value::from(()),
-        J::Bool(b) => Value::from(b),
-        J::Number(n) => match (n.as_i64(), n.as_u64()) {
-            (Some(i), _) => Value::from(i),
-            (None, Some(u)) => Value::from(u),
-            // Without `arbitrary_precision`, a number that is not an i64 or
-            // u64 is an f64.
-            (None, None) => Value::from(n.as_f64().unwrap_or(f64::NAN)),
-        },
-        J::String(s) => Value::from(s),
-        J::Array(items) => items.into_iter().map(json_value).collect(),
-        J::Object(map) => Value::from_pairs(map.into_iter().map(|(k, v)| (k, json_value(v)))),
-    }
+    }))))
 }
 
 /// Parses JSON text, keeping the order of object keys.
@@ -626,7 +607,7 @@ mod tests {
                 .unwrap()
         };
         let x: serde_json::Value = serde_json::from_str(r#"{"b": "<'&>", "a": [1, 2.5]}"#).unwrap();
-        let x = json_value(x);
+        let x = Value::from(Serde(&x));
         assert_eq!(
             env_render(x),
             "{\"b\": \"<'&>\", \"a\": [1, 2.5]}|{\n  \"b\": \"<'&>\",\n  \"a\": [\n    1,\n    2.5\n  ]\n}"
