@@ -17,7 +17,13 @@
 > where a run sent its tokens, which M4's expert cache reads to start warm.
 > The MoE path has no reference-logits fixture yet, so it is pinned against the
 > dense path instead (see [Reference checks](#reference-checks)).
-> Everything after M2 is still design.
+> M3 is under way behind the optional `cuda` feature: device and NVRTC plumbing,
+> and three kernels that match the CPU — the LM head, QK norm with RoPE, and
+> decode attention with the KV cache resident in VRAM — plus the benchmark and
+> the measurement method that say which of them pays
+> ([inference-profiling.md](inference-profiling.md),
+> [#88](https://github.com/xinlifoobar/nerva/issues/88)).
+> M4 and M5 are still design.
 
 This document describes the first version of the `inference` crate: a minimal
 engine that serves a Mixture-of-Experts (MoE) model on one local machine, using
@@ -466,6 +472,6 @@ because a Qwen3 dense model and Qwen3 MoE share everything except the FFN block.
 | **M0.5: GGUF inspection** ✅ | `gguf` header parser and the `gguf-dump` tool: metadata, tensor table, hex dump of any tensor | `gguf-dump` reads real GGUF files and matches llama.cpp's view of them |
 | **M1: dense MVP** ✅ | `Q4_0`/`Q8_0` kernels, fast CPU path | Qwen3-4B generates text on the CPU; quantised output matches llama.cpp within tolerance |
 | **M2: MoE on CPU** ✅ | Replace the FFN with router + experts; record routing traces | Qwen3-30B-A3B generates text on the CPU; routing traces are saved for analysis |
-| **M3: CUDA** | Attention, router, LM head and KV cache on the GPU; experts stay on the CPU. Three kernels exist and match the CPU — LM head, `qk_norm_rope`, decode attention — and **residency is what decides whether any of them pays**. Measured: the matvec kernel is 3x the CPU because its weight is resident; attention is 1.7x *slower* while it uploads the KV cache per call and **3.2x faster at 4096 positions once the cache stays in VRAM**, with the same kernel bit for bit. `Attention::append` is that path; wiring it into `Attn::forward` and keeping the hidden state on the device between blocks is what remains | Same outputs as M2, faster prefill and decode |
-| **M4: hot-expert cache** | Frequency-based admission, background promotion, warm start from M2 routing statistics | Measured speedup over M3 |
-| **M5: SSD tier** | Explicit SSD reads, prefetching, models larger than RAM | A model that does not fit in RAM runs |
+| **M3: CUDA** ([#88](https://github.com/xinlifoobar/nerva/issues/88)) | Attention, router, LM head and KV cache on the GPU; experts stay on the CPU. Three kernels exist and match the CPU — LM head, `qk_norm_rope`, decode attention — and **residency is what decides whether any of them pays**. Measured: the matvec kernel is 3x the CPU because its weight is resident; attention is 1.7x *slower* while it uploads the KV cache per call and **3.2x faster at 4096 positions once the cache stays in VRAM**, with the same kernel bit for bit. `Attention::append` is that path; wiring it into `Attn::forward` and keeping the hidden state on the device between blocks is what remains | Same outputs as M2, faster prefill and decode |
+| **M4: hot-expert cache** ([#89](https://github.com/xinlifoobar/nerva/issues/89)) | Frequency-based admission, background promotion, warm start from M2 routing statistics | Measured speedup over M3 |
+| **M5: SSD tier** ([#90](https://github.com/xinlifoobar/nerva/issues/90)) | Explicit SSD reads, prefetching, models larger than RAM | A model that does not fit in RAM runs |

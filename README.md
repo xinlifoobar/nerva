@@ -6,15 +6,20 @@ Nerva is a long-term project to build a personal AI agent that runs on your own
 machine. Local models are the main source of inference, agent tools run in a
 sandbox, and the whole stack lives in one Rust workspace.
 
-> **Status: early.** The `inference` crate loads Qwen3 dense and LFM3 models from GGUF and
-> generates text with them on the CPU (see [docs/inference.md](docs/inference.md)).
+> **Status: early.** The `inference` crate loads Qwen3 dense, Qwen3 MoE and LFM3 models from
+> GGUF and generates text with them on the CPU, with the first CUDA kernels in
+> (see [docs/inference.md](docs/inference.md)).
 > `inference-server` serves it over the Messages API and over an endpoint that
 > takes and returns the internal representation (IR) as JSON, whole or
 > streamed ([docs/inference-server.md](docs/inference-server.md)).
-> `harness-core` calls models through that IR endpoint, and `cli` is a chat
-> REPL over it. `agent-sandbox` runs commands with a timeout, capped output
-> and a kill of the whole process tree; `harness-plugin` is still empty. Tool
-> use is designed in [docs/tool-use.md](docs/tool-use.md).
+> `harness-core` calls models through that IR endpoint and runs an agent turn:
+> the model's tool calls run and their results go back to it until it answers.
+> `agent-sandbox` runs commands with a timeout, capped output and a kill of the
+> whole process tree, and `harness-plugin` has the first tools, `read_file` and
+> `run_command`. `cli` is a chat REPL that shows each call and asks before
+> running a command. Tool use is designed in
+> [docs/tool-use.md](docs/tool-use.md); only the Messages API side of it
+> ([#92](https://github.com/xinlifoobar/nerva/issues/92)) is still design.
 
 ## Principles
 
@@ -122,7 +127,10 @@ curl -s localhost:8080/nerva/v1/generate -H 'content-type: application/json' -d 
 
 Chat with it in the terminal. `--model` is the server's `--name`; each reply
 is printed as it is generated. `/help` lists the commands (`/new`, `/sessions`,
-`/switch ID`, `/clear`, `/quit`). Sessions are kept in memory only:
+`/switch ID`, `/clear`, `/quit`). The model can read files and run commands in
+`--workdir` (the current directory by default); each command is shown and waits
+for your `y`, `n` or `a`, and Ctrl-C cancels a turn. Sessions are kept in
+memory only:
 
 ```bash
 cargo run -p cli -- --model Qwen3-0.6B --system "Be brief."
@@ -148,14 +156,15 @@ real-model tests; see [CONTRIBUTING.md](CONTRIBUTING.md#python-scripts).
 ## Roadmap
 
 1. **Bootstrap** (done): workspace, tooling, docs, CI.
-2. **Sandbox and harness foundations** (in progress): command execution with timeouts in `agent-sandbox`; events, sessions and a minimal ReAct loop in `harness-core`. Command execution in `agent-sandbox` (tool-use milestone T1) is done. The model provider and in-memory sessions keyed by id are done: `harness-core` calls models through `inference-server`'s IR endpoint. Tool calling, the sandbox and the agent loop are designed in [docs/tool-use.md](docs/tool-use.md).
-3. **Plugins**: plugin API, tool registration and a first set of official tools in `harness-plugin`.
-4. **CLI/TUI** (in progress): interactive REPL with streaming output and tool-call/plan views in `cli`. A plain line REPL for multi-turn chat with streamed replies is done.
-5. **Inference, dense models** (in progress): model loading, tokenizer, attention, KV cache and sampling in `inference`. GGUF loading, a CPU forward pass that matches `transformers`, and the tokenizer are done.
-6. **Inference, MoE and scheduling**: expert execution and request scheduling.
-7. **Inference server** (in progress): Messages and Chat Completions HTTP APIs, plus the IR endpoint the harness uses, over one shared IR, in the `inference-server` crate. The Messages API and IR endpoint, whole or streamed, are done. See [docs/inference-server.md](docs/inference-server.md).
+2. **Sandbox and harness foundations** (done): command execution with a timeout, capped output and a process-tree kill in `agent-sandbox`; events, sessions and the agent loop in `harness-core`, which calls models through `inference-server`'s IR endpoint. Still open: planning ([#94](https://github.com/xinlifoobar/nerva/issues/94)), saved sessions ([#95](https://github.com/xinlifoobar/nerva/issues/95)), context management ([#96](https://github.com/xinlifoobar/nerva/issues/96)) and OS-level isolation ([#98](https://github.com/xinlifoobar/nerva/issues/98)). Designed in [docs/tool-use.md](docs/tool-use.md).
+3. **Plugins** (in progress): the first official tools, `read_file` and `run_command`, are done. The plugin API, registration and discovery are [#93](https://github.com/xinlifoobar/nerva/issues/93).
+4. **CLI/TUI** (in progress): a plain line REPL for multi-turn chat with streamed replies, tool calls and approval is done. The TUI with tool-call and plan views is [#97](https://github.com/xinlifoobar/nerva/issues/97).
+5. **Inference, dense models** (done): GGUF loading, a CPU forward pass that matches `transformers`, quantised kernels, the tokenizer, sampling and generation. More architectures and quantisation formats are [#99](https://github.com/xinlifoobar/nerva/issues/99).
+6. **Inference, MoE and the GPU** (in progress): Qwen3-30B-A3B runs its router and experts on the CPU, and the first CUDA kernels are in ([#88](https://github.com/xinlifoobar/nerva/issues/88)). The hot-expert cache is [#89](https://github.com/xinlifoobar/nerva/issues/89) and the SSD tier [#90](https://github.com/xinlifoobar/nerva/issues/90).
+7. **Inference server** (in progress): the Messages API and the IR endpoint, whole or streamed, are done, and the IR endpoint serves tool calls. Chat Completions is [#91](https://github.com/xinlifoobar/nerva/issues/91) and tool use in the Messages API [#92](https://github.com/xinlifoobar/nerva/issues/92). See [docs/inference-server.md](docs/inference-server.md).
 
-The order may change as the project develops. Each step lands in small, reviewable PRs.
+The order may change as the project develops. Each step lands in small, reviewable PRs,
+and the open [issues](https://github.com/xinlifoobar/nerva/issues) track what is left of each.
 
 ## Contributing
 

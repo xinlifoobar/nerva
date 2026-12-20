@@ -9,7 +9,7 @@
 > `harness-core`) and T6 (`read_file` and `run_command` in
 > `harness-plugin`, and the `nerva` REPL showing calls, asking before
 > commands and cancelling a turn on Ctrl-C) are implemented. The Messages
-> API (T4) is design only.
+> API (T4, [#92](https://github.com/xinlifoobar/nerva/issues/92)) is design only.
 > See [Milestones](#milestones).
 
 This document describes how Nerva becomes an agent: a model that can call
@@ -822,10 +822,10 @@ each other and can go in parallel, and so do T4 and T5 once T3 is in.
 | **T1: sandbox** (done) | `agent-sandbox` | `Sandbox`, `Limits`, `CommandSpec`, `Output`; `run` with timeout, cancel, kill on drop, output cap and drain limit, null stdin, cleared environment, `setsid` and `PR_SET_PDEATHSIG` on Unix and Job Objects on Windows; `resolve` | Sandbox tests pass on Linux and Windows CI, including timeout, cancel and drop on an orphaned child |
 | **T2: tool calls in `inference`** (done) | `inference` | IR fields (`tools`, `tool_calls`, `tool_call_id`, `Role::Tool`, `StopReason::ToolUse`, `StreamEvent::ToolCall`); rendering them with the chat template; `ToolCallFormat` detection and both parsers; the fixture script | Rendered prompts match `transformers` for Qwen3 and LFM3; parser tests pass; prompts without tools are unchanged |
 | **T3: server** (done) | `inference-server` | IR endpoint JSON and validation; call ids; holding back the marker, collecting and parsing calls in `Generator::run`; the `tool_call` event | Generation-path and endpoint tests pass; a `curl` against Qwen3-4B with a tool returns a parsed call |
-| **T4: Messages API tools** | `inference-server` | `tools`, `tool_choice` (`auto`, `none`, `disable_parallel_tool_use`), `tool_use` and `tool_result` blocks, `stop_reason: "tool_use"`, streamed `tool_use` blocks; accept and ignore `cache_control` and `metadata`; update inference-server.md | Messages API tests pass; a Messages API agent harness pointed at `nerva-server` with Qwen3-4B completes a turn that calls a tool |
+| **T4: Messages API tools** ([#92](https://github.com/xinlifoobar/nerva/issues/92)) | `inference-server` | `tools`, `tool_choice` (`auto`, `none`, `disable_parallel_tool_use`), `tool_use` and `tool_result` blocks, `stop_reason: "tool_use"`, streamed `tool_use` blocks; accept and ignore `cache_control` and `metadata`; update inference-server.md | Messages API tests pass; a Messages API agent harness pointed at `nerva-server` with Qwen3-4B completes a turn that calls a tool |
 | **T5: agent loop** (done) | `harness-core` | `Tool`, `ToolContext`, `ToolOutput`; `ServerProvider` sends tools and reads calls; `Session::send` runs the loop with events, approval (one-time and per session), cancellation, step limit and result truncation | Scripted-server loop tests pass |
 | **T6: first tools and CLI** (done) | `harness-plugin`, `cli` | `read_file`, `run_command`, `official_tools()`; event rendering, approval prompt, Ctrl-C cancels a turn, `--workdir` | The ignored end-to-end test passes; a REPL session can answer a question by reading a file |
-| **Later** | | Tool use in Chat Completions (with S3); forced `tool_choice` and constrained decoding; streamed arguments; thinking; parallel calls; OS-level isolation; plugin API; saved sessions; context management | Scheduled when there is a need |
+| **Later** | | Tool use in Chat Completions (with S3, [#91](https://github.com/xinlifoobar/nerva/issues/91)); forced `tool_choice` and constrained decoding; streamed arguments; thinking; parallel calls; OS-level isolation ([#98](https://github.com/xinlifoobar/nerva/issues/98)); plugin API ([#93](https://github.com/xinlifoobar/nerva/issues/93)); saved sessions ([#95](https://github.com/xinlifoobar/nerva/issues/95)); context management ([#96](https://github.com/xinlifoobar/nerva/issues/96)) | Scheduled when there is a need |
 
 ## Open questions
 

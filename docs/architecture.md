@@ -114,13 +114,14 @@ Rules:
    is created ahead of time.
 
 These edges are the intended direction. They get added to the `Cargo.toml` files
-only when code actually needs them; `harness-core -> inference-server` and
-`inference-server -> inference` are wired up today.
+only when code actually needs them. Every edge above is wired up today.
 
 ## Current state
 
-`inference` loads Qwen3 dense and LFM3 models from GGUF and generates text with
-them on the CPU (see [inference.md](inference.md#milestones)). `inference-server`
+`inference` loads Qwen3 dense, Qwen3 MoE and LFM3 models from GGUF and generates
+text with them on the CPU; the first CUDA kernels — LM head, QK norm and RoPE,
+decode attention — are in behind the optional `cuda` feature
+(see [inference.md](inference.md#milestones)). `inference-server`
 serves it over the Messages API and the IR endpoint, whole or streamed as
 server-sent events (milestones S1, S1.5 and S2 in
 [inference-server.md](inference-server.md#milestones)).
@@ -139,5 +140,7 @@ tree (process groups on Unix, Job Objects on Windows); tools reach it through th
 `Toolbox` sandbox, which `harness-core` re-exports.
 `harness-plugin` has the first official tools, `read_file` and `run_command`
 (`official_tools()`); the plugin API itself is not built yet. Tool use across all crates is
-designed in [tool-use.md](tool-use.md). See the
-[README roadmap](../README.md#roadmap) for the planned order of work.
+designed in [tool-use.md](tool-use.md), and the IR endpoint serves it; the Messages API
+side is still design. See the [README roadmap](../README.md#roadmap) for the planned order
+of work, and the repository's open
+[issues](https://github.com/xinlifoobar/nerva/issues) for what is left of each milestone.
