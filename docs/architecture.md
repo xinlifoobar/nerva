@@ -53,7 +53,7 @@ architecture.
 ### `inference-server`
 
 An HTTP server (binary `nerva-server`) that exposes `inference` through the
-Messages API, later the Chat Completions API, and an IR endpoint
+Messages API, the Chat Completions API, and an IR endpoint
 (`POST /nerva/v1/generate`) whose JSON is the internal representation itself.
 All of them are translated to one IR and share one generation path. The IR's
 JSON wire types (`inference_server::ir`) live here, so the server and

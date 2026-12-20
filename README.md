@@ -36,7 +36,7 @@ sandbox, and the whole stack lives in one Rust workspace.
 | `harness-core` | `crates/harness-core` | lib | Agent runtime: providers (models via `inference-server`), events, ReAct loop, planning, session store, tool runtime, context management |
 | `harness-plugin` | `crates/harness-plugin` | lib | Official plugins: plugin API, tool registration and discovery, plugin lifecycle |
 | `inference` | `crates/inference` | lib | Local LLM inference engine: model loading, tokenizer, chat template, attention, KV cache, dense/MoE execution, sampling, scheduling |
-| `inference-server` | `crates/inference-server` | lib + bin (`nerva-server`) | HTTP server for `inference`: Messages API (Chat Completions later) and the IR endpoint `harness-core` uses, over one shared IR |
+| `inference-server` | `crates/inference-server` | lib + bin (`nerva-server`) | HTTP server for `inference`: Messages API, Chat Completions API and the IR endpoint `harness-core` uses, over one shared IR |
 | `cli` | `crates/cli` | bin (`nerva`) | CLI/TUI client: interactive REPL, streaming output, session management, tool-call and plan visualization |
 | `agent-sandbox` | `crates/agent-sandbox` | lib | Tool and code execution runtime: command execution, process lifecycle, filesystem isolation, timeouts, resource limits |
 
@@ -103,8 +103,9 @@ Generate text from a Qwen3 GGUF model, given the model's `tokenizer.json`
 cargo run --release -p inference --bin generate -- model.gguf tokenizer.json "The capital of France is"
 ```
 
-Serve a model over the Messages API (`POST /v1/messages`) and the IR endpoint
-(`POST /nerva/v1/generate`), text only, whole or streamed (`"stream": true`,
+Serve a model over the Messages API (`POST /v1/messages`), the Chat Completions
+API (`POST /v1/chat/completions`) and the IR endpoint
+(`POST /nerva/v1/generate`), whole or streamed (`"stream": true`,
 server-sent events), and call it. The model's `tokenizer.json` is read from next to the
 GGUF file and the chat template from its metadata; `--tokenizer` and
 `--chat-template` point elsewhere, and `--help` lists all options:
@@ -119,6 +120,10 @@ curl -s localhost:8080/v1/messages -H 'content-type: application/json' -d '{"mod
 
 ```bash
 curl -sN localhost:8080/v1/messages -H 'content-type: application/json' -d '{"model": "Qwen3-0.6B", "max_tokens": 128, "stream": true, "messages": [{"role": "user", "content": "Name three primes."}]}'
+```
+
+```bash
+curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' -d '{"model": "Qwen3-0.6B", "messages": [{"role": "user", "content": "Name three primes."}]}'
 ```
 
 ```bash
@@ -161,7 +166,7 @@ real-model tests; see [CONTRIBUTING.md](CONTRIBUTING.md#python-scripts).
 4. **CLI/TUI** (in progress): a plain line REPL for multi-turn chat with streamed replies, tool calls and approval is done. The TUI with tool-call and plan views is [#97](https://github.com/xinlifoobar/nerva/issues/97).
 5. **Inference, dense models** (done): GGUF loading, a CPU forward pass that matches `transformers`, quantised kernels, the tokenizer, sampling and generation. More architectures and quantisation formats are [#99](https://github.com/xinlifoobar/nerva/issues/99).
 6. **Inference, MoE and the GPU** (in progress): Qwen3-30B-A3B runs its router and experts on the CPU, and the first CUDA kernels are in ([#88](https://github.com/xinlifoobar/nerva/issues/88)). The hot-expert cache is [#89](https://github.com/xinlifoobar/nerva/issues/89) and the SSD tier [#90](https://github.com/xinlifoobar/nerva/issues/90).
-7. **Inference server** (in progress): the Messages API and the IR endpoint, whole or streamed, are done, and the IR endpoint serves tool calls. Chat Completions is [#91](https://github.com/xinlifoobar/nerva/issues/91) and tool use in the Messages API [#92](https://github.com/xinlifoobar/nerva/issues/92). See [docs/inference-server.md](docs/inference-server.md).
+7. **Inference server** (in progress): the Messages API, the Chat Completions API and the IR endpoint, whole or streamed, are done, and Chat Completions and the IR endpoint serve tool calls. Tool use in the Messages API is [#92](https://github.com/xinlifoobar/nerva/issues/92). See [docs/inference-server.md](docs/inference-server.md).
 
 The order may change as the project develops. Each step lands in small, reviewable PRs,
 and the open [issues](https://github.com/xinlifoobar/nerva/issues) track what is left of each.
