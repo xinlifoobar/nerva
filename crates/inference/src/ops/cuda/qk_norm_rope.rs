@@ -146,7 +146,32 @@ impl QkNormRope {
         let io = &mut *io;
 
         self.stream.memcpy_htod(heads, &mut io.heads).map_err(err)?;
+        self.run_dev(&mut io.heads, pos)?;
 
+        self.stream.memcpy_dtoh(&io.heads, heads).map_err(err)?;
+        // The copy is queued on the stream, so `heads` is only filled once the
+        // stream has drained.
+        self.stream.synchronize().map_err(err)?;
+        Ok(())
+    }
+
+    /// [`run`](Self::run) over a buffer that is already on the device: no
+    /// copies, and **no synchronise**.
+    ///
+    /// This is the entry point a resident step uses. The launch is queued on
+    /// the stream and the caller synchronises once, at the end of the token.
+    ///
+    /// `heads` is rewritten in place and must be exactly
+    /// `n_heads * head_dim` long.
+    pub fn run_dev(&self, heads: &mut CudaSlice<f32>, pos: usize) -> Result<()> {
+        if heads.len() != self.n_heads * self.head_dim {
+            return Err(Error::Cuda(format!(
+                "the projection is {} heads of {}, called with {} floats",
+                self.n_heads,
+                self.head_dim,
+                heads.len()
+            )));
+        }
         let head_dim = i32::try_from(self.head_dim)
             .map_err(|_| Error::Cuda(format!("a head_dim of {} is too large", self.head_dim)))?;
         let pos = i32::try_from(pos)
@@ -163,7 +188,7 @@ impl QkNormRope {
         };
         let mut launch = self.stream.launch_builder(&self.kernel);
         launch
-            .arg(&mut io.heads)
+            .arg(heads)
             .arg(&self.norm)
             .arg(&head_dim)
             .arg(&self.eps)
@@ -173,19 +198,14 @@ impl QkNormRope {
         // and with these types: `heads` the `[n_heads, head_dim]` floats it
         // reads and rewrites, `norm` the `head_dim` floats it reads at `i` and
         // `i + head_dim/2`, then the scalars `head_dim`, `eps`, `pos` and
-        // `theta`. `io.heads` was allocated at `n_heads * head_dim` and the
-        // grid is `n_heads` blocks, so the indexing stays inside it, and
-        // `block_threads` gives a power of two no larger than the size the
-        // kernel's reduction buffer is declared at.
+        // `theta`. `heads` was checked to be `n_heads * head_dim` long just
+        // above and the grid is `n_heads` blocks, so the indexing stays inside
+        // it, and `block_threads` gives a power of two no larger than the size
+        // the kernel's reduction buffer is declared at.
         #[allow(unsafe_code)]
         unsafe {
             launch.launch(cfg).map_err(err)?;
         }
-
-        self.stream.memcpy_dtoh(&io.heads, heads).map_err(err)?;
-        // The copy is queued on the stream, so `heads` is only filled once the
-        // stream has drained.
-        self.stream.synchronize().map_err(err)?;
         Ok(())
     }
 }
