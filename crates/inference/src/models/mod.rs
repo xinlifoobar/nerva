@@ -85,7 +85,30 @@ pub trait Model: Send + Sync {
     /// see [`ops::placement::Placement::place`](crate::ops::placement::Placement::place).
     /// Called by [`load_on`] while the model is still owned, before it is
     /// shared as `Arc<dyn Model>`.
-    fn place(&mut self, device: &Device) -> Result<()>;
+    ///
+    /// `max_positions` is the context length the session will use. A backend
+    /// that keeps the KV cache in device memory has to allocate it here, and
+    /// it costs 288 KiB a position for Qwen3-4B, so the model's trained
+    /// maximum is not a usable default: at 40960 positions that is 11 GiB for
+    /// a session that may only need a few hundred.
+    ///
+    /// Takes the device **by value**: the model keeps it, because
+    /// [`new_scratch`](Model::new_scratch) allocates a forward pass's buffers
+    /// wherever the model's operators ended up, and a caller that wanted to
+    /// describe the device does so before loading onto it.
+    fn place(&mut self, device: Device, max_positions: usize) -> Result<()>;
+
+    /// Whether every operation of a step runs on the device this model was
+    /// placed on.
+    ///
+    /// `false` by default, and by default truthfully: an architecture that
+    /// only places its LM head runs the other 542 operations of a token on the
+    /// host. The distinction is worth reporting rather than inferring, both to
+    /// a user who asked for `--device cuda` and to a test that would otherwise
+    /// pass by comparing the host path against itself.
+    fn fully_on_device(&self) -> bool {
+        false
+    }
 
     /// Architecture name, vocabulary size, context length and EOS token.
     fn info(&self) -> &ModelInfo;
@@ -99,8 +122,12 @@ pub trait Model: Send + Sync {
     }
 
     /// Buffers for one [`forward`](Model::forward) over at most
-    /// `max_positions` positions.
-    fn new_scratch(&self, max_positions: usize) -> Scratch;
+    /// `max_positions` positions, on the device this model was placed on.
+    ///
+    /// Fallible because a device allocation is: a session that asks for more
+    /// context than the GPU has memory for is told here rather than part-way
+    /// through a token.
+    fn new_scratch(&self, max_positions: usize) -> Result<Scratch>;
 
     /// Runs the token at `cache.len()`, writes its `vocab_size` logits, and
     /// advances the cache by one.
@@ -142,7 +169,7 @@ pub trait Model: Send + Sync {
         cache.reserve(tokens.len())?;
 
         let mut logits = vec![0.0; tokens.len() * vocab_size];
-        let mut s = self.new_scratch(cache.len() + tokens.len());
+        let mut s = self.new_scratch(cache.len() + tokens.len())?;
         // Tokens are processed one at a time. For a causal model this gives the
         // same result as processing them together; batching prefill is a speed
         // optimisation for later.

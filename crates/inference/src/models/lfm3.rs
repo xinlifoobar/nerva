@@ -4,7 +4,7 @@
 
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::{Error, Result};
-use crate::layers::{self, Ffn, Head, add, matvec, matvecs};
+use crate::layers::{self, Embedding, Ffn, Norm, Projection, add, matvec, matvecs};
 use crate::load::{self, Matrix};
 use crate::models::meta::{Meta, check_grouping, size};
 use crate::models::{Model, ModelInfo, Scratch};
@@ -155,13 +155,15 @@ pub struct Lfm3 {
     config: Lfm3Config,
     info: ModelInfo,
     cache_specs: Vec<LayerCacheSpec>,
-    embd: Matrix,
+    /// Where this model's operators run; only the head ever moves.
+    device: Device,
+    embd: Embedding,
     /// Divides each RoPE angle of full-attention layers, `[head_dim / 2]`.
     /// GGUF writes partial RoPE this way: a huge factor means no rotation.
     rope_freqs: Vec<f32>,
     layers: Vec<Layer>,
-    output_norm: Vec<f32>,
-    output: Head,
+    output_norm: Norm,
+    output: Projection,
 }
 
 impl Lfm3 {
@@ -180,16 +182,19 @@ impl Lfm3 {
         pos: usize,
         cache: &mut Cache,
         s: &mut Scratch,
-    ) {
+    ) -> Result<()> {
         let c = &self.config;
         let hd = c.head_dim;
         let eps = c.rms_norm_eps;
+        // Host slices throughout: this architecture's mixers have no device
+        // kernel, so its buffers are allocated on the host and the accessors
+        // only spell that out.
         matvecs(
-            &s.xn,
+            s.xn.host()?,
             [
-                (&a.q, &mut s.attn.q),
-                (&a.k, &mut s.attn.k),
-                (&a.v, &mut s.attn.v),
+                (&a.q, s.attn.q.host_mut()?),
+                (&a.k, s.attn.k.host_mut()?),
+                (&a.v, s.attn.v.host_mut()?),
                 (&a.gate, &mut s.attn.head_gate),
             ],
         );
@@ -203,18 +208,35 @@ impl Lfm3 {
             ),
             _ => (c.rope_theta, Some(&self.rope_freqs[..]), 0),
         };
-        layers::qk_norm_rope(&mut s.attn.q, hd, &a.q_norm, eps, pos, theta, factors);
-        layers::qk_norm_rope(&mut s.attn.k, hd, &a.k_norm, eps, pos, theta, factors);
-        layers::attend(cache, l, pos, start, c.n_kv_heads, hd, &mut s.attn);
-        layers::gate_heads(&mut s.attn.heads, &s.attn.head_gate);
-        matvec(&a.o, &s.attn.heads, &mut s.out);
+        layers::qk_norm_rope(
+            s.attn.q.host_mut()?,
+            hd,
+            &a.q_norm,
+            eps,
+            pos,
+            theta,
+            factors,
+        );
+        layers::qk_norm_rope(
+            s.attn.k.host_mut()?,
+            hd,
+            &a.k_norm,
+            eps,
+            pos,
+            theta,
+            factors,
+        );
+        layers::attend(cache, l, pos, start, c.n_kv_heads, hd, &mut s.attn)?;
+        layers::gate_heads(s.attn.heads.host_mut()?, &s.attn.head_gate);
+        matvec(&a.o, s.attn.heads.host()?, s.out.host_mut()?);
+        Ok(())
     }
 }
 
 /// The short convolution block of layer `l`, from `s.xn` into
 /// `s.out`: `out_proj(C ⊙ conv(B ⊙ x))`.
-fn short_conv(l: usize, conv: &ShortConv, cache: &mut Cache, s: &mut Scratch) {
-    matvec(&conv.in_proj, &s.xn, &mut s.conv.bcx);
+fn short_conv(l: usize, conv: &ShortConv, cache: &mut Cache, s: &mut Scratch) -> Result<()> {
+    matvec(&conv.in_proj, s.xn.host()?, &mut s.conv.bcx);
     let (b, rest) = s.conv.bcx.split_at_mut(s.xn.len());
     let (c, x) = rest.split_at(b.len());
     for (b, x) in b.iter_mut().zip(x) {
@@ -224,12 +246,17 @@ fn short_conv(l: usize, conv: &ShortConv, cache: &mut Cache, s: &mut Scratch) {
     for (y, c) in s.conv.out.iter_mut().zip(c) {
         *y *= c;
     }
-    matvec(&conv.out_proj, &s.conv.out, &mut s.out);
+    matvec(&conv.out_proj, &s.conv.out, s.out.host_mut()?);
+    Ok(())
 }
 
 impl Model for Lfm3 {
-    fn place(&mut self, device: &Device) -> Result<()> {
-        self.output.place(device)
+    /// Only the head is placed; see [`Qwen3Moe::place`](super::qwen3moe) for
+    /// why an architecture whose mixers have no kernel still places that one.
+    fn place(&mut self, device: Device, _max_positions: usize) -> Result<()> {
+        self.output.place(&device)?;
+        self.device = device;
+        Ok(())
     }
 
     fn from_source(src: &impl ModelSource) -> Result<Self> {
@@ -276,7 +303,7 @@ impl Model for Lfm3 {
             .collect::<Result<Vec<_>>>()?;
 
         let (embd, output) = load::lm_head(src, c.vocab_size, h)?;
-        let output_norm = load::vector(src, "output_norm.weight", h)?;
+        let output_norm = Norm::new(load::vector(src, "output_norm.weight", h)?, c.rms_norm_eps);
         let rope_freqs = load::vector(src, "rope_freqs.weight", c.head_dim / 2)?;
 
         let info = ModelInfo {
@@ -308,11 +335,12 @@ impl Model for Lfm3 {
             config,
             info,
             cache_specs,
-            embd,
+            device: Device::Cpu,
+            embd: Embedding::new(embd),
             rope_freqs,
             layers,
             output_norm,
-            output: Head::new(output),
+            output: Projection::one(output),
         })
     }
 
@@ -324,19 +352,21 @@ impl Model for Lfm3 {
         &self.cache_specs
     }
 
-    fn new_scratch(&self, max_positions: usize) -> Scratch {
+    fn new_scratch(&self, max_positions: usize) -> Result<Scratch> {
         let c = &self.config;
-        Scratch::new(
+        Ok(Scratch::new(
+            &Device::Cpu,
             c.hidden_size,
             c.n_heads,
             c.n_kv_heads,
             c.head_dim,
             c.intermediate_size,
+            c.vocab_size,
             max_positions,
-        )
+        )?
         // LFM3 gates each attention head and has short-convolution layers.
         .with_head_gate(c.n_heads)
-        .with_short_conv(c.hidden_size)
+        .with_short_conv(c.hidden_size))
     }
 
     fn step(
@@ -349,27 +379,28 @@ impl Model for Lfm3 {
         let c = &self.config;
         let pos = cache.len();
         let eps = c.rms_norm_eps;
-        layers::embed(&self.embd, token, &mut s.x);
+        self.embd.run(token, &mut s.x)?;
 
         for (l, layer) in self.layers.iter().enumerate() {
             // Mixer block, with norms before and after.
-            cpu::rms_norm(&s.x, &layer.attn_norm, eps, &mut s.xn);
+            cpu::rms_norm(s.x.host()?, &layer.attn_norm, eps, s.xn.host_mut()?);
             match &layer.mixer {
-                Mixer::Attention(a) => self.attention(l, layer.kind, a, pos, cache, s),
-                Mixer::ShortConv(conv) => short_conv(l, conv, cache, s),
+                Mixer::Attention(a) => self.attention(l, layer.kind, a, pos, cache, s)?,
+                Mixer::ShortConv(conv) => short_conv(l, conv, cache, s)?,
             }
-            cpu::rms_norm_inplace(&mut s.out, &layer.post_attention_norm, eps);
-            add(&mut s.x, &s.out);
+            cpu::rms_norm_inplace(s.out.host_mut()?, &layer.post_attention_norm, eps);
+            add(s.x.host_mut()?, s.out.host()?);
 
             // Feed-forward block (SwiGLU), with norms before and after.
-            cpu::rms_norm(&s.x, &layer.ffn_norm, eps, &mut s.xn);
-            layer.ffn.forward(&s.xn, &mut s.ffn, &mut s.out);
-            cpu::rms_norm_inplace(&mut s.out, &layer.post_ffw_norm, eps);
-            add(&mut s.x, &s.out);
+            cpu::rms_norm(s.x.host()?, &layer.ffn_norm, eps, s.xn.host_mut()?);
+            layer.ffn.forward(&s.xn, &mut s.ffn, &mut s.out)?;
+            cpu::rms_norm_inplace(s.out.host_mut()?, &layer.post_ffw_norm, eps);
+            add(s.x.host_mut()?, s.out.host()?);
         }
 
-        cpu::rms_norm(&s.x, &self.output_norm, eps, &mut s.xn);
-        self.output.matvec(&s.xn, logits)?;
+        self.output_norm.run(&s.x, &mut s.xn)?;
+        self.output.run(&s.xn, &mut [&mut s.logits])?;
+        s.logits.to_host(logits)?;
         cache.advance(1);
         Ok(())
     }

@@ -7,12 +7,11 @@ use std::sync::Arc;
 
 use crate::cache::{Cache, LayerCacheSpec};
 use crate::error::Result;
-use crate::layers::{self, Attn, AttnConfig, Head, add};
-use crate::load::{self, Matrix};
+use crate::layers::{Attn, AttnConfig, Embedding, Norm, Pointwise, Projection};
+use crate::load;
 use crate::models::meta::{Meta, check_grouping};
 use crate::models::{Model, ModelInfo, Scratch};
 use crate::moe::MoeFfn;
-use crate::ops::cpu;
 use crate::ops::placement::Device;
 use crate::trace::RouteTrace;
 use crate::weights::ModelSource;
@@ -74,10 +73,12 @@ impl Qwen3MoeConfig {
 
 #[derive(Debug)]
 struct Layer {
-    attn_norm: Vec<f32>,
+    attn_norm: Norm,
     attn: Attn,
-    ffn_norm: Vec<f32>,
+    ffn_norm: Norm,
     ffn: MoeFfn,
+    /// The layer's two residual adds, as in the dense model.
+    residual: Pointwise,
 }
 
 /// A loaded Qwen3 MoE model. As with the dense model, weight matrices stay
@@ -86,10 +87,12 @@ pub struct Qwen3Moe {
     config: Qwen3MoeConfig,
     info: ModelInfo,
     cache_specs: Vec<LayerCacheSpec>,
-    embd: Matrix,
+    /// Where this model's operators run; only the head ever moves.
+    device: Device,
+    embd: Embedding,
     layers: Vec<Layer>,
-    output_norm: Vec<f32>,
-    output: Head,
+    output_norm: Norm,
+    output: Projection,
     /// Where to record what each layer routed, if anybody asked.
     trace: Option<Arc<RouteTrace>>,
 }
@@ -112,8 +115,18 @@ impl Qwen3Moe {
 }
 
 impl Model for Qwen3Moe {
-    fn place(&mut self, device: &Device) -> Result<()> {
-        self.output.place(device)
+    /// Only the head is placed.
+    ///
+    /// The experts have no device kernel, so the step runs on the host and its
+    /// buffers stay there; the head is still worth placing, and a placed
+    /// projection given host buffers uploads per call. Placing the attention
+    /// as well would not help — its output would have to come back for the
+    /// router — and it is what [`fully_on_device`](Model::fully_on_device)
+    /// reporting `false` means here.
+    fn place(&mut self, device: Device, _max_positions: usize) -> Result<()> {
+        self.output.place(&device)?;
+        self.device = device;
+        Ok(())
     }
 
     fn from_source(src: &impl ModelSource) -> Result<Self> {
@@ -132,16 +145,23 @@ impl Model for Qwen3Moe {
         let layers = (0..c.n_layers)
             .map(|i| {
                 Ok(Layer {
-                    attn_norm: load::vector(src, &load::blk(i, "attn_norm"), h)?,
+                    attn_norm: Norm::new(
+                        load::vector(src, &load::blk(i, "attn_norm"), h)?,
+                        c.rms_norm_eps,
+                    ),
                     attn: Attn::load(src, i, attn)?,
-                    ffn_norm: load::vector(src, &load::blk(i, "ffn_norm"), h)?,
+                    ffn_norm: Norm::new(
+                        load::vector(src, &load::blk(i, "ffn_norm"), h)?,
+                        c.rms_norm_eps,
+                    ),
                     ffn: MoeFfn::load(src, i, h, c.n_experts, c.n_experts_used, c.expert_ff_size)?,
+                    residual: Pointwise::add(h),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
 
         let (embd, output) = load::lm_head(src, c.vocab_size, h)?;
-        let output_norm = load::vector(src, "output_norm.weight", h)?;
+        let output_norm = Norm::new(load::vector(src, "output_norm.weight", h)?, c.rms_norm_eps);
 
         let info = ModelInfo {
             architecture: "qwen3moe".into(),
@@ -158,10 +178,11 @@ impl Model for Qwen3Moe {
             config,
             info,
             cache_specs,
-            embd,
+            device: Device::Cpu,
+            embd: Embedding::new(embd),
             layers,
             output_norm,
-            output: Head::new(output),
+            output: Projection::one(output),
             trace: None,
         })
     }
@@ -176,17 +197,20 @@ impl Model for Qwen3Moe {
 
     /// Needs the MoE buffers on top of the shared ones. It has no dense
     /// feed-forward, so the intermediate width it asks for is zero.
-    fn new_scratch(&self, max_positions: usize) -> Scratch {
+    fn new_scratch(&self, max_positions: usize) -> Result<Scratch> {
         let c = &self.config;
         Scratch::new(
+            &Device::Cpu,
             c.hidden_size,
             c.n_heads,
             c.n_kv_heads,
             c.head_dim,
             0,
+            c.vocab_size,
             max_positions,
-        )
+        )?
         .with_moe(
+            &Device::Cpu,
             c.hidden_size,
             c.n_experts,
             c.n_experts_used,
@@ -201,34 +225,35 @@ impl Model for Qwen3Moe {
         s: &mut Scratch,
         logits: &mut [f32],
     ) -> Result<()> {
-        let c = &self.config;
         let pos = cache.len();
-        let eps = c.rms_norm_eps;
 
-        layers::embed(&self.embd, token, &mut s.x);
+        self.embd.run(token, &mut s.x)?;
 
         for (l, layer) in self.layers.iter().enumerate() {
             // Attention block.
-            cpu::rms_norm(&s.x, &layer.attn_norm, eps, &mut s.xn);
+            layer.attn_norm.run(&s.x, &mut s.xn)?;
             layer
                 .attn
-                .forward(l, pos, cache, &s.xn, &mut s.attn, &mut s.out);
-            add(&mut s.x, &s.out);
+                .forward(l, pos, cache, &s.xn, &mut s.attn, &mut s.out)?;
+            layer.residual.run(&mut s.x, &s.out)?;
 
             // Feed-forward block: router and experts.
-            cpu::rms_norm(&s.x, &layer.ffn_norm, eps, &mut s.xn);
-            layer.ffn.forward(&s.xn, &mut s.ffn, &mut s.moe, &mut s.out);
+            layer.ffn_norm.run(&s.x, &mut s.xn)?;
+            layer
+                .ffn
+                .forward(&s.xn, &mut s.ffn, &mut s.moe, &mut s.out)?;
             if let Some(trace) = &self.trace {
                 // The buffers still hold this layer's choice, so recording
                 // costs a read rather than a second pass through the router.
                 let (experts, weights) = s.moe.routed();
                 trace.record(l, pos, experts, weights);
             }
-            add(&mut s.x, &s.out);
+            layer.residual.run(&mut s.x, &s.out)?;
         }
 
-        cpu::rms_norm(&s.x, &self.output_norm, eps, &mut s.xn);
-        self.output.matvec(&s.xn, logits)?;
+        self.output_norm.run(&s.x, &mut s.xn)?;
+        self.output.run(&s.xn, &mut [&mut s.logits])?;
+        s.logits.to_host(logits)?;
         cache.advance(1);
         Ok(())
     }

@@ -29,11 +29,12 @@ options:
   --route-trace F   write every token's routing to F, as JSON Lines
 
 --device cuda needs the binary to be built with the `cuda` feature. It reports
-which GPU it got, then runs the LM head there; every other block still runs on
-the CPU. The model's output.weight must be Q4_0, which is the only type the
-kernel reads. Logits differ from a CPU run in the last few digits, because the
-kernel sums a row in a different order. It cannot be combined with the routing
-options.
+which GPU it got and which path it took: for a Qwen3 dense model whose every
+matrix is Q4_0 it runs the whole step on the device, and otherwise just the LM
+head, which needs output.weight to be Q4_0. Logits differ from a CPU run in the
+last few digits, because the kernels sum a row in a different order. --ctx sizes
+the KV cache the device keeps, so asking for more context costs VRAM whether or
+not the prompt uses it. It cannot be combined with the routing options.
 
 Generation also stops at the model's EOS token, <|im_end|> or <|endoftext|>.
 The two routing options need a Mixture-of-Experts model; they report the
@@ -137,7 +138,21 @@ fn load_model_cuda(a: &Args) -> Result<Loaded, Box<dyn Error>> {
         // the concrete architecture, and the registry does one at a time.
         return Err("--device cuda cannot be combined with the routing options".into());
     }
-    Ok((inference::load_on_file(&a.model, &device)?, None))
+    // `--ctx` sizes the KV cache the device keeps, so the two agree by
+    // construction: the engine below is built with the same number.
+    let model = inference::load_on_file(&a.model, device, a.ctx)?;
+    // Which path actually runs is worth saying: "--device cuda" places the LM
+    // head for every architecture, but only a resident one runs the layers
+    // there too, and the difference is two orders of magnitude.
+    eprintln!(
+        "{}",
+        if model.fully_on_device() {
+            "every operation of a step runs on the device"
+        } else {
+            "the LM head runs on the device; the layers run on the host"
+        }
+    );
+    Ok((model, None))
 }
 
 /// Without the feature there is no CUDA code in this binary at all, so the
