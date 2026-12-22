@@ -46,10 +46,6 @@ Goals for the first version:
 
 Non-goals for the first version:
 
-- Tool use in Chat Completions. That endpoint does not exist yet (S3 in
-  [inference-server.md](inference-server.md#milestones)); when it is built,
-  its tool fields map onto the same IR (see
-  [Chat Completions](#chat-completions-later)).
 - Forcing a call (`tool_choice` `any` or `tool`) and grammar-constrained
   decoding. The model decides when to call a tool, and malformed calls are
   handled after the fact (see [Parsing tool calls](#parsing-tool-calls)).
@@ -456,13 +452,31 @@ data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":
 The real API may split `partial_json` into many pieces; clients join them, so
 one piece is valid.
 
-### Chat Completions (later)
+### Chat Completions
 
-When S3 adds `POST /v1/chat/completions`, its tool fields map onto the same
-IR: `tools[].function` to `ToolSpec`, assistant `tool_calls` (arguments as a
-JSON string) to `ToolCall`, `role: "tool"` messages to `Role::Tool`, and
-`finish_reason: "tool_calls"` from `StopReason::ToolUse`. Streamed calls use
-`delta.tool_calls`. Nothing in the IR or the generation path changes for it.
+`POST /v1/chat/completions` (S3) maps its tool fields onto the same IR.
+Nothing in the IR or the generation path changed for it.
+
+| Chat Completions API | IR |
+|---|---|
+| `tools[]`: `{type: "function", function: {name, description?, parameters?, strict?}}` | `ToolSpec`; a missing description is empty, missing `parameters` is `{"type":"object","properties":{}}`, `strict: true` is a 400 |
+| `tool_choice` omitted or `"auto"` | Tools as given |
+| `tool_choice: "none"` | No tools sent to the template |
+| `tool_choice` `"required"` or a named function | 400: forcing a call needs constrained decoding (non-goal) |
+| `parallel_tool_calls: false` | Only the first parsed call is returned |
+| Assistant `tool_calls[]`: `{id, type: "function", function: {name, arguments}}`, `arguments` a JSON string | `ToolCall`, `arguments` as the client's text, which must parse as an object |
+| `role: "tool"` with `tool_call_id`, content a string or `text` parts | `Role::Tool` |
+| `finish_reason: "tool_calls"` | `StopReason::ToolUse` |
+
+The response's `message.content` is `null` when the reply only calls tools.
+Streamed, each call is one chunk, sent whole once generation ends, with its
+position in the reply:
+
+```text
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1766188800,"model":"Qwen3-4B","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_7","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"wc -l README.md\"}"}}]},"logprobs":null,"finish_reason":null}]}
+```
+
+Clients join `arguments` pieces per `index`, so one piece is valid.
 
 ## agent-sandbox
 
@@ -825,7 +839,7 @@ each other and can go in parallel, and so do T4 and T5 once T3 is in.
 | **T4: Messages API tools** ([#92](https://github.com/xinlifoobar/nerva/issues/92)) | `inference-server` | `tools`, `tool_choice` (`auto`, `none`, `disable_parallel_tool_use`), `tool_use` and `tool_result` blocks, `stop_reason: "tool_use"`, streamed `tool_use` blocks; accept and ignore `cache_control` and `metadata`; update inference-server.md | Messages API tests pass; a Messages API agent harness pointed at `nerva-server` with Qwen3-4B completes a turn that calls a tool |
 | **T5: agent loop** (done) | `harness-core` | `Tool`, `ToolContext`, `ToolOutput`; `ServerProvider` sends tools and reads calls; `Session::send` runs the loop with events, approval (one-time and per session), cancellation, step limit and result truncation | Scripted-server loop tests pass |
 | **T6: first tools and CLI** (done) | `harness-plugin`, `cli` | `read_file`, `run_command`, `official_tools()`; event rendering, approval prompt, Ctrl-C cancels a turn, `--workdir` | The ignored end-to-end test passes; a REPL session can answer a question by reading a file |
-| **Later** | | Tool use in Chat Completions (with S3, [#91](https://github.com/xinlifoobar/nerva/issues/91)); forced `tool_choice` and constrained decoding; streamed arguments; thinking; parallel calls; OS-level isolation ([#98](https://github.com/xinlifoobar/nerva/issues/98)); plugin API ([#93](https://github.com/xinlifoobar/nerva/issues/93)); saved sessions ([#95](https://github.com/xinlifoobar/nerva/issues/95)); context management ([#96](https://github.com/xinlifoobar/nerva/issues/96)) | Scheduled when there is a need |
+| **Later** | | Forced `tool_choice` and constrained decoding; streamed arguments; thinking; parallel calls; OS-level isolation ([#98](https://github.com/xinlifoobar/nerva/issues/98)); plugin API ([#93](https://github.com/xinlifoobar/nerva/issues/93)); saved sessions ([#95](https://github.com/xinlifoobar/nerva/issues/95)); context management ([#96](https://github.com/xinlifoobar/nerva/issues/96)) | Scheduled when there is a need |
 
 ## Open questions
 

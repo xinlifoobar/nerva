@@ -1,13 +1,13 @@
 # Inference server design
 
-> **Status:** S0, S1, S1.5 and S2 are implemented: the `inference` crate
-> generates text, and `inference-server` serves `POST /v1/messages` and the
-> IR endpoint `POST /nerva/v1/generate`, whole or streamed as server-sent
-> events. `harness-core` calls models through the IR endpoint and streams
-> replies to the `nerva` CLI. The IR endpoint also takes tools and returns the
-> calls a model makes (T3 in [tool-use.md](tool-use.md#milestones)); the Messages
-> API side of that is still design. Chat Completions (S3) is next. See
-> [Milestones](#milestones).
+> **Status:** S0 to S3 are implemented: the `inference` crate generates
+> text, and `inference-server` serves `POST /v1/messages`,
+> `POST /v1/chat/completions` and the IR endpoint `POST /nerva/v1/generate`,
+> whole or streamed as server-sent events. `harness-core` calls models through
+> the IR endpoint and streams replies to the `nerva` CLI. The IR endpoint and
+> Chat Completions also take tools and return the calls a model makes (T3 in
+> [tool-use.md](tool-use.md#milestones)); the Messages API side of that is
+> still design. See [Milestones](#milestones).
 
 This document describes `inference-server`: an HTTP service that exposes the
 local [`inference`](inference.md) engine through two widely used LLM APIs, the
@@ -197,15 +197,16 @@ its own API's tighter range before building the IR.
 
 | Messages API | IR | Chat Completions API |
 |---|---|---|
-| `system` (top-level string or text blocks) | `Message { role: System }`, first | `messages[]` with `role: "system"` (or `"developer"`) |
+| `system` (top-level string or text blocks) | `Message { role: System }`, first | `messages[]` with `role: "system"` (or `"developer"`), first |
 | `messages[]` `role: user/assistant` | `Message { role: User/Assistant }` | `messages[]` `role: user/assistant` |
-| `content`: string or `[{type:"text"}]` | `content: String` (blocks joined) | `content`: string or `[{type:"text"}]` |
+| — | `Message { role: Tool }` | `messages[]` `role: "tool"` with `tool_call_id` |
+| `content`: string or `[{type:"text"}]` | `content: String` (blocks joined) | `content`: string or `[{type:"text"}]`; `null` for an assistant message with `tool_calls` |
 | `max_tokens` (required) | `max_tokens` | `max_completion_tokens` / `max_tokens` (optional; default up to context limit) |
 | `temperature` ∈ [0, 1] | `sampling.temperature` | `temperature` ∈ [0, 2] |
 | `top_p` | `sampling.top_p` | `top_p` |
 | `stop_sequences` | `stop` | `stop` (string or array) |
 | `stream` | S2: `StreamEvent` | `stream` |
-| `stop_reason`: `end_turn` / `max_tokens` / `stop_sequence` | `StopReason::EndTurn / MaxTokens / StopSequence` | `finish_reason`: `stop` / `length` / `stop` |
+| `stop_reason`: `end_turn` / `max_tokens` / `stop_sequence` | `StopReason::EndTurn / MaxTokens / StopSequence / ToolUse` | `finish_reason`: `stop` / `length` / `stop` / `tool_calls` |
 | `stop_sequence` (matched text or null) | `StopSequence(s)` | not reported |
 | `usage.input_tokens` / `output_tokens` | `Usage` | `usage.prompt_tokens` / `completion_tokens` / `total_tokens` |
 | `id: "msg_…"`, `type: "message"`, `role: "assistant"` | added by the adapter | `id: "chatcmpl-…"`, `object: "chat.completion"`, `choices[0]` |
@@ -218,7 +219,9 @@ response.
 `top_k`, `thinking`, `metadata`, image or document content
 blocks, and any unknown field return `400 invalid_request_error` naming the
 field. A client that sends `top_k` and silently gets a different distribution
-is worse off than one that gets an error.
+is worse off than one that gets an error. Chat Completions accepts a few
+fields its clients send by default, but only at values that change nothing
+(see [Chat Completions contract](#chat-completions-contract)).
 
 ## IR endpoint contract
 
@@ -350,6 +353,88 @@ Validation rules:
 - Content is a string or a list of `text` blocks. Other block types are
   rejected.
 
+## Chat Completions contract
+
+Request:
+
+```http
+POST /v1/chat/completions
+content-type: application/json
+```
+
+```json
+{
+  "model": "Qwen3-0.6B",
+  "messages": [
+    { "role": "system", "content": "You are concise." },
+    { "role": "user", "content": "Name three primes." }
+  ],
+  "max_completion_tokens": 256,
+  "temperature": 0.7,
+  "stop": "\n\n"
+}
+```
+
+Response (`200`):
+
+```json
+{
+  "id": "chatcmpl-…",
+  "object": "chat.completion",
+  "created": 1766188800,
+  "model": "Qwen3-0.6B",
+  "choices": [{
+    "index": 0,
+    "message": { "role": "assistant", "content": "2, 3 and 5." },
+    "logprobs": null,
+    "finish_reason": "stop"
+  }],
+  "usage": { "prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32 }
+}
+```
+
+Errors use the Chat Completions error shape, with the field named in
+`message`:
+
+```json
+{ "error": { "message": "temperature must be in [0, 2]", "type": "invalid_request_error", "param": null, "code": null } }
+```
+
+| Status | `error.type` | When |
+|---|---|---|
+| 400 | `invalid_request_error` | Malformed JSON, unsupported or unknown field, value out of range, an IR rule broken, `tools` for a model with no known tool-call format, prompt plus the token limit exceeds the context length |
+| 404 | `invalid_request_error`, `code: "model_not_found"` | `model` does not match the loaded model |
+| 500 | `server_error` | Engine error during generation |
+
+Validation rules:
+
+- `messages` is non-empty; a `system` or `developer` message may only come
+  first (the IR's rule; the API allows more, but the chat templates do not).
+  Roles need not alternate. A final `assistant` message is a prefill, as in
+  the IR.
+- `max_completion_tokens` or its older name `max_tokens`, not both, `>= 1`.
+  Without either, the reply may use whatever the context has left after the
+  prompt (`Generator::prepare_to_fit`); a given limit must fit, as in the
+  other APIs.
+- `temperature` ∈ [0, 2], `top_p` ∈ (0, 1], `stop` a string or up to 4
+  non-empty strings.
+- Content is a string or a list of `text` parts. Other part types, and a
+  message's `name`, are rejected.
+- An explicit `null` means the same as leaving a field out.
+
+Fields accepted only at values that change nothing, a 400 otherwise:
+`n: 1`, `presence_penalty: 0`, `frequency_penalty: 0`, `logprobs: false`,
+`tools[].function.strict: false`. `user` and `seed` are accepted and ignored:
+the server keeps no per-user state, and seeds each request's sampler itself,
+so a `seed` does not make sampling reproducible. `stream_options` is allowed
+only with `stream: true`. Every other field (`logit_bias`, `top_logprobs`,
+`response_format`, `modalities`, ...) is a 400.
+
+Tool fields map onto the IR as in
+[tool-use.md](tool-use.md#chat-completions): `tools[].function` to
+`ToolSpec`, assistant `tool_calls` to `ToolCall`, `role: "tool"` to
+`Role::Tool`, and `StopReason::ToolUse` to `finish_reason: "tool_calls"`.
+
 ## Streaming
 
 With `"stream": true` either endpoint answers `200` with
@@ -396,6 +481,27 @@ The text block is opened by the first text, so a reply with no text has no
 block, as in the non-streaming response. A failure mid-stream is
 `event: error` with `{"type":"error","error":{"type":"api_error",...}}`.
 No `ping` events are sent.
+
+Chat Completions events have no `event:` name, only `data:`, as in the real
+API. The first chunk carries the role, each text delta one chunk, each tool
+call one chunk, then a chunk with `finish_reason`, and the stream ends with
+`data: [DONE]`:
+
+```text
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1766188800,"model":"Qwen3-0.6B","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1766188800,"model":"Qwen3-0.6B","choices":[{"index":0,"delta":{"content":"2, 3"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1766188800,"model":"Qwen3-0.6B","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}]}
+
+data: [DONE]
+```
+
+With `stream_options: {"include_usage": true}` every chunk has
+`"usage": null`, and one more chunk with `"choices": []` and the `usage`
+comes before `[DONE]`. A failure mid-stream is
+`data: {"error":{"message":"...","type":"server_error","param":null,"code":null}}`,
+with no `[DONE]`.
 
 IR endpoint events (`inference_server::ir::StreamEventJson`):
 
@@ -526,7 +632,8 @@ CI):
   server on loopback with the tiny fixture model: a greedy reply, 404 and 400
   errors, and an unreachable server.
 - **Streaming**: on the fixture model, the Messages event sequence is exactly
-  the API's and its deltas join to the non-streamed reply; a stop sequence is
+  the API's and its deltas join to the non-streamed reply, and so do the Chat
+  Completions chunks; a stop sequence is
   never streamed; errors before the stream are JSON; the IR stream matches
   the IR response; breaking out of `run` sends no `Stop`; `generate_stream`
   matches `generate` over loopback.
@@ -543,5 +650,5 @@ Each milestone lands as a series of small PRs.
 | **S1: Messages API, non-streaming** | `inference-server` (new) | Crate and `nerva-server` binary; IR types; the model's Jinja chat template (non-thinking); `POST /v1/messages` with `model`, `system`, `messages`, `max_tokens`, `temperature`, `top_p`, `stop_sequences`; Messages error format; unsupported fields return 400 | Adapter, IR and template tests pass; `curl` against a local Qwen3-0.6B returns a valid Messages response with the right `stop_reason` and `usage`; AGENTS.md and architecture.md updated for the new crate |
 | **S1.5: IR endpoint** | `inference-server`, `harness-core` | `POST /nerva/v1/generate` with the IR as JSON (`ir` module: wire types, IR validation); `harness_core::provider::ServerProvider`, an HTTP client for it; `harness-core -> inference-server` replaces the planned `harness-core -> inference` edge | IR round-trip and validation tests pass; the endpoint and the Messages API give the same reply at temperature 0; `ServerProvider` generates against a server on the fixture model |
 | **S2: Messages streaming** | `inference-server`, `harness-core`, `cli` | `stream: true` over SSE (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`); incremental detokenization from the engine callback; cancel on client disconnect; the IR endpoint streams `StreamEvent`s the same way, for `harness-core`; `ServerProvider::generate_stream` and `Session::send_streaming`; the `nerva` REPL prints replies as they stream | Streamed text concatenates to the non-streamed result at temperature 0; the event sequence matches the Messages API |
-| **S3: Chat Completions** ([#91](https://github.com/xinlifoobar/nerva/issues/91)) | `inference-server` | `POST /v1/chat/completions` adapter onto the same IR, non-streaming and streaming (`chat.completion.chunk`). | The same conversation through both endpoints yields identical tokens at temperature 0; field mapping tests pass |
+| **S3: Chat Completions** ([#91](https://github.com/xinlifoobar/nerva/issues/91)) (done) | `inference-server` | `POST /v1/chat/completions` adapter onto the same IR, non-streaming and streaming (`chat.completion.chunk`), with tool calls. | The same conversation through both endpoints yields identical tokens at temperature 0; field mapping tests pass |
 | **Later** | — | Thinking blocks, image content, `top_k`, multiple loaded models ([#99](https://github.com/xinlifoobar/nerva/issues/99)), authentication | Scheduled when there is a need |

@@ -992,7 +992,7 @@ mod tests {
             "type": "tool_call", "id": "call_7", "name": "run_command", "arguments": { "command": "ls" },
         });
         let sse = stream_event(&wire);
-        assert_eq!(sse.name, "tool_call");
+        assert_eq!(sse.name, Some("tool_call"));
         assert_eq!(sse.parsed(), expected);
         assert_eq!(
             serde_json::from_value::<StreamEventJson>(expected).unwrap(),
@@ -1043,7 +1043,7 @@ mod tests {
         for (event, expected) in cases {
             let wire = StreamEventJson::from(&event);
             let sse = stream_event(&wire);
-            assert_eq!(sse.name, expected["type"]);
+            assert_eq!(sse.name.unwrap(), expected["type"]);
             assert_eq!(sse.parsed(), expected);
             assert_eq!(
                 serde_json::from_value::<StreamEventJson>(expected).unwrap(),

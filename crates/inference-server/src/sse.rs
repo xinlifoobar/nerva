@@ -24,9 +24,11 @@ const BUFFER: usize = 16;
 /// be tested on it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SseEvent {
-    /// The `event:` field.
-    pub name: &'static str,
-    /// The `data:` field: one line of JSON.
+    /// The `event:` field. `None` sends none: Chat Completions streams
+    /// carry only `data:` lines.
+    pub name: Option<&'static str>,
+    /// The `data:` field: one line, JSON except for Chat Completions'
+    /// closing `[DONE]`.
     pub data: String,
 }
 
@@ -37,7 +39,25 @@ impl SseEvent {
         // Every type sent here is a derived struct or enum with string keys
         // and no maps, which always serializes.
         let data = serde_json::to_string(data).expect("event data serializes to JSON");
-        SseEvent { name, data }
+        SseEvent {
+            name: Some(name),
+            data,
+        }
+    }
+
+    /// An unnamed event whose data is `data` serialized to JSON text, as
+    /// [`json`](Self::json).
+    pub(crate) fn unnamed_json(data: &impl Serialize) -> Self {
+        let data = serde_json::to_string(data).expect("event data serializes to JSON");
+        SseEvent { name: None, data }
+    }
+
+    /// An unnamed event with `data` as it is, not JSON.
+    pub(crate) fn unnamed_raw(data: &str) -> Self {
+        SseEvent {
+            name: None,
+            data: data.to_owned(),
+        }
     }
 
     /// The data parsed back, for tests.
@@ -87,7 +107,10 @@ where
 /// Sends `events` in order; breaks once the client is gone.
 fn send(tx: &mpsc::Sender<Event>, events: Vec<SseEvent>) -> ControlFlow<()> {
     for SseEvent { name, data } in events {
-        let event = Event::default().event(name).data(data);
+        let mut event = Event::default().data(data);
+        if let Some(name) = name {
+            event = event.event(name);
+        }
         if tx.blocking_send(event).is_err() {
             return ControlFlow::Break(());
         }

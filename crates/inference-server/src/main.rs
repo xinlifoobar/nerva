@@ -24,9 +24,9 @@ options:
   --addr ADDR           address to listen on (default 127.0.0.1:8080)
   --threads N           compute threads (default: half the logical CPUs)
 
-Serves POST /v1/messages (Messages API) and POST /nerva/v1/generate (the
-IR as JSON, used by harness-core), text only, whole or streamed as
-server-sent events with `stream: true`.";
+Serves POST /v1/messages (Messages API), POST /v1/chat/completions (Chat
+Completions API) and POST /nerva/v1/generate (the IR as JSON, used by
+harness-core), whole or streamed as server-sent events with `stream: true`.";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -117,7 +117,7 @@ async fn run(a: Args) -> Result<(), Box<dyn Error>> {
     let listener = tokio::net::TcpListener::bind(a.addr).await?;
     let addr = listener.local_addr()?;
     eprintln!(
-        "serving `{}` on http://{addr}/v1/messages and http://{addr}{}",
+        "serving `{}` on http://{addr}/v1/messages, http://{addr}/v1/chat/completions and http://{addr}{}",
         state.model_name,
         inference_server::ir::PATH,
     );
