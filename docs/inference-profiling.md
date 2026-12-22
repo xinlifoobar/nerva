@@ -454,16 +454,80 @@ The trend across the three rows is the one M3.3's context sweep predicted: the G
 advantage **grows with context**, because attention is 6% of a decode step at 77 positions
 and 71% at 3277, and attention is the part residency helps most.
 
-**Against the roof, not against the CPU.** 2.11 GiB of weights at this device's measured
-192.0 GB/s is 14.0 ms/token, so 71.5 tok/s. The GPU path reaches **22.5 tok/s, 44.4
-ms/token** — 3.2× off. A token is **652** launches, not the 543 the plan counted: it did
-not include the 145 activation quantisations. At the ~5 µs the plan assumed they would be
-about 3.3 ms of that, which leaves roughly 27 ms unexplained by either the weights or the
-launches — and the per-launch figure is itself a guess, which is the next thing to
-measure rather than to argue about. That gap is the
-next thing to measure, and the attribution recipe at the top of this note is how: it wants
-a per-phase CUDA-event span, not another arithmetic argument. The last time a gap this
-size was reasoned about rather than measured, the reasoning was wrong by a factor of two.
+### Where those 44.4 ms go
+
+2.11 GiB of weights at this device's measured 192.0 GB/s is 14.0 ms a token, so 71.5
+tok/s. The end-to-end figure is 44.4 ms. An earlier revision of this note stopped there,
+called ~27 ms "unattributed", and said to measure it rather than argue about it. Measuring
+it took three steps, and the first two were wrong about where to look.
+
+**Step one: the per-call benches cannot be decomposed.** Every `cuda` arm in the table
+above carries an upload, a readback and a `synchronize()` — about 82 µs. Subtracting that
+constant does not work: at 9728 × 2560 it puts the kernel at 232 GB/s, above the device's
+192 GB/s peak. A fixed cost that yields an impossible remainder is not a fixed cost.
+
+**Step two: measure the launch, not the call.** `benches/matvec.rs`'s `matvec_dev` group
+and `benches/chain.rs`'s `resident` group use criterion's `iter_custom` to queue a whole
+iteration count and drain **once**, so what is left per iteration is the kernel plus its
+submission — which is exactly what the resident path pays. At Qwen3-4B's own shapes:
+
+| kernel | shape | per launch | per token | share |
+|---|---|---|---|---|
+| `matvec_q4_0` | 9728 × 2560 (gate, up) | 97.2 µs | ×72 | 7.00 ms |
+| `matvec_q4_0` | 2560 × 9728 (down) | 66.7 µs | ×36 | 2.40 ms |
+| `matvec_q4_0` | 2560 × 2560 (q, o) | 25.1 µs | ×72 | 1.81 ms |
+| `matvec_q4_0` | 1024 × 2560 (k, v) | 15.9 µs | ×72 | 1.15 ms |
+| `matvec_q4_0` | 151936 × 2560 (head) | 1.72 ms | ×1 | 1.72 ms |
+| `quantize_q8_0` | 2560 | 13.0 µs | ×109 | 1.42 ms |
+| `qk_norm_rope` | 32 × 128 | 14.1 µs | ×72 | 1.02 ms |
+| `rms_norm` | 2560 | 13.3 µs | ×73 | 0.97 ms |
+| `add` | 2560 | 12.3 µs | ×72 | 0.89 ms |
+| `quantize_q8_0` | 9728 | 13.7 µs | ×36 | 0.49 ms |
+| `swiglu` | 9728 | 12.5 µs | ×36 | 0.45 ms |
+| `attention_decode` | short context | ~12.5 µs | ×36 | 0.45 ms |
+| `embed_q4_0` | 2560 | 12.7 µs | ×1 | 0.01 ms |
+| | | | **652** | **19.8 ms** |
+
+The 253 matvecs come to **14.07 ms**, which is the memory roof to within a rounding error:
+the kernels are reading the weights at essentially the speed the device can read them, and
+there is nothing left to win there. The other 399 launches come to **5.3 ms**.
+
+**And the 399 are not arithmetic.** Look down the small-kernel rows: `add` over 2560
+elements and `swiglu` over 9728 cost 12.3 and 12.5 µs; `embed`, which reads 1440 bytes,
+costs 12.7 µs. Every one of them is 12–14 µs whatever it does and however much it touches.
+That is a **per-launch floor**, not kernel time — so those 5.3 ms are submission, and the
+only ways to spend less are to issue fewer launches (fusing the small ops into the matvecs
+on either side of them) or to issue them more cheaply (CUDA graphs). It is now a measured
+5.3 ms rather than the 652 × ~5 µs ≈ 3.3 ms this note guessed before, which was low by
+about 60%; the plan it came from was lower still and against the wrong count, having
+guessed "543 × ~5 µs ≈ 2.7 ms" without the 145 activation quantisations.
+
+**Step three: measure the step, and the gap turns out not to be in it.**
+`tests/cuda_decode_budget.rs` times `Model::step` alone on the real model:
+
+```
+cuda  Model::step alone:   20.48 ms/token ( 48.82 tok/s)
+```
+
+20.5 ms against 19.8 ms predicted — **the device path is fully accounted for**. Four runs
+gave 20.56 / 20.48 / 20.04 / 20.54 ms, so that is not luck.
+
+Which means the ~24 ms that is left was never on the GPU at all: it is **outside
+`Model::step`**, in the engine — sampling over a 151936-entry vocabulary, cache
+bookkeeping, detokenisation. The host path pays it too, which is why the end-to-end ratio
+of 1.9× understates the step ratio, and why the next thing to look at is not a kernel.
+
+Against the roof the honest statement is therefore: the resident step reaches **20.5
+ms/token where the weights alone cost 14.0**, so it is **1.46× off the memory roof**, not
+the 3.2× the end-to-end figure suggests. The 6.5 ms between them is the 5.3 ms launch
+floor plus attention.
+
+There is no host arm in `cuda_decode_budget`, deliberately: a `Device::Cpu` arm in the
+same process measured 145 ms a token against `generate`'s 84 ms, because loading twice
+maps the 2.3 GB file twice and uploads 2.11 GiB to VRAM in between, so its weight reads
+are not served by the page cache the way `generate`'s are. Setting rayon to `generate`'s
+eleven threads changed nothing. The host figures in the table above come from `generate`,
+which is the only place this comparison is fair.
 
 Prefill is where the GPU is unambiguous — **5.6×** at a short prompt and **3.5×** at 501 —
 because prefill is the same 253 matvecs per token with no sampling in between, so the
