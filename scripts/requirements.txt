@@ -8,7 +8,7 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.15.0+cpu
 
-transformers==5.24.1
+transformers==5.25.0
 # Renders chat templates for transformers (chat_template_fixtures.py).
 Jinja2==3.1.6
 tokenizers==0.23.3
