@@ -4,10 +4,9 @@
 > generates text, and `inference-server` serves `POST /v1/messages` and the
 > IR endpoint `POST /nerva/v1/generate`, whole or streamed as server-sent
 > events. `harness-core` calls models through the IR endpoint and streams
-> replies to the `nerva` CLI. The IR endpoint also takes tools and returns the
-> calls a model makes (T3 in [tool-use.md](tool-use.md#milestones)); the Messages
-> API side of that is still design. Chat Completions (S3) is next. See
-> [Milestones](#milestones).
+> replies to the `nerva` CLI. Both endpoints also take tools and return the
+> calls a model makes (T3 and T4 in [tool-use.md](tool-use.md#milestones)).
+> Chat Completions (S3) is next. See [Milestones](#milestones).
 
 This document describes `inference-server`: an HTTP service that exposes the
 local [`inference`](inference.md) engine through two widely used LLM APIs, the
@@ -34,7 +33,8 @@ Goals for the first version (S1):
 Non-goals for the first version:
 
 - Streaming (S2) and the Chat Completions endpoint (S3).
-- Tool use, thinking blocks, images and other non-text content.
+- Tool use (since added, see [tool-use.md](tool-use.md)), thinking blocks,
+  images and other non-text content.
 - `top_k`, penalties, logprobs, `n > 1`.
 - Authentication, rate limiting, TLS, multiple models.
 - Continuous batching. Requests queue behind each other.
@@ -205,7 +205,9 @@ its own API's tighter range before building the IR.
 | `top_p` | `sampling.top_p` | `top_p` |
 | `stop_sequences` | `stop` | `stop` (string or array) |
 | `stream` | S2: `StreamEvent` | `stream` |
-| `stop_reason`: `end_turn` / `max_tokens` / `stop_sequence` | `StopReason::EndTurn / MaxTokens / StopSequence` | `finish_reason`: `stop` / `length` / `stop` |
+| `tools`, `tool_choice` | `tools` (see [tool-use.md](tool-use.md#messages-api)) | later |
+| `tool_use` / `tool_result` blocks | `Message::tool_calls`, `Role::Tool` messages | later |
+| `stop_reason`: `end_turn` / `max_tokens` / `stop_sequence` / `tool_use` | `StopReason::EndTurn / MaxTokens / StopSequence / ToolUse` | `finish_reason`: `stop` / `length` / `stop` / `tool_calls` |
 | `stop_sequence` (matched text or null) | `StopSequence(s)` | not reported |
 | `usage.input_tokens` / `output_tokens` | `Usage` | `usage.prompt_tokens` / `completion_tokens` / `total_tokens` |
 | `id: "msg_…"`, `type: "message"`, `role: "assistant"` | added by the adapter | `id: "chatcmpl-…"`, `object: "chat.completion"`, `choices[0]` |
@@ -214,11 +216,14 @@ The `model` field in a request must match the name of the loaded model (from
 the command line, defaulting to the GGUF file stem), and is echoed back in the
 response.
 
-**Unsupported fields are errors, not ignored.** In v1, `tools`, `tool_choice`,
-`top_k`, `thinking`, `metadata`, image or document content
-blocks, and any unknown field return `400 invalid_request_error` naming the
-field. A client that sends `top_k` and silently gets a different distribution
-is worse off than one that gets an error.
+**Unsupported fields are errors, not ignored.** `top_k`, `thinking`, image or
+document content blocks, and any unknown field return
+`400 invalid_request_error` naming the field. A client that sends `top_k` and
+silently gets a different distribution is worse off than one that gets an
+error. The exceptions are fields that cannot change the generated tokens:
+`cache_control` (on tools and content blocks) and `metadata` are accepted and
+ignored, since agent harnesses send them routinely and this server has no
+prompt cache and keeps no per-user state.
 
 ## IR endpoint contract
 
@@ -347,8 +352,15 @@ Validation rules:
   continues from it, and the response contains only the new text. This is part
   of the Messages API. Like the real API, a prefill cannot end in whitespace.
 - `max_tokens >= 1`, `temperature` ∈ [0, 1], `top_p` ∈ (0, 1].
-- Content is a string or a list of `text` blocks. Other block types are
-  rejected.
+- Content is a string or a list of `text` blocks, plus `tool_use` blocks
+  (assistant, after its text) and `tool_result` blocks (user, before its
+  text). `system` and a `tool_result`'s content hold text only. Other block
+  types are rejected.
+- With `tools`: custom tools only, `tool_choice` `auto` or `none` (`any` and
+  `tool` would need constrained decoding), and every `tool_use` answered by a
+  `tool_result` in the next user message. The IR's tool rules apply too. The
+  mapping and the response shape with `tool_use` blocks are in
+  [tool-use.md](tool-use.md#messages-api).
 
 ## Streaming
 
@@ -393,7 +405,11 @@ data: {"type":"message_stop"}
 ```
 
 The text block is opened by the first text, so a reply with no text has no
-block, as in the non-streaming response. A failure mid-stream is
+text block, as in the non-streaming response. Each tool call follows as a
+`tool_use` block of its own, sent whole once generation ends: a
+`content_block_start` with an empty `input`, one `input_json_delta` with the
+arguments, and a `content_block_stop` (see
+[tool-use.md](tool-use.md#messages-api)). A failure mid-stream is
 `event: error` with `{"type":"error","error":{"type":"api_error",...}}`.
 No `ping` events are sent.
 
@@ -532,6 +548,8 @@ CI):
   matches `generate` over loopback.
 - **End to end**: with a real Qwen3-0.6B, behind `#[ignore]`, sends a request
   through the router and checks the response shape, `stop_reason` and `usage`.
+  A second ignored test, for Qwen3-4B, drives a whole Messages API tool turn:
+  a `tool_use` (whole and streamed), a `tool_result`, then a text answer.
 
 ## Milestones
 

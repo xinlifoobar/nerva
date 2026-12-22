@@ -198,7 +198,7 @@ impl From<&ToolCallJson> for ToolCall {
 /// The IR's JSON text as a JSON value. Text that is not JSON is sent as a
 /// string, which the server's [`validate`] then refuses as not an object,
 /// so a client's mistake is reported rather than lost.
-fn json_from_text(text: &str) -> Value {
+pub(crate) fn json_from_text(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
 }
 

@@ -11,11 +11,8 @@ use inference::{ChatTemplate, Message, Role, Tokenizer};
 use inference_server::{AppState, Generator, router};
 use serde_json::{Value, json};
 
-use axum::body::Body;
-use axum::http::Request;
-use common::{post_json, post_messages};
+use common::{post_json, post_messages, post_sse};
 use inference_server::ir;
-use tower::ServiceExt;
 
 const MODEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -293,53 +290,6 @@ async fn ir_errors() {
     assert_eq!(resp["error"]["type"], "invalid_request");
 }
 
-/// Sends `body` to `POST path` and returns the status and, for a stream, its
-/// server-sent events as (name, JSON data) pairs. A non-stream response comes
-/// back as one event named `json`.
-pub async fn post_sse(
-    app: Router,
-    path: &str,
-    body: impl Into<Body>,
-) -> (StatusCode, Vec<(String, Value)>) {
-    let req = Request::post(path)
-        .header("content-type", "application/json")
-        .body(body.into())
-        .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
-    let status = resp.status();
-    let is_stream = resp
-        .headers()
-        .get("content-type")
-        .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    if !is_stream {
-        return (
-            status,
-            vec![("json".into(), serde_json::from_slice(&bytes).unwrap())],
-        );
-    }
-    let text = String::from_utf8(bytes.to_vec()).unwrap();
-    let events = text
-        .split("\n\n")
-        .filter(|block| !block.trim().is_empty())
-        .map(|block| {
-            let mut name = String::new();
-            let mut data = String::new();
-            for line in block.lines() {
-                if let Some(v) = line.strip_prefix("event:") {
-                    name = v.trim_start().to_string();
-                } else if let Some(v) = line.strip_prefix("data:") {
-                    data.push_str(v.strip_prefix(' ').unwrap_or(v));
-                }
-            }
-            (name, serde_json::from_str(&data).unwrap())
-        })
-        .collect();
-    (status, events)
-}
-
 fn names(events: &[(String, Value)]) -> Vec<&str> {
     events.iter().map(|(name, _)| name.as_str()).collect()
 }
@@ -531,6 +481,70 @@ async fn tools_need_a_template_with_a_tool_call_format() {
     let (status, resp) = post_json(app, ir::PATH, tool_request().to_string()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
     assert_eq!(resp["error"]["type"], "invalid_request");
+    let message = resp["error"]["message"].as_str().unwrap();
+    assert!(message.contains("tool-call format"), "{message}");
+}
+
+/// [`tool_request`] through the Messages API.
+fn messages_tool_request() -> Value {
+    let mut req = request(4);
+    req["tools"] = json!([{
+        "name": "run_command",
+        "description": "Run a command.",
+        "input_schema": { "type": "object", "properties": { "command": { "type": "string" } } },
+        "cache_control": { "type": "ephemeral" },
+    }]);
+    req["metadata"] = json!({ "user_id": "u1" });
+    req
+}
+
+#[tokio::test]
+async fn messages_endpoint_renders_tools_like_the_ir_endpoint() {
+    // The tiny model cannot be made to call a tool; this checks that the
+    // tools reach the same prompt through both APIs.
+    let app = app(4096);
+    let (status, messages) = post_messages(app.clone(), messages_tool_request().to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{messages}");
+    let input_tokens = messages["usage"]["input_tokens"].as_u64().unwrap();
+    assert!(
+        input_tokens > u64::from(prompt_tokens()) + 100,
+        "{messages}"
+    );
+    let (_, ir) = post_json(app.clone(), ir::PATH, tool_request().to_string()).await;
+    assert_eq!(ir["usage"], messages["usage"]);
+    assert_eq!(ir["message"]["content"].as_str().unwrap(), text(&messages));
+
+    // With `tool_choice: none` the tools are not rendered.
+    let mut none = messages_tool_request();
+    none["tool_choice"] = json!({ "type": "none" });
+    let (status, resp) = post_messages(app.clone(), none.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["usage"]["input_tokens"], prompt_tokens());
+
+    let mut req = messages_tool_request();
+    req["stream"] = json!(true);
+    let (status, events) = post_sse(app, "/v1/messages", req.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{events:?}");
+    assert_eq!(
+        events[0].1["message"]["usage"]["input_tokens"],
+        input_tokens
+    );
+    assert_eq!(streamed_text(&events), text(&messages));
+    assert_eq!(names(&events).last(), Some(&"message_stop"));
+}
+
+#[tokio::test]
+async fn messages_tools_need_a_template_with_a_tool_call_format() {
+    let plain = ChatTemplate::new(
+        "{% for m in messages %}{{ m.content }}{% endfor %}",
+        "",
+        "<|im_end|>",
+    )
+    .unwrap();
+    let app = app_with(generator_with(plain, 256));
+    let (status, resp) = post_messages(app, messages_tool_request().to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["error"]["type"], "invalid_request_error");
     let message = resp["error"]["message"].as_str().unwrap();
     assert!(message.contains("tool-call format"), "{message}");
 }
